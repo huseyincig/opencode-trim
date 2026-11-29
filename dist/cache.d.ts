@@ -11,6 +11,7 @@ export interface CacheGate {
     hydratedDrops?: Set<string>;
     finish: (ids: Iterable<string>, opts?: {
         deferred?: boolean;
+        removedChars?: number;
     }) => void;
 }
 export interface CacheSessionEntry {
@@ -18,6 +19,7 @@ export interface CacheSessionEntry {
     plannedDrops: Set<string>;
     hydratedDrops?: Set<string>;
     sizeMark?: number;
+    lastRemovedChars?: number;
     startBandAdmitted?: boolean;
     adaptiveTier?: 0 | 1 | 2;
     lastRequestAt?: number;

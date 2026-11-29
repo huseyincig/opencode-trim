@@ -6,6 +6,7 @@ export const DEFAULTS = Object.freeze({
     shellObserver: false,
     toolFiltering: true,
     pruning: true,
+    pruneSubagents: 'emergency',
     compactionInputPruning: false,
     autoCompact: true,
     reduceTool: false,
@@ -184,6 +185,9 @@ export function parseOptions(options = {}) {
     for (const key of ['enabled', 'shell', 'shellObserver', 'toolFiltering', 'pruning', 'compactionInputPruning', 'autoCompact', 'reduceTool', 'purgeErrorInputs', 'pruneHistoricalReasoning', 'pruneUnrelatedDiagnostics', 'supersedeWrites', 'pruneOldToolInputs', 'pruneAgedDiffs', 'pruneResolvedErrors', 'adaptivePruning']) {
         if (typeof result[key] !== 'boolean')
             throw new TypeError(`opencode-trim: ${key} must be boolean`);
+    }
+    if (result.pruneSubagents !== 'never' && result.pruneSubagents !== 'emergency' && result.pruneSubagents !== 'always') {
+        throw new TypeError('opencode-trim: pruneSubagents must be "never", "emergency", or "always"');
     }
     if (!Number.isSafeInteger(result.virtualizeOutputChars) || (result.virtualizeOutputChars !== 0 && (result.virtualizeOutputChars < 4000 || result.virtualizeOutputChars > 500000))) {
         throw new TypeError('opencode-trim: virtualizeOutputChars must be 0 or 4000..500000');

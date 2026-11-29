@@ -11,6 +11,7 @@ export interface TrimMemoryOptions {
     recentWork?: boolean;
     dbPath?: string;
 }
+export type SubagentPruneMode = 'never' | 'emergency' | 'always';
 export interface TrimTuiOptions {
     readonly enabled: boolean;
 }
@@ -19,6 +20,7 @@ export interface TrimOptions {
     readonly shell: boolean;
     readonly toolFiltering: boolean;
     readonly pruning: boolean;
+    readonly pruneSubagents: SubagentPruneMode;
     readonly compactionInputPruning: boolean;
     readonly autoCompact: boolean;
     readonly reduceTool: boolean;
@@ -68,6 +70,7 @@ export declare const DEFAULTS: Readonly<{
     shellObserver: false;
     toolFiltering: true;
     pruning: true;
+    pruneSubagents: SubagentPruneMode;
     compactionInputPruning: false;
     autoCompact: true;
     reduceTool: false;

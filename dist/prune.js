@@ -181,11 +181,47 @@ export function extractActiveTerms(messages, tail, workingState) {
     }
     return terms;
 }
-/** Deterministic zero-LLM relevance score in [0, 1] measuring overlap with active task files/terms. */
-export function scorePruningRelevance(entry, activeTerms) {
-    if (!activeTerms || activeTerms.size === 0 || !entry)
+/**
+ * Effective tool-result character budget for `dueToSize`.
+ * When real/estimated model window pressure is unavailable, falls back to `options.pruneAfterToolChars`.
+ * When the model's `usableTokens` and `ratio` are known, scales the size budget proportionally to the
+ * active window so low-pressure sessions (e.g. 15%-40% of a 400k window) never bust warm prompt caches
+ * over a tiny fixed 75k char ceiling.
+ */
+export function effectiveToolCharBudget(options, pressure) {
+    const base = typeof options?.pruneAfterToolChars === 'number' && Number.isFinite(options.pruneAfterToolChars)
+        ? options.pruneAfterToolChars
+        : 75000;
+    // Respect explicit tight budgets (< 75k default) configured intentionally by the caller.
+    if (base < 75000)
+        return base;
+    const ratio = pressure?.ratio;
+    const usableTokens = pressure?.usableTokens;
+    if (typeof ratio === 'number' && Number.isFinite(ratio) &&
+        typeof usableTokens === 'number' && Number.isFinite(usableTokens) && usableTokens > 0) {
+        const startRatio = typeof options?.pressureStartRatio === 'number' && Number.isFinite(options.pressureStartRatio)
+            ? options.pressureStartRatio
+            : 0.65;
+        const scaled = Math.floor(usableTokens * 3 * startRatio * 0.75);
+        return Math.max(base, scaled);
+    }
+    return base;
+}
+/** Deterministic zero-LLM relevance score in [0, 1] measuring overlap with active task files/terms and working-set read frequency. */
+export function scorePruningRelevance(entry, activeTerms, hotspot) {
+    if (!entry)
         return 0;
     let score = 0;
+    if (entry.name === 'read' && typeof entry.readPath === 'string' && entry.readPath && hotspot?.readPathFreq) {
+        const freq = hotspot.readPathFreq.get(entry.readPath) ?? 0;
+        if (freq >= 2) {
+            score += Math.min(0.35, 0.25 + (freq - 2) * 0.05);
+            if (typeof entry.length === 'number' && entry.length <= 8000)
+                score += 0.1;
+        }
+    }
+    if (!activeTerms || activeTerms.size === 0)
+        return Math.min(1, Math.round(score * 1000) / 1000);
     const rawPath = pathOf(entry.input ?? {});
     const explicitPath = entry.readPath || (rawPath !== '.' ? rawPath : '');
     const targetRaw = String(explicitPath || data(entry.input, 'command') || data(entry.input, 'pattern') || data(entry.input, 'url') || '')
@@ -1786,10 +1822,13 @@ export function pruneContext(event, options, settings = {}) {
         const pm = typeof e.protectMi === 'number' ? e.protectMi : e.mi;
         return e.mi >= tail || e.mi >= tokenTail || pm >= tail || pm >= tokenTail || (!plannedDrops.has(e.id) && keep.has(e.id));
     };
-    const total = resultEntries.reduce((sum, e) => sum + e.length, 0);
+    // Measure live (still-unpruned) tool result chars so already-committed plannedDrops
+    // never inflate dueToSize on subsequent turns and cause recurring warm-cache busts.
+    const total = resultEntries.reduce((sum, e) => sum + (plannedDrops.has(e.id) ? Math.min(e.length, PRUNED.length) : e.length), 0);
+    const sizeBudget = effectiveToolCharBudget(options, settings.pressure);
     const newDrops = settings.allowNewDrops !== false;
     const forceFlush = settings.forceFlush === true;
-    const dueToSize = total > options.pruneAfterToolChars * 1.25;
+    const dueToSize = total > sizeBudget * 1.25;
     const hasRealTokens = typeof settings.pressure?.reportedTokens === 'number' && Number.isFinite(settings.pressure.reportedTokens);
     const dueToPressure = (normalizedRatio >= options.pressureStartRatio && (!settings.pressure?.mediaPresent || hasRealTokens)) || forceFlush;
     // Supersession needs coverage evidence, not merely a similar path or command.
@@ -1877,15 +1916,27 @@ export function pruneContext(event, options, settings = {}) {
     }
     const hasDirectiveTargets = directiveIds.size > 0 || hasSpanDirective;
     const canReclaim = newDrops && (dueToSize || dueToPressure || dueToSupersession || errorInputs.length > 0 || supersededWrites.length > 0 || resolvedErrors.length > 0 || reasoningEntries.length > 0 || hasDirectiveTargets);
-    const target = forceFlush ? 0 : critical ? Math.floor(options.pruneAfterToolChars * 0.4) : force ? Math.floor(options.pruneAfterToolChars * 0.6) :
-        Math.floor(options.pruneAfterToolChars * 0.8);
+    const target = forceFlush ? 0 : critical ? Math.floor(sizeBudget * 0.4) : force ? Math.floor(sizeBudget * 0.6) :
+        Math.floor(sizeBudget * 0.8);
     const supersededSet = new Set(superseded.map(e => e.id));
-    // Zero-LLM local semantic relevance ranking: prune cold/unrelated sub-task outputs before active-task outputs.
+    // Zero-LLM local semantic relevance + working-set (repeated-read hotspot) ranking:
+    // prune cold/one-off outputs before active-task and frequently-referenced core files.
     const activeTerms = extractActiveTerms(event.messages, tail, settings.workingState);
+    const readPathFreq = new Map();
+    let hasHotspot = false;
+    for (const e of resultEntries) {
+        if (e.name === 'read' && typeof e.readPath === 'string' && e.readPath) {
+            const next = (readPathFreq.get(e.readPath) ?? 0) + 1;
+            readPathFreq.set(e.readPath, next);
+            if (next >= 2)
+                hasHotspot = true;
+        }
+    }
     const nonsupResults = resultEntries.filter(e => !supersededSet.has(e.id));
-    if (activeTerms.size > 0 && nonsupResults.length > 1) {
+    if ((activeTerms.size > 0 || hasHotspot) && nonsupResults.length > 1) {
+        const hotspot = { readPathFreq };
         for (const e of nonsupResults)
-            e.relevance = scorePruningRelevance(e, activeTerms);
+            e.relevance = scorePruningRelevance(e, activeTerms, hotspot);
         nonsupResults.sort((a, b) => (a.relevance - b.relevance) || (a.mi - b.mi) || (a.pi - b.pi));
     }
     const ordered = [...errorInputs, ...supersededWrites, ...resolvedErrors, ...reasoningEntries, ...superseded, ...oldToolInputs, ...nonsupResults];
@@ -1916,9 +1967,10 @@ export function pruneContext(event, options, settings = {}) {
             continue;
         operations.push(e);
         applied.add(e.id);
-        if (!isNonResult(e))
+        if (!isNonResult(e) && !already)
             remaining -= e.length - minLen;
-        reduction += e.length - minLen;
+        if (!already)
+            reduction += e.length - minLen;
     }
     // Economic break-even gate on verified warm provider caches: keep replaying already-committed
     // drops, but defer small net-new cache busts until savings justify the prefix rewrite cost.

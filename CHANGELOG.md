@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.1 — 2026-11-30
+
+- **Critical Fix: Live Tool-Char Accounting & Pressure-Aware Size Budget (`src/cache.ts`, `src/prune.ts`)**:
+  - **Root Cause:** Because OpenCode V2 passes unpruned history into `session.context` on every turn, `ContextCache.begin()` (`toolChars()`) and `pruneContext()` (`dueToSize`) summed the raw length of already-committed `plannedDrops` on every subsequent turn. Once cumulative history exceeded `pruneAfterToolChars * 1.25` (`93,750` chars), `dueToSize` stayed permanently `true` for the rest of the session and re-triggered warm prompt-cache busts every `+18,750` chars even at `13%–40%` of a `400k` window — causing repeated warm-cache invalidations and forcing models to re-read recently pruned core files.
+  - **Live-Only Counting (`src/cache.ts`, `src/prune.ts`):** `pruneContext()` now measures only live (still-unpruned) tool result chars (`plannedDrops` count at stub length) and `ContextCache` tracks `lastRemovedChars` across turns (`liveChars = Math.max(0, rawChars - lastRemovedChars)`), stopping already-pruned history from ever re-triggering `dueToSize`.
+  - **Pressure-Aware Scaling (`effectiveToolCharBudget()`):** When model window `usableTokens` and `ratio` are known (and no tight custom `< 75,000` budget was configured), `effectiveToolCharBudget()` scales `dueToSize` proportionally to the active window (`Math.max(base, Math.floor(usableTokens * 3 * pressureStartRatio * 0.75))`), reserving fixed `pruneAfterToolChars` strictly for model-pressure-unavailable fallback.
+- **Subagent / Worker Context Pruning Isolation (`src/config.ts`, `src/plugin.ts`)**:
+  - Added `pruneSubagents: "emergency" | "never" | "always"` (default `"emergency"`).
+  - Child/worker sessions (`parentID` / `parentId` / `parent_id`) continue to benefit from zero-cache-cost `tool.execute.after` shell/list compression and opt-in `shellObserver`, while skipping normal/early `session.context` pruning so warm prompt caches and active read sets stay intact; `"emergency"` activates only as a safety valve at `>= pressureCriticalRatio` (`94%`), while `"never"` skips worker context pruning unconditionally.
+- **Working-Set / Repeated-Read Hotspot Prioritization (`src/prune.ts`)**:
+  - Extended `scorePruningRelevance()` with zero-LLM session `readPath` frequency awareness: files read multiple times (`>= 2`) in the same session receive a working-set boost (with extra preference for compact `<= 8k`-char core files), ensuring real-pressure pruning reclaims one-off large `grep`/`shell`/single-read outputs before repeatedly referenced contract/type files.
+- **Verification:** **`616 / 616`** tests passing across 38 suites (`npm run check` — strict `tsc --noEmit`, `dist/` build, 110-file syntax check, new `test/wp-cache-subagent-workingset.test.ts` TDD suite), plus live 296-message production session replay confirming warm-cache busts drop from `55 → 0` (worker default) / `55 → 3` (even if replayed as root) with core type files preserved across all 296 messages.
+
 ## 0.13.0 — 2026-11-29
 
 - **Unified Semantic Diagnostics Manifest (`src/diagnostics.ts`, `src/families/util.ts`, `src/runners.ts`, `src/filters.ts`, `src/compress.ts`)**:

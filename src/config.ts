@@ -13,6 +13,7 @@ export interface TrimMemoryOptions {
   recentWork?: boolean;
   dbPath?: string;
 }
+export type SubagentPruneMode = 'never' | 'emergency' | 'always';
 export interface TrimTuiOptions {
   readonly enabled: boolean;
 }
@@ -21,6 +22,7 @@ export interface TrimOptions {
   readonly shell: boolean;
   readonly toolFiltering: boolean;
   readonly pruning: boolean;
+  readonly pruneSubagents: SubagentPruneMode;
   readonly compactionInputPruning: boolean;
   readonly autoCompact: boolean;
   readonly reduceTool: boolean;
@@ -71,6 +73,7 @@ export const DEFAULTS = Object.freeze({
   shellObserver: false,
   toolFiltering: true,
   pruning: true,
+  pruneSubagents: 'emergency' as SubagentPruneMode,
   compactionInputPruning: false,
   autoCompact: true,
   reduceTool: false,
@@ -229,6 +232,9 @@ export function parseOptions(options: Record<string, any> = {}): TrimOptions {
   }
   for(const key of ['enabled','shell','shellObserver','toolFiltering','pruning','compactionInputPruning','autoCompact','reduceTool','purgeErrorInputs','pruneHistoricalReasoning','pruneUnrelatedDiagnostics','supersedeWrites','pruneOldToolInputs','pruneAgedDiffs','pruneResolvedErrors','adaptivePruning']) {
     if(typeof result[key] !== 'boolean') throw new TypeError(`opencode-trim: ${key} must be boolean`);
+  }
+  if (result.pruneSubagents !== 'never' && result.pruneSubagents !== 'emergency' && result.pruneSubagents !== 'always') {
+    throw new TypeError('opencode-trim: pruneSubagents must be "never", "emergency", or "always"');
   }
   if (!Number.isSafeInteger(result.virtualizeOutputChars) || (result.virtualizeOutputChars !== 0 && (result.virtualizeOutputChars < 4000 || result.virtualizeOutputChars > 500000))) {
     throw new TypeError('opencode-trim: virtualizeOutputChars must be 0 or 4000..500000');

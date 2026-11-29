@@ -620,7 +620,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }
     return false;
   };
-  const isChildSession=async(sid: string, event: any): Promise<boolean> => {
+  const isChildSession=async(sid: string, event: any, failClosed: boolean = true): Promise<boolean> => {
     if(hasParentRef(event)){
       sessionIsChild.delete(sid);
       if(sessionIsChild.size>=256)sessionIsChild.delete(sessionIsChild.keys().next().value as string);
@@ -636,14 +636,14 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     if(typeof ctx?.session?.get!=='function')return false;
     try{
       const info=await ctx.session.get({sessionID:sid});
-      if(!obj(info))return true; // Fail closed: unverified session must not auto-compact.
+      if(!obj(info))return failClosed;
       const child=hasParentRef(info);
       sessionIsChild.delete(sid);
       if(sessionIsChild.size>=256)sessionIsChild.delete(sessionIsChild.keys().next().value as string);
       sessionIsChild.set(sid,child);
       return child;
     }catch{
-      return true; // Fail closed on lookup error.
+      return failClosed;
     }
   };
   const reduceQueue=new Map<string, ReduceDirective[]>();
@@ -751,6 +751,21 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
         if(sessionPressure.size>=128)sessionPressure.delete(sessionPressure.keys().next().value as string);
         sessionPressure.set(sid,pressure.ratio);
       }
+      if(sid&&kind==='context'&&opts.pruneSubagents!=='always'){
+        const child=await isChildSession(sid,event,false);
+        if(disposed)return;
+        if(child){
+          const ratio=typeof pressure.ratio==='number'&&Number.isFinite(pressure.ratio)?pressure.ratio:0;
+          const allowEmergency=opts.pruneSubagents==='emergency'&&ratio>=opts.pressureCriticalRatio;
+          if(!allowEmergency){
+            observe((s: any)=>{
+              contextStats(event,pressure);
+              s.recordPrune({sessionID:sid,pruned:0,removedChars:0,reason:'subagent-protected',allowNewDrops:false});
+            });
+            return;
+          }
+        }
+      }
       const gate=cache.begin(event,opts,pressure,kind);
       const pendingDirectives=sid&&kind==='context'?reduceQueue.get(sid):undefined;
       const forceApplyNow=!!pendingDirectives?.some((d)=>d.applyNow===true);
@@ -758,7 +773,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       const result=pruneContext(event,opts,{pressure,...effectiveGate,directory:localDir,...(sid?{workingState:workingState.snapshot(sid)}:{}),...(pendingDirectives?.length?{reduceDirectives:pendingDirectives}:{}),...(activeVault?{vault:activeVault}:{})});
       if(sid&&result.consumedDirectives)reduceQueue.delete(sid);
       if(sid&&result.pruned>0)dedupeRing.reset(sid);
-      gate.finish(result.plannedIds,{deferred:result.warmCacheDeferred===true});
+      gate.finish(result.plannedIds,{deferred:result.warmCacheDeferred===true,removedChars:result.removedChars});
       const postNativeInfo=nat&&nat.seeded&&typeof result.replayedChars==='number'&&result.replayedChars>0
         ? {...nativeInfo!,baselineChars:result.replayedChars}
         : nativeInfo;

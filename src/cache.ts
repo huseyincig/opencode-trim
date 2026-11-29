@@ -1,5 +1,5 @@
 /** Prompt-cache-aware owner: keep a stable drop set until a natural bust or force band. */
-import {ownData,isPlainArray,isTrimMeshProtected,MAX_PARTS_PER_MESSAGE,MAX_PARTS_TOTAL,evaluateCacheBreakEven,type CacheBreakEvenInput} from './prune.ts';
+import {ownData,isPlainArray,isTrimMeshProtected,MAX_PARTS_PER_MESSAGE,MAX_PARTS_TOTAL,evaluateCacheBreakEven,effectiveToolCharBudget,type CacheBreakEvenInput} from './prune.ts';
 export {evaluateCacheBreakEven,type CacheBreakEvenInput};
 
 export interface CacheGate {
@@ -10,13 +10,14 @@ export interface CacheGate {
   adaptiveTier?: 0 | 1 | 2;
   plannedDrops: Set<string>;
   hydratedDrops?: Set<string>;
-  finish: (ids: Iterable<string>, opts?: { deferred?: boolean }) => void;
+  finish: (ids: Iterable<string>, opts?: { deferred?: boolean; removedChars?: number }) => void;
 }
 export interface CacheSessionEntry {
   identity: string;
   plannedDrops: Set<string>;
   hydratedDrops?: Set<string>;
   sizeMark?: number;
+  lastRemovedChars?: number;
   startBandAdmitted?: boolean;
   adaptiveTier?: 0 | 1 | 2;
   lastRequestAt?: number;
@@ -193,11 +194,11 @@ export class ContextCache {
     // Crossing pressureStartRatio (65%) from below also admits once.
     let allowNewDrops=kind==='compaction'||changed||coldCache||crossedStartBand||
       (typeof pressure?.ratio==='number' && pressure.ratio>=opts.pressureForceRatio);
-    // Absolute tool-output budget: admissible even when the ratio is unmeasurable.
-    // Re-admission needs growth of a quarter budget since the last size admission,
-    // so a stable over-budget history does not rewrite the prefix every request.
-    const budget=opts.pruneAfterToolChars;
-    const chars=toolChars(event);
+    // Absolute tool-output budget: scales with known model window and counts only live
+    // (still-unpruned) tool chars so already-committed drops do not trigger recurring busts.
+    const budget=effectiveToolCharBudget(opts,pressure);
+    const rawChars=toolChars(event);
+    const chars=Math.max(0,rawChars-(entry.lastRemovedChars??0));
     // Shrinkage (pruned history, compaction) lowers the baseline so later growth
     // of a quarter budget can re-admit instead of waiting to exceed the old peak.
     if(entry.sizeMark!==undefined&&chars<entry.sizeMark)
@@ -211,6 +212,9 @@ export class ContextCache {
         if(finishOpts?.deferred===true){
           if(crossedStartBand)entry.startBandAdmitted=prevStartBand??false;
           entry.sizeMark=prevSizeMark;
+        }
+        if(typeof finishOpts?.removedChars==='number'&&Number.isFinite(finishOpts.removedChars)){
+          entry.lastRemovedChars=Math.max(0,finishOpts.removedChars);
         }
         const newlyAdded: string[]=[];
         for(const id of ids){
