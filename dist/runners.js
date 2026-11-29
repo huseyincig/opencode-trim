@@ -3,9 +3,13 @@
  * Only positive evidence that a report is a completed test run permits
  * dropping individual passing-test progress rows. Diagnostics never match.
  */
-import { FAILURE, WARNING, STACK, CODE, MAX_LINE } from "./diagnostics.js";
+import { FAILURE, WARNING, STACK, CODE, MAX_LINE, classifyDiagnosticLine } from "./diagnostics.js";
 // isDiagnosticLine minus ANCHOR: a bare file:line on a recognized passing row is not a diagnostic.
-const isDiagnosticLine = (line) => { const l = line.length > MAX_LINE ? line.slice(0, MAX_LINE) : line; return FAILURE.test(l) || WARNING.test(l) || STACK.test(l) || CODE.test(l); };
+const isDiagnosticLine = (line) => {
+    const l = line.length > MAX_LINE ? line.slice(0, MAX_LINE) : line;
+    const kind = classifyDiagnosticLine(l);
+    return (kind !== 'none' && kind !== 'anchor') || FAILURE.test(l) || WARNING.test(l) || STACK.test(l) || CODE.test(l);
+};
 const TEST_SUMMARY = /(?:^|\n)\s*(?:Test Files\s+\d+|Test Suites:\s+\d+|Tests:\s+\d+|={2,}\s*\d+\s+(?:passed|failed|errors?|skipped)\b|(?:Ran\s+\d+\s+tests?\s+in\s+\d)|(?:\d+\s+passed(?:,\s*\d+\s+failed)?\b))/im;
 const TEST_SIGNATURE = /(?:\b(?:vitest|jest|pytest|go\s+test|cargo\s+test)\b|\b(?:npm|pnpm|bun|yarn)\s+(?:run\s+)?test\b)/i;
 const DIAGNOSTIC = /(?:\b(?:failed|failure|error|fatal|panic|exception|warning|warn|assert|traceback|denied|timeout|timed out)\b|\bTS\d{4}\b|(?:^|\s)[✗✘✖✕❌]|^\s*×(?=\s)|\bat\s+\S[^\n]{0,300}?:\d+|\b(?:FAIL|ERROR)\b)/i;

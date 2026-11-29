@@ -228,6 +228,7 @@ export async function setupMemory(ctx: any, opts: any, hooks?: any): Promise<() 
           target: typeof target === 'string' ? target : '',
           text: entry?.original ?? '',
           tokens: Math.max(1, Math.ceil((entry?.length ?? 0) / 3)),
+          ...(typeof entry?.completeness === 'string' ? { completeness: entry.completeness } : {}),
         }).saved;
       },
       has(refId: string): boolean {
@@ -286,6 +287,7 @@ export async function setupMemory(ctx: any, opts: any, hooks?: any): Promise<() 
             found: { type: 'boolean' },
             id: { type: 'string' },
             reason: { type: 'string' },
+            completeness: { type: 'string' },
             mode: { type: 'string' },
             tool: { type: ['string', 'null'] },
             target: { type: ['string', 'null'] },
@@ -366,6 +368,12 @@ export async function setupMemory(ctx: any, opts: any, hooks?: any): Promise<() 
             regex: input?.regex === true,
             caseSensitive: input?.caseSensitive === true,
             maxChars: input?.maxChars,
+          });
+          callHook(hooks?.onRecall, {
+            sessionID: context?.sessionID ?? context?.sessionId,
+            found: out.found === true,
+            chars: typeof out.text === 'string' ? out.text.length : 0,
+            mode: out.mode ?? 'item',
           });
           return { content: out.text, output: out };
         },
@@ -475,7 +483,8 @@ export async function setupMemory(ctx: any, opts: any, hooks?: any): Promise<() 
         ) {
           let block = frozenRecentWork.get(sid);
           if (block === undefined) {
-            let isChild = Boolean(event?.parentID || event?.parentId || event?.parent_id || event?.session?.parentID || event?.session?.parentId || event?.session?.parent_id);
+            // Exclude child sessions and unattended automation runs (ses_aut_*) from interactive <recent_work> injection.
+            let isChild = sid.startsWith('ses_aut_') || Boolean(event?.parentID || event?.parentId || event?.parent_id || event?.session?.parentID || event?.session?.parentId || event?.session?.parent_id);
             if (!isChild && typeof ctx?.session?.get === 'function') {
               try {
                 const info = await ctx.session.get({ sessionID: sid });

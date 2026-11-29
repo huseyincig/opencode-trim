@@ -1,7 +1,13 @@
+export type CompressionStatus = "unchanged" | "compacted" | "protected" | "bypassed";
+export type CompressionLossiness = "lossless" | "diagnostic-preserving";
 export interface CompressionResult {
     text: any;
     changed: boolean;
     reason?: string;
+    status?: CompressionStatus;
+    lossiness?: CompressionLossiness;
+    beforeChars?: number;
+    afterChars?: number;
 }
 export interface CompressionCacheStats {
     hits: number;
@@ -10,6 +16,14 @@ export interface CompressionCacheStats {
     chars: number;
 }
 export declare function stripAnsi(input: string): string;
+/**
+ * Bounded terminal control-sequence normalizer:
+ * - Strips ANSI CSI, OSC (titles/hyperlinks), DCS/APC/PM/SOS, and 2-byte ESC sequences.
+ * - Preserves CRLF line breaks while collapsing lone-CR progress overwrites to the
+ *   final non-empty frame — without ever dropping an earlier diagnostic CR frame.
+ * - Resolves bounded backspace spinner overwrites.
+ */
+export declare function normalizeTerminalText(input: string): string;
 export declare function tokenizeCommand(command: unknown): string[];
 /** Finds the first real program token, skipping launchers; package-manager subcommands resolve to the manager. */
 export declare function resolveProgram(tokens: readonly string[]): string;
@@ -24,9 +38,15 @@ export declare function collapseStackTraces(text: string): string;
 export declare function collapseTablePadding(text: string): string;
 /** Collapse runaway single-character repetition loops and consecutive multi-line block loops. */
 export declare function collapseRepetitionLoops(text: string): string;
+/**
+ * Conservatively fold runs of >= 5 consecutive non-diagnostic lines sharing an identical
+ * prefix and variable-value template, retaining first and last samples. Linear O(n).
+ */
+export declare function foldTemplateRuns(text: string): string;
 export declare function clearCompressionCache(): void;
 export declare function compressionCacheStats(): CompressionCacheStats;
 export declare function looksStructured(text: string): boolean;
+export declare function compressionStatusOf(res: CompressionResult | null | undefined): CompressionStatus;
 export declare function compressOutput({ command, text, exitCode, options, externalFailureNotice }: {
     command?: string;
     text: any;

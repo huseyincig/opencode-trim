@@ -22,7 +22,13 @@ import * as pip from "./pip.js";
 import * as uv from "./uv.js";
 import * as curl from "./curl.js";
 import * as wget from "./wget.js";
-const modules = [git, npm, pnpm, bun, cargo, pytest, vitest, jest, tsc, eslint, biome, go, ruff, prettier, playwright, docker, kubectl, terraform, gradle, make, pip, uv, curl, wget];
+import * as mypy from "./mypy.js";
+import * as next from "./next.js";
+import * as gh from "./gh.js";
+import * as find from "./find.js";
+import * as ls from "./ls.js";
+import * as tree from "./tree.js";
+const modules = [git, npm, pnpm, bun, cargo, pytest, vitest, jest, tsc, eslint, biome, go, ruff, prettier, playwright, docker, kubectl, terraform, gradle, make, pip, uv, curl, wget, mypy, next, gh, find, ls, tree];
 export const FAMILIES = Object.freeze(modules
     .map((m) => ({ id: m.id, priority: m.priority ?? 10, match: m.match, compress: m.compress }))
     .sort((a, b) => b.priority - a.priority));

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.13.0 — 2026-11-29
+
+- **Unified Semantic Diagnostics Manifest (`src/diagnostics.ts`, `src/families/util.ts`, `src/runners.ts`, `src/filters.ts`, `src/compress.ts`)**:
+  - Consolidated diagnostic classification into a single fail-closed semantic manifest (`DiagnosticKind`, `DiagnosticManifest`, `classifyDiagnosticLine()`, `extractDiagnosticManifest()`, `manifestPreserved()`, `isSuccessRow()`) covering failures, warnings, security/permission denials (`SECURITY`, `DENIED`), error codes, file:line anchors, chained stack traces (`Caused by:`, `During handling of`, `The above exception`), summaries, and exit/timeout notices.
+  - Enforced manifest and exit-code preservation centrally inside `preservesImportant()` so no family compressor, runner filter, or template folder can silently drop a security denial, failure, warning, or stack frame.
+- **Terminal Normalizer, Conservative Template Folding & 6 New Command Families (24 → 30) (`src/compress.ts`, `src/families/*`, `src/filters.ts`)**:
+  - Added and exported `normalizeTerminalText()` (strips CSI/OSC/DCS escape sequences, preserves CRLF line endings, collapses lone-CR progress redraw frames while retaining any diagnostic CR frame, and resolves bounded `\x08` backspace spinners) and wired it into `compressOutput()` ahead of binary-control gating.
+  - Added and exported `foldTemplateRuns()` — linear-time conservative folding of repetitive structured rows after the first `:`/`=` delimiter, preserving first and last samples and never folding diagnostic or summary lines.
+  - Added additive typed outcome metadata (`status`, `lossiness`, `beforeChars`, `afterChars`, `compressionStatusOf()`) on changed `CompressionResult` objects while keeping unchanged results minimal.
+  - Added 6 deterministic command-family compressors (`src/families/{mypy,next,gh,find,ls,tree}.ts`), bringing total coverage to **30 command families**, and protected `gh api`, `gh pr|issue diff`, and `gh ... --json|--jq|--patch|--raw` in `PROTECTED_INPUT`.
+- **Raw-Before-Compression Vault Persistence, Honest `completeness` & Recall Telemetry (`src/plugin.ts`, `src/memory-store.ts`, `src/memory.ts`, `src/stats.ts`)**:
+  - Fixed `virtualizeOutputChars` to archive the pre-compression `primaryRaw` text (instead of post-compression `primaryFinal`) and skip `trim_expand` / `trim_history_search` to prevent recursive virtualization.
+  - Added additive SQLite migration `ALTER TABLE vault ADD COLUMN completeness TEXT NOT NULL DEFAULT 'redacted-original'`, secret-redacted `target` metadata before SQLite persistence, and surfaced honest `completeness` (`raw-observed` | `redacted-original` | `compressed` | `partial-retention`) in `VaultLookupResult`, `trim_expand` output schema, and formatted headers.
+  - Added vault recall hit/miss accounting (`stats.recordVaultRecall()`) surfaced additively in stats snapshots and `/trim` reports only when `recalls > 0`.
+- **Opt-In Read-Only Native Shell Lifecycle Observer & Quiet TUI Surface (`src/shell-observer.ts`, `src/config.ts`, `src/plugin.ts`, `src/tui-model.ts`)**:
+  - Added a zero-dependency, timer-free `createShellObserver()` + `sanitizeCommandLabel()` gated behind opt-in `shellObserver: false` (default OFF so default hook registrations remain unchanged). Tracks active native shell calls keyed by `location + sessionID + messageID + callID` with monotonic idempotent terminal settlement, bounded LRU/stale tracking, duplicate-running counts, and secret-free command labels.
+  - Extended `src/tui-model.ts` to stay 100% silent when `active === 0` and render a single sanitized `Shell` detail row + `/trim` report summary only when live shell executions are active.
+- **Critical-Band Warm-Cache Churn Fix, Expanded Verification Runners & OpenCode `v2.4.3` Alignment (`src/prune.ts`, `src/memory.ts`, `package.json`)**:
+  - Fixed live-observed critical-band (`94%–99.9%`) warm-cache micro-drop churn in `pruneContext()`: verified warm caches now require `newSaved >= cacheMinSavingsChars` (`6000` chars) before busting in the critical band, while `emergency` (`>= 100%`) bypasses immediately to avoid stalling near the ceiling.
+  - Added `mypy`, `pyright`, `basedpyright`, and `oxlint` to `VERIFY_RUNNER_DIRECT` for resolved-error pruning.
+  - Excluded OpenCode `v2.4.2+` unattended automation runs (`ses_aut_*`) from interactive `<recent_work>` injection (`src/memory.ts`).
+  - Upgraded devDependency `@opencode/plugin` to `^2.4.3` and verified against OpenCode **`v2.4.3`**.
+- **Verification:** **`612 / 612`** tests passing across 37 suites (`npm run check` — strict `tsc --noEmit` against `@opencode/plugin@2.4.3`, `dist/` build, 110-file syntax check, 4 new regression suites `test/wp-diagnostics-manifest.test.ts`, `test/wp-output-engine.test.ts`, `test/wp-vault-and-shell-observer.test.ts`, `test/wp-context-tui-security.test.ts`, zero circular imports, `npm run bench`, and read-only 8-session live V2 replay verification).
+
 ## 0.12.6 — 2026-11-27
 
 - **Strict `trim_expand` Vault Ref Contract & Self-Correcting Error Diagnostics (`src/memory.ts`, `src/memory-store.ts`, `src/prune.ts`)**:

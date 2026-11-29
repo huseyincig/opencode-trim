@@ -61,7 +61,24 @@ export function normalizeSnapshot(raw: any): any {
       thresholds: { start: n(th.start), force: n(th.force), critical: n(th.critical) },
     },
     context: { known: b(c.known) === true, estimatedTokens: n(c.estimatedTokens), estimatedChars: n(c.estimatedChars), usableTokens: n(c.usableTokens), limitTokens: n(c.limitTokens), ratio: n(c.ratio), source: safeText(c.source), media: b(c.media), at: n(c.at), breakdown: bd, diagnostics: diag },
-    shell: { known: b(sh.known) === true, runs: n(sh.runs), changed: n(sh.changed), savedChars: n(sh.savedChars) },
+    shell: {
+      known: b(sh.known) === true,
+      runs: n(sh.runs),
+      changed: n(sh.changed),
+      savedChars: n(sh.savedChars),
+      active: n(sh.active),
+      stale: n(sh.stale),
+      duplicateRunning: n(sh.duplicateRunning),
+      failed: n(sh.failed),
+      activeItems: Array.isArray(sh.activeItems)
+        ? sh.activeItems.slice(0, 3).map((it: any) => ({
+            label: safeText(it?.label, 28) ?? "shell",
+            elapsedMs: n(it?.elapsedMs) ?? 0,
+            state: it?.state === "stale" ? "stale" : "running",
+            duplicate: b(it?.duplicate) === true,
+          }))
+        : [],
+    },
     filtering: { known: b(f.known) === true, runs: n(f.runs), changed: n(f.changed), savedChars: n(f.savedChars) },
     pruning: { known: b(p.known) === true, calls: n(p.calls), drops: n(p.drops), removedChars: n(p.removedChars), lastReason: safeText(p.lastReason), lastAt: n(p.lastAt), allowNewDrops: b(p.allowNewDrops) },
     cache: { policy: safeText(ca.policy, 12), allowNewDrops: b(ca.allowNewDrops), at: n(ca.at) },
@@ -73,7 +90,9 @@ export function normalizeSnapshot(raw: any): any {
     },
     memory: {
       enabled: b(m.enabled), active: b(m.active), error: m.error === null || m.error === undefined || m.error === false ? null : safeText(typeof m.error === "string" ? m.error : "error", 20) ?? "error",
-      summaries: n(m.summaries), searches: n(m.searches), searchResults: n(m.searchResults), lastSummaryAt: n(m.lastSummaryAt), dbBytes: n(m.dbBytes),
+      summaries: n(m.summaries), searches: n(m.searches), searchResults: n(m.searchResults),
+      recalls: n(m.recalls), recallHits: n(m.recallHits), recallMisses: n(m.recallMisses), recallChars: n(m.recallChars),
+      lastSummaryAt: n(m.lastSummaryAt), dbBytes: n(m.dbBytes),
       vaultRefs: n(m.vaultRefs), vaultChars: n(m.vaultChars),
       sessionCompactions: n(m.sessionCompactions), sessionAutoCompactions: n(m.sessionAutoCompactions), sessionManualCompactions: n(m.sessionManualCompactions),
       sessionLastCompactionAt: n(m.sessionLastCompactionAt), sessionLastCompactionReason: m.sessionLastCompactionReason === "auto" || m.sessionLastCompactionReason === "manual" ? m.sessionLastCompactionReason : null,
@@ -171,7 +190,7 @@ function totalSaved(snap: any): number | null {
   return any ? sum : null
 }
 
-export const TRIM_VERSION = "0.12.6"
+export const TRIM_VERSION = "0.13.0"
 
 export const SECTION_TITLES: Record<string, string> = { context: "Context", optimization: "Optimization", compaction: "Compaction", memory: "Memory" }
 
@@ -791,6 +810,15 @@ export function buildSidebarModel(raw: any, now: number = Date.now(), options: a
   if (effectivePolicy) {
     detailRows.push({ key: "cache", label: "Cache", parts: [effectivePolicy], value: effectivePolicy, tone: cacheTone })
   }
+  const activeShell = snap?.shell?.active ?? 0
+  if (activeShell > 0) {
+    const firstItem = Array.isArray(snap?.shell?.activeItems) ? snap.shell.activeItems[0] : null
+    const fmtSec = (ms: number): string => ms >= 60_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.max(0, Math.round(ms / 1000))}s`
+    const shParts = [`${fmtCount(activeShell)} active`]
+    if (firstItem) shParts.push(`${firstItem.label} ${fmtSec(firstItem.elapsedMs)}`)
+    const hasStale = (snap?.shell?.stale ?? 0) > 0
+    detailRows.push({ key: "shell", label: "Shell", parts: shParts, value: shParts.join(" | "), tone: hasStale ? "warning" : "accent" })
+  }
   if (mem) {
     if (mem.error) {
       detailRows.push({ key: "memory", label: "Memory", parts: ["error " + mem.error], value: "error " + mem.error, tone: "error" })
@@ -894,6 +922,16 @@ export function buildGainReport(raw: any, now: number = Date.now(), options: any
     lines.push(`  shell: ${sh}`)
     lines.push(`  filter: ${fi}`)
     lines.push(`  prune: ${pr}`)
+    const activeShell = snap.shell.active ?? 0
+    if (activeShell > 0) {
+      const fmtSec = (ms: number): string => ms >= 60_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.max(0, Math.round(ms / 1000))}s`
+      const items = (snap.shell.activeItems ?? []).slice(0, 3).map((it: any) => `${it.label} ${fmtSec(it.elapsedMs)}`)
+      lines.push(`Active shell: ${fmtCount(activeShell)}${items.length ? ` (${items.join(", ")})` : ""}`)
+    }
+    const recalls = snap.memory.recalls ?? 0
+    if (recalls > 0) {
+      lines.push(`  recalls: ${fmtCount(recalls)} (${fmtCount(snap.memory.recallHits ?? 0)} hit, ${fmtCount(snap.memory.recallMisses ?? 0)} miss)`)
+    }
   }
   for (const d of model.detailLines) {
     lines.push(`${d.text}`)

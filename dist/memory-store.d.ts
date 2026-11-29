@@ -1,10 +1,12 @@
 import { redactSecrets } from './redact.ts';
 export { redactSecrets };
 export declare const VAULT_REF_PATTERN: RegExp;
+export type VaultCompleteness = 'raw-observed' | 'redacted-original' | 'compressed' | 'partial-retention';
 export interface VaultLookupResult {
     found: boolean;
     id: string;
     reason?: 'invalid_ref_format' | 'missing_or_expired';
+    completeness?: VaultCompleteness;
     mode?: 'item' | 'list' | 'search';
     tool?: string | null;
     target?: string | null;
@@ -115,6 +117,7 @@ export declare function openMemoryStore({ dbPath, retentionDays, maxResults, max
         ref_id: any;
         line_count: number;
         truncated: boolean;
+        completeness: VaultCompleteness;
     };
     hasVault(vaultProject: unknown, refId: unknown, now?: number): boolean;
     listVault({ project: vaultProject, tool, target, limit, now }?: {

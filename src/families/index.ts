@@ -28,8 +28,14 @@ import * as pip from "./pip.ts";
 import * as uv from "./uv.ts";
 import * as curl from "./curl.ts";
 import * as wget from "./wget.ts";
+import * as mypy from "./mypy.ts";
+import * as next from "./next.ts";
+import * as gh from "./gh.ts";
+import * as find from "./find.ts";
+import * as ls from "./ls.ts";
+import * as tree from "./tree.ts";
 
-const modules = [git, npm, pnpm, bun, cargo, pytest, vitest, jest, tsc, eslint, biome, go, ruff, prettier, playwright, docker, kubectl, terraform, gradle, make, pip, uv, curl, wget];
+const modules = [git, npm, pnpm, bun, cargo, pytest, vitest, jest, tsc, eslint, biome, go, ruff, prettier, playwright, docker, kubectl, terraform, gradle, make, pip, uv, curl, wget, mypy, next, gh, find, ls, tree];
 export const FAMILIES = Object.freeze(
   modules
     .map((m) => ({ id: m.id, priority: m.priority ?? 10, match: m.match, compress: m.compress }))

@@ -2,12 +2,19 @@ import { applyCustomRules, applyLineFilters, isProtectedCommand, programOf } fro
 import { compressPassingTests } from "./runners.ts";
 import { FAMILIES } from "./families/index.ts";
 import { gitSubcommands, hasTopLevelChain, shellWords, skipPrefixWords, splitSegments } from "./git.ts";
-import { SUMMARY as D_SUMMARY, FAILURE as D_FAILURE, WARNING as D_WARNING, STACK as D_STACK, CODE as D_CODE, hasFailureText, isDiagnosticLine, isExitNotice, isImportantLine } from "./diagnostics.ts";
+import { SUMMARY as D_SUMMARY, FAILURE as D_FAILURE, WARNING as D_WARNING, STACK as D_STACK, CODE as D_CODE, SUCCESS_ROW, extractDiagnosticManifest, manifestPreserved, hasFailureText, isDiagnosticLine, isExitNotice, isImportantLine } from "./diagnostics.ts";
+
+export type CompressionStatus = "unchanged" | "compacted" | "protected" | "bypassed";
+export type CompressionLossiness = "lossless" | "diagnostic-preserving";
 
 export interface CompressionResult {
   text: any;
   changed: boolean;
   reason?: string;
+  status?: CompressionStatus;
+  lossiness?: CompressionLossiness;
+  beforeChars?: number;
+  afterChars?: number;
 }
 export interface CompressionCacheStats {
   hits: number;
@@ -21,15 +28,12 @@ export interface CompressionCacheStats {
  * A conservative postcondition rejects a compacted output that loses an
  * important diagnostic indicator or exit failure status.
  */
-const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-_])/g;
-const FAILURE = /(?:\b(?:error|failed|failure|fatal|panic|exception|assertionerror|traceback|segmentation fault|unhandled rejection)\b|\berror\s+TS\d+\b|\bTS\d{4,5}\b|\b[EFW]\d{3,4}\b|\bE\d{3,}\b|\bFAIL\b|(?:^|\s)[✗✘✖✕❌]|^\s*×(?=\s))/i;
-const WARN = /\b(?:warning|warn|deprecated)\b/i;
+const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)|[PX^_][\s\S]{0,4096}?\x1b\\|[@-_])/g;
+const FAILURE = D_FAILURE;
+const WARN = D_WARNING;
 const SUMMARY = /(?:^\s*(?:Test Files|Test Suites:|Tests|Ran|BUILD\s+(?:SUCCESSFUL|FAILED)|Found\s+\d+\s+errors?|Checked\s+\d+\s+files?|Code style|Successfully installed|Installed\s+\d+\s+packages?|=+\s*\d+\s+(?:passed|failed)|exit\s*(?:code|status)|finished|completed|success|done)\b|\b\d+\s+(?:passed|failed|skipped|errors?|warnings?)\b)/im;
-const STACK = /(?:\bat\s+\S[^\n]{0,300}?:\d+(?::\d+)?\b|(?:^|\s)(?:File\s+"[^"\n]{1,300}", line \d+|Caused by:))/i;
-/** Central rule: failure/warning/summary/stack/anchor/code lines (local patterns plus src/diagnostics.js). */
-// Known success rows (✓/✔/√/ok/PASS) are not important merely because they carry a file:line anchor;
-// failure/warning/stack/code/summary content in such a row is still protected.
-const SUCCESS_ROW = /^\s{0,20}(?:[✓✔√]|ok\b|PASS\b)/;
+const STACK = D_STACK;
+/** Central rule: failure/warning/summary/stack/anchor/code lines (unified with src/diagnostics.ts). */
 const important = (line: string): boolean => {
   if (FAILURE.test(line) || WARN.test(line) || SUMMARY.test(line) || STACK.test(line) || D_SUMMARY.test(line)) return true;
   if (SUCCESS_ROW.test(line)) return D_FAILURE.test(line) || D_WARNING.test(line) || D_STACK.test(line) || D_CODE.test(line);
@@ -40,6 +44,52 @@ const important = (line: string): boolean => {
 const hasSignal = (text: string): boolean => FAILURE.test(text) || WARN.test(text) || /exit\s*(?:code|status)|\btim(?:ed\s+out|eout)\b/i.test(text) || isExitNotice(text);
 
 export function stripAnsi(input: string): string { return input.replace(ANSI, "").replace(/\r\n?/g, "\n"); }
+
+function applyBackspaces(line: string): string {
+  if (!line.includes("\x08")) return line;
+  const chars: string[] = [];
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "\x08") {
+      if (chars.length > 0) chars.pop();
+    } else {
+      chars.push(ch);
+    }
+  }
+  return chars.join("");
+}
+
+/**
+ * Bounded terminal control-sequence normalizer:
+ * - Strips ANSI CSI, OSC (titles/hyperlinks), DCS/APC/PM/SOS, and 2-byte ESC sequences.
+ * - Preserves CRLF line breaks while collapsing lone-CR progress overwrites to the
+ *   final non-empty frame — without ever dropping an earlier diagnostic CR frame.
+ * - Resolves bounded backspace spinner overwrites.
+ */
+export function normalizeTerminalText(input: string): string {
+  if (typeof input !== "string" || !input) return "";
+  const stripped = input.replace(ANSI, "").replace(/\r\n/g, "\n");
+  if (!stripped.includes("\r") && !stripped.includes("\x08")) return stripped;
+  const rawLines = stripped.split("\n");
+  const out: string[] = [];
+  for (const rawLine of rawLines) {
+    if (!rawLine.includes("\r")) {
+      out.push(applyBackspaces(rawLine));
+      continue;
+    }
+    const frames = rawLine.split("\r").map(applyBackspaces).filter((f) => f.length > 0);
+    if (!frames.length) {
+      out.push("");
+      continue;
+    }
+    const last = frames[frames.length - 1];
+    for (let i = 0; i < frames.length - 1; i++) {
+      if (important(frames[i]) && frames[i] !== last) out.push(frames[i]);
+    }
+    out.push(last);
+  }
+  return out.join("\n");
+}
 
 export function tokenizeCommand(command: unknown): string[] {
   if (typeof command !== "string") return [];
@@ -293,12 +343,66 @@ export function collapseRepetitionLoops(text: string): string {
   return changed ? result.join("\n") : out;
 }
 
+const TEMPLATE_VAR_RE = /\b(?:0x[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\d+(?:\.\d+)?(?:ms|us|ns|s|m|h|kb|mb|gb|b|%)?)\b/gi;
+
+function templateSkeleton(line: string): string | null {
+  if (!line || line.length > 2000) return null;
+  const trimmed = line.trim();
+  if (trimmed.length < 12 || important(line)) return null;
+  // Conservative template key: keep the leading prefix up to the first `:` or `=` intact
+  // so distinct message categories/identifiers never collapse into each other.
+  let splitAt = -1;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === ":" || ch === "=") { splitAt = i + 1; break; }
+  }
+  if (splitAt < 2 || splitAt >= trimmed.length) return null;
+  const head = trimmed.slice(0, splitAt);
+  const tail = trimmed.slice(splitAt);
+  const normTail = tail.replace(TEMPLATE_VAR_RE, "<#>");
+  if (normTail === tail) return null;
+  return `${head}${normTail}`;
+}
+
+/**
+ * Conservatively fold runs of >= 5 consecutive non-diagnostic lines sharing an identical
+ * prefix and variable-value template, retaining first and last samples. Linear O(n).
+ */
+export function foldTemplateRuns(text: string): string {
+  if (typeof text !== "string" || !text.includes("\n")) return text;
+  const lines = text.split("\n");
+  if (lines.length < 6) return text;
+  const out: string[] = [];
+  let changed = false;
+  let i = 0;
+  while (i < lines.length) {
+    const sk = templateSkeleton(lines[i]);
+    if (sk === null) {
+      out.push(lines[i]);
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < lines.length && templateSkeleton(lines[j]) === sk) j++;
+    const count = j - i;
+    if (count >= 5) {
+      out.push(lines[i], `[${count - 2} similar lines omitted]`, lines[j - 1]);
+      changed = true;
+    } else {
+      for (let k = i; k < j; k++) out.push(lines[k]);
+    }
+    i = j;
+  }
+  return changed ? out.join("\n") : text;
+}
+
 function applyStructuralCleaners(text: string): string {
   let out = scrubBlobs(text);
   out = filterDebugLogs(out);
   out = collapseStackTraces(out);
   out = collapseTablePadding(out);
   out = collapseRepetitionLoops(out);
+  out = foldTemplateRuns(out);
   return out;
 }
 
@@ -475,20 +579,20 @@ function failedExit(exitCode: number | undefined, output: string): boolean {
   return /(?:^|\n)(?:Process exited with code [1-9]\d*|exit code: [1-9]\d*|command failed|ELIFECYCLE|npm error)/im.test(output);
 }
 
-/** Every failure, warning, stack frame and summary line from the original must survive. */
+/** Every failure, warning, stack frame, exit code and summary line from the original must survive. */
 function preservesImportant(original: string, candidate: string, limit: number = 400, failClosed: boolean = false): boolean {
-  const checked = [];
-  for (const line of stripAnsi(original).split("\n")) {
+  const cleanOriginal = stripAnsi(original);
+  const manifest = extractDiagnosticManifest(cleanOriginal, { maxImportant: limit, excludeSuccessAnchors: true });
+  if (!manifestPreserved(manifest, candidate, { failClosedOnOverflow: failClosed })) return false;
+  let checked = 0;
+  for (const line of cleanOriginal.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (important(line)) {
-      // On a failing command, more important lines than we can verify means unverifiable: keep raw.
-      if (checked.length >= limit) { if (failClosed) return false; break; }
-      checked.push(trimmed);
+      if (checked >= limit) { if (failClosed) return false; break; }
+      checked++;
+      if (!candidate.includes(trimmed)) return false;
     }
-  }
-  for (const line of checked) {
-    if (!candidate.includes(line)) return false;
   }
   return true;
 }
@@ -507,17 +611,36 @@ function acceptCandidate(original: string, candidate: string | null | undefined,
     if (isExitNotice(original) && !isExitNotice(candidate)) return null;
   }
   if (candidate.length >= original.length * (1 - options.minSavingsRatio)) return null;
-  return { text: candidate, changed: true, reason };
+  const losslessFamily = reason === "family:find";
+  return {
+    text: candidate,
+    changed: true,
+    reason,
+    status: "compacted",
+    lossiness: losslessFamily ? "lossless" : "diagnostic-preserving",
+    beforeChars: original.length,
+    afterChars: candidate.length,
+  };
+}
+
+export function compressionStatusOf(res: CompressionResult | null | undefined): CompressionStatus {
+  if (!res) return "bypassed";
+  if (res.status) return res.status;
+  if (res.changed) return "compacted";
+  if (res.reason === "protected-command" || res.reason === "structured" || res.reason === "diagnostic-protected" || res.reason === "failure-protected" || res.reason === "exit-protected" || res.reason === "summary-protected") return "protected";
+  if (res.reason === "non-text" || res.reason === "scan-limit") return "bypassed";
+  return "unchanged";
 }
 
 export function compressOutput({ command = "", text, exitCode, options, externalFailureNotice = false }: { command?: string; text: any; exitCode?: number; options: any; externalFailureNotice?: boolean }): CompressionResult {
   if (typeof text !== "string") return { text, changed: false, reason: "non-text" };
-  if (text.length < options.minOutputChars) return {text, changed:false,reason:"short"};
+  const beforeChars = text.length;
+  if (beforeChars < options.minOutputChars) return { text, changed: false, reason: "short" };
   // Avoid pathological CPU/memory use on multi-megabyte stdout floods.
-  if (text.length > options.maxInputScanChars) return {text,changed:false,reason:"scan-limit"};
-  if (isProtectedCommand(command)) return {text,changed:false,reason:"protected-command"};
-  const ansiStripped = text.includes("\x1b") ? stripAnsi(text) : text;
-  if (looksStructured(ansiStripped) || ansiStripped.includes("\u0000") || /[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(ansiStripped)) return {text,changed:false,reason:"structured"};
+  if (beforeChars > options.maxInputScanChars) return { text, changed: false, reason: "scan-limit" };
+  if (isProtectedCommand(command)) return { text, changed: false, reason: "protected-command" };
+  const ansiStripped = (text.includes("\x1b") || text.includes("\x08")) ? normalizeTerminalText(text) : text;
+  if (looksStructured(ansiStripped) || ansiStripped.includes("\u0000") || /[\x01-\x07\x0b\x0c\x0e-\x1f\x7f]/.test(ansiStripped)) return { text, changed: false, reason: "structured" };
   const cacheKey = lruKey(command, exitCode, externalFailureNotice, options, text);
   if (cacheKey !== null) {
     const cached = compressionLru.get(cacheKey);
@@ -574,7 +697,7 @@ export function compressOutput({ command = "", text, exitCode, options, external
     const accepted = acceptCandidate(work, candidate, ctx, options, `family:${family.id}`);
     if (accepted && (!customDropped || accepted.text.length < text.length * (1 - options.minSavingsRatio))) return memo(accepted);
   }
-  const normalized = deduplicateConsecutive(applyStructuralCleaners(stripAnsi(work)));
+  const normalized = deduplicateConsecutive(applyStructuralCleaners(normalizeTerminalText(work)));
   // Filter noise before the expensive signal selection. Never strip error
   // markers, summaries, trace frames or file:line references.
   const filtered = applyLineFilters(command, normalized, options);
@@ -625,7 +748,15 @@ export function compressOutput({ command = "", text, exitCode, options, external
   const originalSummary = lines.filter((line: string)=>SUMMARY.test(line));
   if (originalSummary.length && !originalSummary.some((line: string)=>candidate.includes(line))) return memo({text,changed:false,reason:"summary-protected"});
   if (candidate.length >= text.length * (1 - options.minSavingsRatio)) return memo({text,changed:false,reason:"insufficient-savings"});
-  return memo({text:candidate,changed:true,reason:filtered.dropped ? `${cmdKind}:filtered` : cmdKind});
+  return memo({
+    text: candidate,
+    changed: true,
+    reason: filtered.dropped ? `${cmdKind}:filtered` : cmdKind,
+    status: "compacted",
+    lossiness: "diagnostic-preserving",
+    beforeChars,
+    afterChars: candidate.length,
+  });
 }
 
 /** Restrict non-shell tool filtering to lossless duplicate folding; do not

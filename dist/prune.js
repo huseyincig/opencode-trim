@@ -1193,7 +1193,7 @@ export function isTrimMeshProtected(part, msg, sessionID) {
     }
     return false;
 }
-const VERIFY_RUNNER_DIRECT = new Set(['pytest', 'vitest', 'jest', 'tsc', 'eslint', 'biome', 'ruff']);
+const VERIFY_RUNNER_DIRECT = new Set(['pytest', 'vitest', 'jest', 'tsc', 'eslint', 'biome', 'ruff', 'mypy', 'pyright', 'basedpyright', 'oxlint']);
 const VERIFY_PKG_MGR = new Set(['npm', 'pnpm', 'bun', 'yarn']);
 const VERIFY_LAUNCHERS = new Set(['npx', 'bunx']);
 function isVerificationSegment(seg) {
@@ -1922,20 +1922,25 @@ export function pruneContext(event, options, settings = {}) {
     }
     // Economic break-even gate on verified warm provider caches: keep replaying already-committed
     // drops, but defer small net-new cache busts until savings justify the prefix rewrite cost.
+    // In critical band (94%..99.9%) still require cacheMinSavingsChars so single tiny tool drops
+    // batch together instead of busting a warm prompt cache every turn; emergency >= 100% bypasses.
     let warmCacheDeferred = false;
-    if (settings.warmCache === true && settings.coldCache !== true && !critical && !hasDirectiveTargets && operations.length > 0) {
+    const emergency = normalizedRatio >= 1.0;
+    if (settings.warmCache === true && settings.coldCache !== true && !emergency && !hasDirectiveTargets && operations.length > 0) {
         const newOps = operations.filter(e => !plannedDrops.has(e.id));
         if (newOps.length > 0) {
             const newSaved = newOps.reduce((sum, e) => sum + Math.max(0, e.length - minLenOf(e)), 0);
-            const activeChars = typeof settings.pressure?.estimatedChars === 'number' && settings.pressure.estimatedChars > 0 ? settings.pressure.estimatedChars : total;
-            const roi = evaluateCacheBreakEven({
-                savedChars: newSaved,
-                remainingChars: Math.max(0, activeChars - newSaved),
-                isColdCache: false,
-                isCritical: false,
-                minSavingsChars: options.cacheMinSavingsChars ?? 6000,
-            });
-            if (!roi.allow) {
+            const minFloor = options.cacheMinSavingsChars ?? 6000;
+            const allow = critical
+                ? newSaved >= minFloor
+                : evaluateCacheBreakEven({
+                    savedChars: newSaved,
+                    remainingChars: Math.max(0, (typeof settings.pressure?.estimatedChars === 'number' && settings.pressure.estimatedChars > 0 ? settings.pressure.estimatedChars : total) - newSaved),
+                    isColdCache: false,
+                    isCritical: false,
+                    minSavingsChars: minFloor,
+                }).allow;
+            if (!allow) {
                 const replays = operations.filter(e => plannedDrops.has(e.id));
                 operations.length = 0;
                 operations.push(...replays);

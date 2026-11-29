@@ -3,16 +3,16 @@
  * Families only remove low-value rows; compress.js independently verifies
  * that every diagnostic, stack frame and summary line survived.
  */
-import { hasSummaryText, isImportantLine } from "../diagnostics.js";
+import { FAILURE as D_FAILURE, WARNING as D_WARNING, STACK as D_STACK, ANCHOR as D_ANCHOR, hasSummaryText, isImportantLine } from "../diagnostics.js";
 const TEST_SUMMARY_LINE = /^\s{0,20}(?:Test Files\s+\d+|Test Suites:\s*\d+|Tests:\s*\d+|={2,}\s*\d+\s+(?:passed|failed)|\d+\s+passed\b|Ran\s+\d+\s+tests?|BUILD (?:SUCCESSFUL|FAILED))/i;
 // Shell/git command inspection lives in ../git.js; re-exported for compatibility.
 export { skipPrefixWords, splitSegments, shellWords, gitSubcommands } from "../git.js";
-export const FAILURE = /(?:\b(?:error|failed|failure|fatal|panic|exception|assertionerror|traceback|segmentation fault|unhandled rejection)\b|\berror\s+TS\d+\b|\bE\d{3,}\b|\bFAIL\b|✗|❌)/i;
-export const WARNING = /\b(?:warning|warn|deprecated)\b/i;
+export const FAILURE = D_FAILURE;
+export const WARNING = D_WARNING;
 export const SUMMARY = /(?:^\s*(?:Test Files|Test Suites:|Tests|Ran|BUILD\s+(?:SUCCESSFUL|FAILED)|Found\s+\d+\s+errors?|Checked\s+\d+\s+files?|Code style|Successfully installed|Installed\s+\d+\s+packages?|=+\s*\d+\s+(?:passed|failed)|exit\s*(?:code|status)|finished|completed|success|done)\b|\b\d+\s+(?:passed|failed|skipped|errors?|warnings?)\b)/im;
 // Quantifiers are bounded so adversarial single-line inputs stay linear.
-export const STACK = /(?:\bat\s+\S[^\n]{0,300}?:\d+(?::\d+)?\b|(?:^|\s)(?:File\s+"[^"\n]{1,300}", line \d+|Caused by:))/i;
-export const ANCHOR = /\b[\w.-]{1,120}(?:[/\\][\w.-]{1,120}){1,16}:\d+(?::\d+)?/;
+export const STACK = D_STACK;
+export const ANCHOR = D_ANCHOR;
 const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-_])/g;
 export function clean(text) {
     return typeof text === "string" ? text.replace(ANSI, "").replace(/\r\n?/g, "\n") : "";

@@ -65,6 +65,7 @@ export interface TrimOptions {
 export declare const DEFAULTS: Readonly<{
     enabled: true;
     shell: true;
+    shellObserver: false;
     toolFiltering: true;
     pruning: true;
     compactionInputPruning: false;

@@ -60,7 +60,7 @@ export declare class SessionWorkingState {
  * the notice is left intact. When the structured output mirrors the first
  * part, it is updated too so stored and model-visible text stay consistent.
  */
-export declare function processToolEvent(event: any, options: any, sink?: (info: any) => void, runtime?: any): boolean;
+export declare function processToolEvent(event: any, options: any, sink?: (info: any) => void, runtime?: any, vaultOverride?: any): boolean;
 /**
  * This plugin never calls a model, writes a database, spawns a process,
  * creates a tool, adds a prompt, or edits the user's OpenCode configuration.

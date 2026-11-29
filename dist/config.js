@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path';
 export const DEFAULTS = Object.freeze({
     enabled: true,
     shell: true,
+    shellObserver: false,
     toolFiltering: true,
     pruning: true,
     compactionInputPruning: false,
@@ -180,7 +181,7 @@ export function parseOptions(options = {}) {
         if (parsed.ratioCap !== undefined)
             result.contextWindowRatioCap = parsed.ratioCap;
     }
-    for (const key of ['enabled', 'shell', 'toolFiltering', 'pruning', 'compactionInputPruning', 'autoCompact', 'reduceTool', 'purgeErrorInputs', 'pruneHistoricalReasoning', 'pruneUnrelatedDiagnostics', 'supersedeWrites', 'pruneOldToolInputs', 'pruneAgedDiffs', 'pruneResolvedErrors', 'adaptivePruning']) {
+    for (const key of ['enabled', 'shell', 'shellObserver', 'toolFiltering', 'pruning', 'compactionInputPruning', 'autoCompact', 'reduceTool', 'purgeErrorInputs', 'pruneHistoricalReasoning', 'pruneUnrelatedDiagnostics', 'supersedeWrites', 'pruneOldToolInputs', 'pruneAgedDiffs', 'pruneResolvedErrors', 'adaptivePruning']) {
         if (typeof result[key] !== 'boolean')
             throw new TypeError(`opencode-trim: ${key} must be boolean`);
     }

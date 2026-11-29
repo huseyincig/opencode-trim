@@ -6,9 +6,10 @@ import { CODE, hasFailureText, isExitNotice, MAX_LINE, STACK, WARNING } from './
 import { isProtectedCommand } from './filters.ts';
 import { compressOutput, compactListPaths, dedupToolOutput, looksStructured, stripAnsi } from './compress.ts';
 import { buildPreviewNotice, isLiveDiskOutput, isTrimMeshProtected, pruneContext, recoverableNotice, type ReduceDirective } from './prune.ts';
-import { setupMemory, memoryDbBytes } from './memory.ts';
+import { setupMemory, memoryDbBytes, EXPAND_TOOL_NAME, TOOL_NAME } from './memory.ts';
 import { createTrimStats } from './stats.ts';
 import { TRIM_STATS_RPC } from './stats-rpc.ts';
+import { createShellObserver } from './shell-observer.ts';
 import { ContextCache } from './cache.ts';
 import { discoverModelLimits, ensureModelLimit, estimateRequest, resetModelLookupAttempts, sumPrunedMsgChars } from './pressure.ts';
 import { registerMeshPeer, wasMeshBounded, forgetMeshSession, MESH_METADATA_KEY } from './bridge.ts';
@@ -371,7 +372,7 @@ function hasDedupeDiagnostic(text: string): boolean {
  * the notice is left intact. When the structured output mirrors the first
  * part, it is updated too so stored and model-visible text stay consistent.
  */
-export function processToolEvent(event: any, options: any, sink?: (info: any) => void, runtime?: any): boolean {
+export function processToolEvent(event: any, options: any, sink?: (info: any) => void, runtime?: any, vaultOverride?: any): boolean {
   if(event?.status!=='completed')return false;
   const shell=SHELL_TOOLS.has(event?.tool);
   const isRead=event?.tool==='read';
@@ -403,7 +404,8 @@ export function processToolEvent(event: any, options: any, sink?: (info: any) =>
   }
   const isWebFetch=event?.tool==='webfetch';
   const virtThreshold=typeof options.virtualizeOutputChars==='number'&&Number.isSafeInteger(options.virtualizeOutputChars)?options.virtualizeOutputChars:0;
-  const virtVault=runtime?.vault&&typeof runtime.vault.store==='function'&&typeof runtime.vault.has==='function'?runtime.vault:null;
+  const rawVault=vaultOverride??runtime?.vault;
+  const virtVault=rawVault&&typeof rawVault.store==='function'&&typeof rawVault.has==='function'?rawVault:null;
   if(isRead){
     if(!options.toolFiltering||typeof dir!=='string'||!dir)return false;
   } else if(isWebFetch){
@@ -504,19 +506,22 @@ export function processToolEvent(event: any, options: any, sink?: (info: any) =>
       }
     }
   }
-  if(!usedDedupeStub&&!isRead&&virtThreshold>0&&virtVault&&event?.codemode!==true&&(!shell||code===undefined||code===0)&&!primaryNoticePresent&&primaryRaw!==null&&primaryFinal!==null&&primaryFinal.length>=virtThreshold&&!isLiveDiskOutput(event.tool,event.input)&&(!shell||!isProtectedCommand(command))){
+  const isOwnRecallTool=event?.tool===EXPAND_TOOL_NAME||event?.tool===TOOL_NAME;
+  if(!usedDedupeStub&&!isRead&&!isOwnRecallTool&&virtThreshold>0&&virtVault&&event?.codemode!==true&&(!shell||code===undefined||code===0)&&!primaryNoticePresent&&primaryRaw!==null&&primaryFinal!==null&&primaryFinal.length>=virtThreshold&&!isLiveDiskOutput(event.tool,event.input)&&(!shell||!isProtectedCommand(command))){
     const strippedRaw=primaryRaw.includes('\x1b')?stripAnsi(primaryRaw):primaryRaw;
     const strippedFinal=primaryFinal===primaryRaw?strippedRaw:(primaryFinal.includes('\x1b')?stripAnsi(primaryFinal):primaryFinal);
     const virtSafe=!looksStructured(strippedRaw)&&!looksStructured(strippedFinal)&&!strippedRaw.includes('\u0000')&&!strippedFinal.includes('\u0000')&&!isExitNotice(primaryRaw)&&!/\btimed out\b/i.test(primaryRaw)&&!hasDedupeDiagnostic(strippedRaw)&&!hasDedupeDiagnostic(strippedFinal);
     if(virtSafe){
-      const refId=`trm_${createHash('sha256').update(`${sid??''}\0virt\0${event.tool}\0${command}\0${primaryFinal}`).digest('hex').slice(0,32)}`;
+      // Archive raw observed output before compression so trim_expand recovers the pre-compression snapshot.
+      const archiveText=primaryRaw;
+      const refId=`trm_${createHash('sha256').update(`${sid??''}\0virt\0${event.tool}\0${command}\0${archiveText}`).digest('hex').slice(0,32)}`;
       try{
-        virtVault.store(refId,{name:event.tool,input:event.input,original:primaryFinal,length:primaryFinal.length},sid);
+        virtVault.store(refId,{name:event.tool,input:event.input,original:archiveText,length:archiveText.length},sid);
       }catch{/* best-effort vault store */}
       if(virtVault.has(refId)){
-        const lines=primaryFinal.split('\n').length;
-        const estTok=Math.max(1,Math.ceil(primaryFinal.length/3));
-        const notice=recoverableNotice(refId,event.tool,estTok,lines,{truncated:primaryFinal.length>1_000_000});
+        const lines=archiveText.split('\n').length;
+        const estTok=Math.max(1,Math.ceil(archiveText.length/3));
+        const notice=recoverableNotice(refId,event.tool,estTok,lines,{truncated:archiveText.length>1_000_000});
         const stub=buildPreviewNotice(primaryFinal,notice,4);
         if(stub.length<primaryFinal.length&&(!shell||keepsNotice(primaryRaw,stub))){
           const extraSaved=Math.max(0,primaryFinal.length-stub.length);
@@ -600,6 +605,8 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
   const cache=new ContextCache();
   const dedupeRing=new ToolDedupeRing(opts.dedupeWindow,opts.minOutputChars);
   const workingState=new SessionWorkingState();
+  const shellObserver=createShellObserver();
+  if(stats&&opts.shell)stats.setShellObserverProvider((sid?: string)=>shellObserver.snapshot(sid));
   const sessionPressure=new Map<string, number>();
   const autoCompactState=new Map<string, { inFlight: boolean; triggeredAt: number; turnsSince: number; lastMsgCount: number }>();
   const sessionIsChild=new Map<string, boolean>();
@@ -832,6 +839,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     cache.resetSession(sid);
     dedupeRing.reset(sid);
     workingState.reset(sid);
+    shellObserver.forgetSession(sid);
     sessionPressure.delete(sid);
     autoCompactState.delete(sid);
     sessionIsChild.delete(sid);
@@ -851,15 +859,45 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
   let subscriptionAbort: AbortController | null = null;
   const dispose=async()=>{
     try{subscriptionAbort?.abort();}catch{/* ignore */}
+    try{shellObserver.clear();}catch{/* ignore */}
     try{stats?.dispose();}catch{/* ignore */}
     if(rpcReg){const reg=rpcReg;rpcReg=null;await Promise.resolve().then(()=>reg.dispose()).catch(()=>{});}
   };
   try{
+    if(opts.shell&&opts.shellObserver){
+      registrations.push(valid(await ctx.tool.hook('execute.before',(event: any)=>{
+        try{
+          if(disposed||foreignEvent(event)||!SHELL_TOOLS.has(event?.tool))return;
+          const sessionID=toolSessionOf(event);
+          const cmd=typeof event?.input?.command==='string'?event.input.command:'';
+          shellObserver.observeStart({
+            location:localDir,
+            sessionID,
+            messageID:event?.messageID??event?.messageId,
+            callID:event?.id??event?.callID??event?.callId,
+            tool:event?.tool,
+            command:cmd,
+          });
+        }catch{/* Read-only observer: never block or mutate execution. */}
+      })));
+    }
     if(opts.shell||opts.toolFiltering){
       registrations.push(valid(await ctx.tool.hook('execute.after',(event: any)=>{
         try{
           if(disposed||foreignEvent(event))return;
           const sessionID=toolSessionOf(event);
+          if(opts.shell&&SHELL_TOOLS.has(event?.tool)){
+            const errMsg=event?.status==='error'?(event?.error?.message??String(event?.error??'')):undefined;
+            shellObserver.observeEnd({
+              location:localDir,
+              sessionID,
+              messageID:event?.messageID??event?.messageId,
+              callID:event?.id??event?.callID??event?.callId,
+              status:event?.status,
+              exitCode:exitCode(event),
+              errorMessage:errMsg,
+            });
+          }
           const effOpts=sessionID?effectiveToolOptions(opts,sessionPressure.get(sessionID)):opts;
           const rt={directory:localDir,dedupeRing,workingState,sessionID,vault:activeVault};
           if(!stats)processToolEvent(event,effOpts,undefined,rt);
@@ -1066,6 +1104,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
           }
         },
         onSearch:({sessionID,results}: any)=>stats?.recordMemorySearch({sessionID,results:Array.isArray(results)?results.length:0}),
+        onRecall:({sessionID,found,chars}: any)=>stats?.recordVaultRecall({sessionID,found,chars}),
         onClose:()=>{
           activeVault=null;
           forgetMemorySession=null;

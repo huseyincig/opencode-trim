@@ -1,10 +1,10 @@
 /** Command-aware, declarative, bounded line filters. No shell command execution. */
 import { isProtectedGit, skipPrefixWords } from "./git.js";
-import { isImportantLine, isExitNotice } from "./diagnostics.js";
+import { FAILURE as D_FAILURE, WARNING as D_WARNING, STACK as D_STACK, isImportantLine, isExitNotice } from "./diagnostics.js";
 const DIAGNOSTIC = /\b(?:fail(?:ed|ure)?|error|exception|fatal|panic|traceback|assertion|denied|unauthorized|warning|warn|deprecated|security|permission|vulnerab|critical|high severity|CVE-\d{4})\b|\bTS\d{4}\b|\bE\d{3,}\b|✗|❌/i;
 const SUMMARY = /(?:^\s*(?:Test Files|Test Suites:|Tests|Ran|BUILD\s+(?:SUCCESSFUL|FAILED)|Found\s+\d+\s+errors?|Checked\s+\d+\s+files?|Code style|Successfully installed|Installed\s+\d+\s+packages?|=+\s*\d+\s+(?:passed|failed)|exit\s*(?:code|status)|finished|completed|success|done)\b|\b\d+\s+(?:passed|failed|skipped|warnings?|errors?)\b)/im;
 const PATH = /\b(?:[\w.-]{1,120}[/\\]){1,16}[\w.-]{1,120}(?::\d+(?::\d+)?)?/;
-const STACK = /\bat\s+\S[^\n]{0,300}?:\d+(?::\d+)?\b|^\s*File\s+"[^"\n]{1,300}",\s+line\s+\d+|^\s*Caused by:/i;
+const STACK = D_STACK;
 const BUILTINS = {
     npm: [/^\s*(?:npm (?:notice|sill|verb)\b|\[={3,}>+\]\s*\d+%)/i],
     pnpm: [/^\s*(?:Progress:|Packages:\s+[+\-]|Downloading\s+\d)/i],
@@ -32,7 +32,7 @@ const BUILTINS = {
     go: [/^\s*go:\s+downloading\s+[^\n]+$/],
     pytest: [/^\s*\.{20,}(?:\s+\[\s*\d+%\])?\s*$/],
 };
-const PROTECTED_INPUT = /(?:^|\s)(?:git\s+(?:diff|show|blame|apply|patch)|openssl\b|gpg\b|base64\b|ssh-keygen\b|cat\s+[^|;]+(?:\.pem|\.key|\.env)\b|\b(?:head|tail|more|less|grep|rg|cat|sed|awk|nl|bat)\b[^|;&\n]*(?:\.env(?:\.\w+)?|\.pem|\.key|\.npmrc|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa)(?:_sk)?|secrets\.json)(?![\w.-]))/i;
+const PROTECTED_INPUT = /(?:^|\s)(?:git\s+(?:diff|show|blame|apply|patch)|gh\s+(?:api\b|(?:pr|issue)\s+diff\b|\S[^\n|;&]*\s--(?:json|jq|patch|raw)\b)|openssl\b|gpg\b|base64\b|ssh-keygen\b|cat\s+[^|;]+(?:\.pem|\.key|\.env)\b|\b(?:head|tail|more|less|grep|rg|cat|sed|awk|nl|bat)\b[^|;&\n]*(?:\.env(?:\.\w+)?|\.pem|\.key|\.npmrc|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa)(?:_sk)?|secrets\.json)(?![\w.-]))/i;
 const DECLARATIVE = Object.freeze(['program', 'dropPrefixes', 'dropExact']);
 const KNOWN_PROGRAMS = new Set(['npm', 'pnpm', 'bun', 'cargo', 'docker', 'kubectl', 'pip', 'uv', 'gradle', 'make', 'terraform', 'curl', 'wget', 'pytest', 'vitest', 'jest', 'tsc', 'eslint', 'biome', 'go', 'git', 'ruff', 'next', 'prettier', 'playwright', 'xcodebuild', 'helm', 'ansible', 'aws', 'psql', 'deno', 'gh']);
 const LAUNCHER_VALUE_OPTS = {
@@ -84,7 +84,7 @@ export function programOf(command) {
     }
     return '';
 }
-export function hasDiagnostic(line) { return DIAGNOSTIC.test(line) || SUMMARY.test(line) || STACK.test(line) || isImportantLine(line); }
+export function hasDiagnostic(line) { return DIAGNOSTIC.test(line) || D_FAILURE.test(line) || D_WARNING.test(line) || SUMMARY.test(line) || STACK.test(line) || isImportantLine(line); }
 export function hasFailure(line) { return DIAGNOSTIC.test(line) && /\b(?:fail(?:ed|ure)?|error|exception|fatal|panic|traceback|assertion|denied|unauthorized|vulnerab|CVE-\d{4})\b|\bTS\d{4}\b/i.test(line); }
 export function hasImportantPath(line) { return PATH.test(line) || STACK.test(line); }
 export function isProtectedCommand(command) { return typeof command === 'string' && (PROTECTED_INPUT.test(command) || isProtectedGit(command)); }

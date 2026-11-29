@@ -21,7 +21,7 @@ function newState(at) {
             seen: false, running: false, autoEvents: 0, manualEvents: 0, failedEvents: 0, lastAt: null, lastReason: null,
             beforeTokens: null, beforeChars: null, afterTokens: null, afterChars: null, afterRatio: null, verification: null, awaitingAfter: false,
         },
-        memory: { searches: 0, searchResults: 0 },
+        memory: { searches: 0, searchResults: 0, recalls: 0, recallHits: 0, recallMisses: 0, recallChars: 0 },
     };
 }
 export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout: setT = globalThis.setTimeout, clearTimeout: clearT = globalThis.clearTimeout, maxSessions = 256, emitIntervalMs = 250, } = {}) {
@@ -32,6 +32,7 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
     let timer = null;
     let disposed = false;
     let memoryProvider = null;
+    let shellObserverProvider = null;
     let memoryState = { active: false, error: null };
     const clock = () => { try {
         const t = now();
@@ -140,6 +141,12 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
         if (memory.enabled && memory.active) {
             memory.searches = s ? s.memory.searches : 0;
             memory.searchResults = s ? s.memory.searchResults : 0;
+            if (s && s.memory.recalls > 0) {
+                memory.recalls = s.memory.recalls;
+                memory.recallHits = s.memory.recallHits;
+                memory.recallMisses = s.memory.recallMisses;
+                memory.recallChars = s.memory.recallChars;
+            }
             try {
                 const m = memoryProvider?.(id);
                 if (m && typeof m === 'object') {
@@ -190,7 +197,34 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
                     ...(c.diagnostics ? { diagnostics: c.diagnostics } : {}),
                 }
                 : { known: false, estimatedTokens: null, estimatedChars: null, usableTokens: null, limitTokens: null, ratio: null, source: null, media: null, at: null },
-            shell: feature(s?.shell ?? { runs: 0, changed: 0, savedChars: 0 }, !!o.shell),
+            shell: (() => {
+                const base = feature(s?.shell ?? { runs: 0, changed: 0, savedChars: 0 }, !!o.shell);
+                if (o.shell && typeof shellObserverProvider === 'function') {
+                    try {
+                        const obs = shellObserverProvider(id);
+                        if (obs && typeof obs === 'object') {
+                            const active = intOf(obs.active) ?? 0;
+                            const failed = intOf(obs.failed) ?? 0;
+                            if (active > 0 || failed > 0) {
+                                base.active = active;
+                                base.stale = intOf(obs.stale) ?? 0;
+                                base.duplicateRunning = intOf(obs.duplicateRunning) ?? 0;
+                                base.failed = failed;
+                                base.activeItems = Array.isArray(obs.items)
+                                    ? obs.items.slice(0, 3).map((it) => ({
+                                        label: typeof it?.label === 'string' ? it.label.slice(0, 28) : 'shell',
+                                        elapsedMs: intOf(it?.elapsedMs) ?? 0,
+                                        state: it?.state === 'stale' ? 'stale' : 'running',
+                                        duplicate: it?.duplicate === true,
+                                    }))
+                                    : [];
+                            }
+                        }
+                    }
+                    catch { /* observer is best effort */ }
+                }
+                return base;
+            })(),
             filtering: feature(s?.filtering ?? { runs: 0, changed: 0, savedChars: 0 }, !!o.toolFiltering),
             pruning: o.pruning
                 ? { known: true, calls: p?.calls ?? 0, drops: p?.drops ?? 0, removedChars: p?.removedChars ?? 0, lastReason: p?.lastReason ?? null, lastAt: p?.lastAt ?? null, allowNewDrops: p?.allowNewDrops ?? null }
@@ -342,7 +376,18 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
                 s.memory.searchResults += intOf(results) ?? 0;
             });
         },
+        recordVaultRecall({ sessionID, found, chars } = {}) {
+            return mutate(sessionID, (s) => {
+                s.memory.recalls += 1;
+                if (found === true)
+                    s.memory.recallHits += 1;
+                else
+                    s.memory.recallMisses += 1;
+                s.memory.recallChars += intOf(chars) ?? 0;
+            });
+        },
         setMemoryProvider(fn) { memoryProvider = typeof fn === 'function' ? fn : null; },
+        setShellObserverProvider(fn) { shellObserverProvider = typeof fn === 'function' ? fn : null; },
         setMemoryState({ active, error } = {}) {
             memoryState = { active: active === true, error: typeof error === 'string' && error ? error.slice(0, 64) : null };
             if (disposed || typeof emit !== 'function')
@@ -370,7 +415,7 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
             }
         },
     };
-    for (const name of ['recordTool', 'recordContext', 'recordPrune', 'recordCompactionEvent', 'recordMemorySearch', 'setMemoryState']) {
+    for (const name of ['recordTool', 'recordContext', 'recordPrune', 'recordCompactionEvent', 'recordMemorySearch', 'recordVaultRecall', 'setMemoryState']) {
         api[name] = safe(api[name]);
     }
     const rawSnapshot = api.snapshot;
