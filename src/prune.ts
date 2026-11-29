@@ -462,6 +462,225 @@ function pathsMatchForStaleRead(readPath: string, writePath: string): boolean {
   if(!readPath||!writePath)return false;
   return readPath===writePath;
 }
+const SHELL_WRITE_VAL_FLAGS = new Set([
+  '-c', '--config', '--ignore-path', '--parser', '--plugin', '--tab-width', '--print-width',
+  '--config-path', '--resolve-plugins-relative-to', '--rulesdir', '--ext', '--format', '-f',
+  '--output-file', '-o', '--cache-location', '--fix-type', '--stdin-filename', '--edition',
+]);
+function isConcreteShellFileTarget(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || s === '.' || s === '..' || s === '-' || s === '/dev/null' || s.startsWith('-')) return false;
+  if (s.length > KEY_MAX || /[*?[\]$`<>|\r\n\x00]/.test(s)) return false;
+  return true;
+}
+function extractRedirectTargets(seg: string): string[] {
+  const targets: string[] = [];
+  let q = '';
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (q) {
+      if (ch === '\\' && q === '"' && i + 1 < seg.length) { i++; continue; }
+      if (ch === q) q = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"') { q = ch; continue; }
+    if (ch === '\\' && i + 1 < seg.length) { i++; continue; }
+    if (ch !== '>') continue;
+    let j = i + 1;
+    if (seg[j] === '>') j++;
+    // Skip fd duplication such as 2>&1
+    if (seg[j] === '&') continue;
+    while (j < seg.length && /\s/.test(seg[j])) j++;
+    if (j >= seg.length) continue;
+    let tok = '';
+    const tq = seg[j] === '"' || seg[j] === "'" ? seg[j++] : '';
+    while (j < seg.length) {
+      const c = seg[j];
+      if (tq) {
+        if (c === '\\' && tq === '"' && j + 1 < seg.length) { tok += seg[++j]; j++; continue; }
+        if (c === tq) { j++; break; }
+        tok += c;
+      } else {
+        if (/[\s;|&<>]/.test(c)) break;
+        if (c === '\\' && j + 1 < seg.length) { tok += seg[++j]; j++; continue; }
+        tok += c;
+      }
+      j++;
+    }
+    if (isConcreteShellFileTarget(tok)) targets.push(tok);
+    i = j - 1;
+  }
+  return targets;
+}
+/**
+ * Extract concrete canonical file paths modified by a completed mutating shell command
+ * (formatters, auto-fixers, git restore/checkout/rm, sed -i, rm/mv/cp/touch, or output redirects).
+ * Pure syntactic, bounded, fail-closed: globs, variables, check-only flags, and staged-only ops yield [].
+ */
+export function extractShellWritePaths(command: unknown, baseDir?: string): string[] {
+  if (typeof command !== 'string' || !command.trim() || command.length > 2048 || command.includes('\0')) return [];
+  const segments = splitSegments(command);
+  if (!segments.length || segments.length > 8) return [];
+  const found = new Set<string>();
+  const addTarget = (raw: string, dir?: string): void => {
+    if (found.size >= 32 || !isConcreteShellFileTarget(raw)) return;
+    const norm = normalizeTargetPath(raw, dir);
+    if (norm && norm !== '/dev/null') found.add(norm);
+  };
+  let curDir = baseDir;
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    for (const redir of extractRedirectTargets(seg)) addTarget(redir, curDir);
+    const words = shellWords(seg).slice(0, 48);
+    let idx = skipPrefixWords(words);
+    if (idx >= words.length) continue;
+    let prog = gitBase(words[idx]);
+    // Track chained `cd <dir>` within the same shell invocation.
+    if (prog === 'cd') {
+      const dirArg = words[idx + 1];
+      if (dirArg && isConcreteShellFileTarget(dirArg)) {
+        const nextDir = normalizeTargetPath(dirArg, curDir);
+        if (nextDir) curDir = nextDir;
+      }
+      continue;
+    }
+    // Unwrap npx/bunx and npm/pnpm/yarn/bun exec/dlx launchers to inspect the underlying formatter/linter.
+    if (prog === 'npx' || prog === 'bunx') {
+      idx++;
+      while (idx < words.length && words[idx].startsWith('-')) {
+        idx += (words[idx] === '-p' || words[idx] === '--package') ? 2 : 1;
+      }
+      if (idx >= words.length) continue;
+      prog = gitBase(words[idx]);
+    } else if (prog === 'npm' || prog === 'pnpm' || prog === 'yarn' || prog === 'bun') {
+      const sub = (words[idx + 1] ?? '').toLowerCase();
+      if (sub === 'exec' || sub === 'dlx' || sub === 'x') {
+        idx += 2;
+        while (idx < words.length && words[idx].startsWith('-')) idx++;
+        if (idx >= words.length) continue;
+        prog = gitBase(words[idx]);
+      } else {
+        continue;
+      }
+    }
+    // Trim any redirect tokens and their targets from positional argument scanning.
+    const args: string[] = [];
+    for (let k = idx + 1; k < words.length; k++) {
+      const tok = words[k];
+      if (/^(?:\d?>|>>|&>)/.test(tok)) {
+        if (/^(?:\d?>|>>|&>)$/.test(tok)) k++;
+        continue;
+      }
+      args.push(tok);
+    }
+    const collectPositionals = (list: string[], startAt = 0, valFlags = SHELL_WRITE_VAL_FLAGS): string[] => {
+      const out: string[] = [];
+      let afterDashDash = false;
+      for (let k = startAt; k < list.length; k++) {
+        const tok = list[k];
+        if (!afterDashDash && tok === '--') { afterDashDash = true; continue; }
+        if (!afterDashDash && tok.startsWith('-')) {
+          if (!tok.includes('=') && valFlags.has(tok)) k++;
+          continue;
+        }
+        out.push(tok);
+      }
+      return out;
+    };
+    if (prog === 'prettier') {
+      if (args.some((t) => t === '--write' || t === '-w')) {
+        for (const p of collectPositionals(args)) addTarget(p, curDir);
+      }
+    } else if (prog === 'eslint') {
+      if (args.some((t) => t === '--fix' || t === '--fix-type' || t.startsWith('--fix-type='))) {
+        for (const p of collectPositionals(args)) addTarget(p, curDir);
+      }
+    } else if (prog === 'biome') {
+      if (args.some((t) => t === '--write' || t === '--apply' || t === '--apply-unsafe')) {
+        const startAt = args[0] && !args[0].startsWith('-') && /^(?:check|format|lint|migrate)$/i.test(args[0]) ? 1 : 0;
+        for (const p of collectPositionals(args, startAt)) addTarget(p, curDir);
+      }
+    } else if (prog === 'ruff') {
+      const sub = (args[0] ?? '').toLowerCase();
+      if (sub === 'format' && !args.some((t) => t === '--check' || t === '--diff')) {
+        for (const p of collectPositionals(args, 1)) addTarget(p, curDir);
+      } else if (sub === 'check' && args.some((t) => t === '--fix')) {
+        for (const p of collectPositionals(args, 1)) addTarget(p, curDir);
+      }
+    } else if (prog === 'gofmt') {
+      if (args.some((t) => t === '-w')) {
+        for (const p of collectPositionals(args)) addTarget(p, curDir);
+      }
+    } else if (prog === 'rustfmt') {
+      if (!args.some((t) => t === '--check')) {
+        for (const p of collectPositionals(args)) addTarget(p, curDir);
+      }
+    } else if (prog === 'git') {
+      let g = 0;
+      let gitDir = curDir;
+      while (g < args.length && args[g].startsWith('-')) {
+        if (args[g] === '-C' && args[g + 1] && isConcreteShellFileTarget(args[g + 1])) {
+          gitDir = normalizeTargetPath(args[g + 1], curDir) || curDir;
+          g += 2;
+        } else {
+          g += GIT_VALUE.has(args[g]) ? 2 : 1;
+        }
+      }
+      const sub = (args[g] ?? '').toLowerCase();
+      const rest = args.slice(g + 1);
+      if (sub === 'checkout') {
+        const dd = rest.indexOf('--');
+        if (dd >= 0) {
+          for (const p of rest.slice(dd + 1)) addTarget(p, gitDir);
+        }
+      } else if (sub === 'restore') {
+        const hasStaged = rest.some((t) => t === '--staged' || t === '-S');
+        const hasWorktree = rest.some((t) => t === '--worktree' || t === '-W');
+        if (!hasStaged || hasWorktree) {
+          const gitVal = new Set(['-s', '--source', '--conflict']);
+          for (const p of collectPositionals(rest, 0, gitVal)) addTarget(p, gitDir);
+        }
+      } else if (sub === 'rm') {
+        if (!rest.some((t) => t === '--cached' || t === '-n' || t === '--dry-run')) {
+          for (const p of collectPositionals(rest, 0, new Set())) addTarget(p, gitDir);
+        }
+      }
+    } else if (prog === 'sed') {
+      const hasInPlace = args.some((t) => /^-(?:[A-Za-z]*i|-in-place)(?:=|$)/.test(t));
+      if (hasInPlace) {
+        let hasExplicitScript = false;
+        const pos: string[] = [];
+        for (let k = 0; k < args.length; k++) {
+          const tok = args[k];
+          if (tok === '--') { pos.push(...args.slice(k + 1)); break; }
+          if (tok === '-e' || tok === '-f' || tok === '--expression' || tok === '--file') {
+            hasExplicitScript = true;
+            k++;
+            continue;
+          }
+          if (tok.startsWith('-e') || tok.startsWith('-f') || tok.startsWith('--expression=') || tok.startsWith('--file=')) {
+            hasExplicitScript = true;
+            continue;
+          }
+          if (tok.startsWith('-')) continue;
+          pos.push(tok);
+        }
+        const files = hasExplicitScript ? pos : pos.slice(1);
+        for (const p of files) addTarget(p, curDir);
+      }
+    } else if (prog === 'rm' || prog === 'touch' || prog === 'truncate') {
+      const valF = prog === 'truncate' ? new Set(['-s', '--size', '-r', '--reference']) : new Set<string>();
+      for (const p of collectPositionals(args, 0, valF)) addTarget(p, curDir);
+    } else if (prog === 'mv') {
+      for (const p of collectPositionals(args, 0, new Set(['-t', '--target-directory', '-S', '--suffix']))) addTarget(p, curDir);
+    } else if (prog === 'cp') {
+      const pos = collectPositionals(args, 0, new Set(['-t', '--target-directory', '-S', '--suffix']));
+      if (pos.length >= 2) addTarget(pos[pos.length - 1], curDir);
+    }
+  }
+  return [...found];
+}
 function structured(text: string): boolean {
   const s=text.trimStart();
   if(/^-----BEGIN /i.test(s)||text.includes('\x00')) return true;
@@ -1302,8 +1521,14 @@ function candidates(event: any, opts: any, baseDir?: string, ctx?: CandidateCont
           collectOldToolInputCandidates(okCall,mi,callId,name,opts,out);
         }
       }
-      // Track passing verification shell runs to resolve earlier identical failures
+      // Track passing verification shell runs (for resolved-error pruning) and concrete
+      // mutating shell targets (for stale-read invalidation when files change via shell).
       if(role!=='user'&&(name==='shell'||name==='bash')&&!failure(part)&&(type!=='tool'||data(data(part,'state'),'status')==='completed')&&!trapped(input)){
+        const wd=safeString(data(input,'workdir')),cw=safeString(data(input,'cwd'));
+        const shBase=wd||cw||baseDir;
+        const shScope=`${wd}\0${cw}`;
+        const shPaths=extractShellWritePaths(data(input,'command'),shBase);
+        for(const sp of shPaths)fileWrites.push({mi,pi,path:sp,scope:shScope});
         const vk=verificationKey(input);
         const texts=vk?resultTexts(part):[];
         if(vk&&!texts.some((t)=>diagnosticText(t))){

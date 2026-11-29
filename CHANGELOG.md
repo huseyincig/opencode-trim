@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.2 — 2026-11-30
+
+- **Shell-Mutated Stale-Read Invalidation (`src/prune.ts`)**:
+  - Added pure, bounded, fail-closed `extractShellWritePaths()` wired into `candidates()` for completed, zero-exit `shell`/`bash` invocations — with zero shell takeover, zero command mutation, and zero disk I/O.
+  - Detects concrete canonical file targets modified by formatters/auto-fixers (`prettier --write`, `eslint --fix`, `biome --write|--apply`, `ruff format|check --fix`, `gofmt -w`, `rustfmt`, including `npx`/`bunx`/`npm|pnpm|yarn|bun exec|dlx` wrappers), `git checkout -- <path>`, `git restore <path>` (excluding `--staged`-only), `git rm` (excluding `--cached`), `sed -i`, `rm`/`mv`/`cp`/`touch`/`truncate`, chained `cd <dir>`, and non-`/dev/null` output redirects (`>`/`>>`).
+  - Automatically invalidates earlier `read` outputs of the exact canonical file path as stale reads (`fileWrites`), while failing closed on check-only runs, globs/variables, failed/nonzero-exit shell runs, and protected instruction/secret files.
+- **Verification:** **`618 / 618`** tests passing across 39 suites (`npm run check` — strict `tsc --noEmit`, `dist/` build, 110-file syntax check, new `test/wp-shell-stale-read.test.ts` TDD regression suite).
+
 ## 0.13.1 — 2026-11-30
 
 - **Critical Fix: Live Tool-Char Accounting & Pressure-Aware Size Budget (`src/cache.ts`, `src/prune.ts`)**:

@@ -81,6 +81,12 @@ export { isArr as isPlainArray };
  * Never hashes mutable tool outputs, so the key stays invariant before and after pruning.
  */
 export declare function stableMessageKey(msg: any): string;
+/**
+ * Extract concrete canonical file paths modified by a completed mutating shell command
+ * (formatters, auto-fixers, git restore/checkout/rm, sed -i, rm/mv/cp/touch, or output redirects).
+ * Pure syntactic, bounded, fail-closed: globs, variables, check-only flags, and staged-only ops yield [].
+ */
+export declare function extractShellWritePaths(command: unknown, baseDir?: string): string[];
 /** True for tools that inspect live files/code on disk (should be re-read live, never vaulted as stale snapshots). */
 export declare function isLiveDiskTool(name: unknown): boolean;
 /** True for live-disk tools OR pure file/dir-reading shell commands (`sed -n`, `cat`, `head`, `tail`, `grep`, `rg`, `wc`, `ls`, `find`, `tree`, `nl`). */
