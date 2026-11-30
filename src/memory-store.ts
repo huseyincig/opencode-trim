@@ -1068,8 +1068,12 @@ export function openMemoryStore({
       if (typeof r.project !== 'string' || !r.project) throw new TypeError('project is required');
       if (typeof r.ref_id !== 'string' || !r.ref_id) throw new TypeError('ref_id is required');
       if (typeof r.text !== 'string' || !r.text) throw new TypeError('text is required');
-      // Redact the full text first so a secret spanning the truncation boundary is never cut mid-value.
-      const sliced = r.text;
+      // Redact up to MAX_TEXT_CHARS + 8 KB slack before final truncation so secrets straddling the
+      // 1M boundary are caught whole while adversarial multi-megabyte inputs stay strictly bounded.
+      const VAULT_REDACT_SLACK = 8192;
+      const sliced = r.text.length > MAX_TEXT_CHARS + VAULT_REDACT_SLACK
+        ? r.text.slice(0, MAX_TEXT_CHARS + VAULT_REDACT_SLACK)
+        : r.text;
       const rawRedacted = redactSecrets(sliced);
       const redacted = rawRedacted.length > MAX_TEXT_CHARS ? rawRedacted.slice(0, MAX_TEXT_CHARS) : rawRedacted;
       const rawTarget = str(r.target, 512);

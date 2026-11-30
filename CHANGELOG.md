@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.5 — 2026-11-30
+
+- **Prompt-Cache Preview Freezing & Live Notice Sizing (`src/cache.ts`, `src/prune.ts`)**:
+  - Added per-session `plannedPreview` tracking in `ContextCache` (with eviction sync and atomic rollback on write errors) so each committed drop replays with its original preview line count even when session pressure later escalates into `force` or `critical` bands — preventing mid-prefix rewrites on warm prompt caches.
+  - Refined `plannedNoticeChars()` in `pruneContext()` to estimate the actual replacement notice plus frozen preview length when computing live remaining tool chars.
+- **Security, Redaction & Fail-Closed Isolation Hardening (`src/redact.ts`, `src/memory-store.ts`, `src/memory.ts`, `src/config.ts`, `src/plugin.ts`, `src/git.ts`)**:
+  - **Expanded Secret Redaction (`src/redact.ts`):** Added `cookie`, `session`, `csrf`, and `xsrf` key patterns to both line and structured redaction, and resolved JSON `\u00XX` key-character escapes before pattern matching so unicode-escaped keys (e.g. `api\u005fkey`) cannot bypass scrubbing.
+  - **Boundary-Safe Bounded Vault Redaction & Strict Ref Validation (`src/memory-store.ts`):** `saveVault()` now redacts up to `MAX_TEXT_CHARS + 8192` slack before final `1,000,000`-char truncation so secrets straddling the boundary are scrubbed whole while keeping multi-megabyte inputs strictly bounded; `truncated` takes precedence over explicit `compressed` for `completeness: "partial-retention"`; `getVault()` enforces strict `VAULT_REF_PATTERN` (`^trm_[0-9a-f]{32}$`) before SQLite queries.
+  - **Opt-In Cross-Project Search & Complete Location Isolation (`src/config.ts`, `src/memory.ts`):** Added `memory.allowCrossProjectSearch` (default `false`) gating `trim_history_search({ scope: "all" })`; extended `locationState()` to inspect `e?.context` and `e?.session` alongside `e`/`e?.data`/`e?.properties`; failed closed on `<recent_work>` injection and `isChildSession()` when `ctx.session.get` is unavailable (`src/plugin.ts`).
+  - **Git Raw Diff Protection (`src/git.ts`):** Added `--raw` to `isPatchArg()` so `git log --raw` outputs remain byte-identical.
+- **Verification:** **`643 / 643`** tests passing across 39 suites (`npm run check` — strict `tsc --noEmit`, `dist/` build, 110-file syntax check, +23 new security/cache/redaction/isolation regression tests + `npm run bench`).
+
 ## 0.13.4 — 2026-11-30
 
 - **Accurate Restart-Stable Sidebar & `/trim` Statistics (`src/stats.ts`, `src/plugin.ts`, `src/tui-model.ts`)**:
