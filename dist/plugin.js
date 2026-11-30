@@ -723,7 +723,7 @@ export async function setupTrim(ctx) {
             return cached;
         }
         if (typeof ctx?.session?.get !== 'function')
-            return false;
+            return failClosed;
         try {
             const info = await ctx.session.get({ sessionID: sid });
             if (!obj(info))
@@ -883,7 +883,7 @@ export async function setupTrim(ctx) {
                 sessionPressure.set(sid, pressure.ratio);
             }
             if (sid && kind === 'context' && opts.pruneSubagents !== 'always') {
-                const child = await isChildSession(sid, event, false);
+                const child = await isChildSession(sid, event, true);
                 if (disposed)
                     return;
                 if (child) {

@@ -210,7 +210,8 @@ export class ContextCache {
         if (allowNewDrops && chars > budget * 1.25)
             entry.sizeMark = chars;
         const persistence = this.#persistence;
-        return { allowNewDrops, coldCache, warmCache, forceFlush, adaptiveTier, plannedDrops: entry.plannedDrops, ...(entry.hydratedDrops ? { hydratedDrops: entry.hydratedDrops } : {}),
+        const plannedPreview = (entry.plannedPreview ??= new Map());
+        return { allowNewDrops, coldCache, warmCache, forceFlush, adaptiveTier, plannedDrops: entry.plannedDrops, plannedPreview, ...(entry.hydratedDrops ? { hydratedDrops: entry.hydratedDrops } : {}),
             finish(ids, finishOpts) {
                 if (finishOpts?.deferred === true) {
                     if (crossedStartBand)
@@ -229,6 +230,10 @@ export class ContextCache {
                 // In-place eviction keeps the Set handed out by begin() valid.
                 while (entry.plannedDrops.size > MAX_PLANNED)
                     entry.plannedDrops.delete(entry.plannedDrops.values().next().value);
+                // Frozen preview counts live only as long as their planned drop.
+                for (const id of plannedPreview.keys())
+                    if (!entry.plannedDrops.has(id))
+                        plannedPreview.delete(id);
                 if (kind === 'context' && newlyAdded.length > 0 && typeof persistence?.save === 'function') {
                     try {
                         persistence.save(sid, newlyAdded);

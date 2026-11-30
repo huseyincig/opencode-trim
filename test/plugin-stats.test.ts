@@ -14,7 +14,7 @@ function harness(options = {}, { rpc = true, event = true, rpcRegister, events }
   const ctx = {
     options, location: { directory: '/proj/secret' },
     tool: { hook: async (name, fn) => { log.hooks.push(`tool:${name}`); toolCb = fn; return { dispose: async () => log.disposed.push(`tool:${name}`) }; } },
-    session: { hook: async (name, fn) => { log.hooks.push(`session:${name}`); hookFns[name] = fn; if (name === 'context') contextCb = fn; return { dispose: async () => log.disposed.push(`session:${name}`) }; } },
+    session: { get: async ({ sessionID }) => ({ id: sessionID }), hook: async (name, fn) => { log.hooks.push(`session:${name}`); hookFns[name] = fn; if (name === 'context') contextCb = fn; return { dispose: async () => log.disposed.push(`session:${name}`) }; } },
   };
   let handlers;
   if (rpc) {

@@ -27,7 +27,7 @@ const SECRET_PATTERNS = [
     [null, null],
     // KEY=value / KEY: value / "key": "value" for secret-looking names
     [
-        /(["']?\b[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|passwd|pwd|credential|private[_-]?key|auth|access[_-]?key)[A-Za-z0-9_.-]*["']?\s*[:=：]\s*)(?!\[REDACTED\])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&]+)/gi,
+        /(["']?\b[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|passwd|pwd|credential|private[_-]?key|auth|access[_-]?key|cookie|session|csrf|xsrf)[A-Za-z0-9_.-]*["']?\s*[:=：]\s*)(?!\[REDACTED\])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&]+)/gi,
         `$1${REDACTED}`,
     ],
     // PIN assignments and multilingual password/secret labels (CJK, Romance, Germanic)
@@ -99,7 +99,7 @@ function valueEnd(s, i) {
 }
 function redactStructured(text) {
     try {
-        const re = /(["']?)\b[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|passwd|pwd|credential|private[_-]?key|auth|access[_-]?key)[A-Za-z0-9_.-]*\1\s*[:=：]\s*/gi;
+        const re = /(["']?)\b[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|passwd|pwd|credential|private[_-]?key|auth|access[_-]?key|cookie|session|csrf|xsrf)[A-Za-z0-9_.-]*\1\s*[:=：]\s*/gi;
         let out = '';
         let last = 0;
         let n = 0;
@@ -153,7 +153,11 @@ export function stripRedactedAssignments(text) {
     return out + text.slice(last);
 }
 export function redactSecrets(text) {
-    let out = String(text ?? '');
+    // Resolve JSON \u00XX escapes of key-name characters so escaped secret keys (api\u005fkey) cannot bypass matching.
+    let out = String(text ?? '').replace(/\\u00([2-7][0-9a-f])/gi, (m, h) => {
+        const ch = String.fromCharCode(parseInt(h, 16));
+        return /[A-Za-z0-9_.-]/.test(ch) ? ch : m;
+    });
     for (const [re, rep] of SECRET_PATTERNS)
         out = re === null ? redactStructured(out) : out.replace(re, rep);
     return out;

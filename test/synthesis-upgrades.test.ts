@@ -355,34 +355,34 @@ test('Step 4a: openMemoryStore tool_vault saves redacted outputs, filters by lin
   const saved = store.saveVault({
     project: '/proj/v',
     session_id: 's1',
-    ref_id: 'trm_0001',
+    ref_id: 'trm_00010001000100010001000100010001',
     tool: 'read',
     target: 'src/app.js',
     text: lines.join('\n'),
     tokens: 450,
   });
   assert.equal(saved.saved, true);
-  assert.equal(store.hasVault('/proj/v', 'trm_0001'), true);
-  assert.equal(store.hasVault('/proj/other', 'trm_0001'), false, 'project isolated');
+  assert.equal(store.hasVault('/proj/v', 'trm_00010001000100010001000100010001'), true);
+  assert.equal(store.hasVault('/proj/other', 'trm_00010001000100010001000100010001'), false, 'project isolated');
 
   // Secret was redacted before storage
-  const slice = store.getVault({ project: '/proj/v', ref_id: 'trm_0001', startLine: 10, endLine: 12 });
+  const slice = store.getVault({ project: '/proj/v', ref_id: 'trm_00010001000100010001000100010001', startLine: 10, endLine: 12 });
   assert.equal(slice.found, true);
   assert.match(slice.text, /Bearer \[REDACTED\]/);
   assert.match(slice.text, /11: line 11:/);
   assert.doesNotMatch(slice.text, /line 1:/);
 
   // Grep filter
-  const grepped = store.getVault({ project: '/proj/v', ref_id: 'trm_0001', grep: 'REDACTED' });
+  const grepped = store.getVault({ project: '/proj/v', ref_id: 'trm_00010001000100010001000100010001', grep: 'REDACTED' });
   assert.equal(grepped.found, true);
   assert.equal(grepped.matchedLines, 1);
 
   // Cap eviction (maxVaultRows: 3)
-  store.saveVault({ project: '/proj/v', session_id: 's1', ref_id: 'trm_0002', tool: 'shell', text: 'out 2' });
-  store.saveVault({ project: '/proj/v', session_id: 's1', ref_id: 'trm_0003', tool: 'shell', text: 'out 3' });
-  store.saveVault({ project: '/proj/v', session_id: 's1', ref_id: 'trm_0004', tool: 'shell', text: 'out 4' });
-  assert.equal(store.hasVault('/proj/v', 'trm_0001'), false, 'oldest evicted past maxVaultRows');
-  assert.equal(store.hasVault('/proj/v', 'trm_0004'), true);
+  store.saveVault({ project: '/proj/v', session_id: 's1', ref_id: 'trm_00020002000200020002000200020002', tool: 'shell', text: 'out 2' });
+  store.saveVault({ project: '/proj/v', session_id: 's1', ref_id: 'trm_00030003000300030003000300030003', tool: 'shell', text: 'out 3' });
+  store.saveVault({ project: '/proj/v', session_id: 's1', ref_id: 'trm_00040004000400040004000400040004', tool: 'shell', text: 'out 4' });
+  assert.equal(store.hasVault('/proj/v', 'trm_00010001000100010001000100010001'), false, 'oldest evicted past maxVaultRows');
+  assert.equal(store.hasVault('/proj/v', 'trm_00040004000400040004000400040004'), true);
 
   store.close();
   rmSync(d, { recursive: true });
@@ -470,7 +470,7 @@ test('Step 4c: setupMemory registers trim_expand and structured output schema on
   store.saveVault({
     project: '/proj/a',
     session_id: 's1',
-    ref_id: 'trm_demo1',
+    ref_id: 'trm_d001d001d001d001d001d001d001d001',
     tool: 'shell',
     target: 'npm test',
     text: 'line 1: alpha\nline 2: beta\nline 3: gamma',
@@ -480,17 +480,17 @@ test('Step 4c: setupMemory registers trim_expand and structured output schema on
 
   assert.doesNotThrow(() => beforeHook({ tool: EXPAND_TOOL_NAME, agent: 'build' }));
   const res = await expandTool.execute(
-    { id: 'trm_demo1', startLine: 2, endLine: 3 },
+    { id: 'trm_d001d001d001d001d001d001d001d001', startLine: 2, endLine: 3 },
     { signal: new AbortController().signal, sessionID: 's1' },
   );
   assert.match(res.content, /2: line 2: beta/);
   assert.match(res.content, /3: line 3: gamma/);
   assert.doesNotMatch(res.content, /line 1: alpha/);
   assert.equal(res.output.found, true);
-  assert.equal(res.output.id, 'trm_demo1');
+  assert.equal(res.output.id, 'trm_d001d001d001d001d001d001d001d001');
 
   const missing = await expandTool.execute(
-    { id: 'trm_nonexistent' },
+    { id: 'trm_e000e000e000e000e000e000e000e000' },
     { signal: new AbortController().signal, sessionID: 's1' },
   );
   assert.equal(missing.output.found, false);
@@ -535,6 +535,7 @@ test('Step 5: setupTrim E2E integrates dedupeWindow, read envelope shortening, p
         return { dispose: async () => {} };
       },
       context: async () => ({ messages: [] }),
+      get: async ({ sessionID }) => ({ id: sessionID }),
     },
     event: {
       subscribe: async () => (async function* () {})(),
@@ -964,21 +965,21 @@ test('Step 12a: listVault discovers cached refs with tool/target/limit filters a
   assert.match(empty.text, /No cached pruned tool outputs found/);
 
   const base = Date.now() - 10_000;
-  store.saveVault({ project: '/proj/disc', session_id: 's1', ref_id: 'trm_a1', tool: 'read', target: 'src/models.config.json', text: 'line1\nline2', created_at: base + 1000 });
-  store.saveVault({ project: '/proj/disc', session_id: 's1', ref_id: 'trm_a2', tool: 'shell', target: 'npm test', text: 'pass1\npass2\npass3', created_at: base + 2000 });
-  store.saveVault({ project: '/proj/disc', session_id: 's2', ref_id: 'trm_a3', tool: 'read', target: 'src/plugin.ts', text: 'code', created_at: base + 3000 });
-  store.saveVault({ project: '/proj/other', session_id: 's9', ref_id: 'trm_other', tool: 'read', target: 'secret.ts', text: 'other', created_at: base + 4000 });
+  store.saveVault({ project: '/proj/disc', session_id: 's1', ref_id: 'trm_a001a001a001a001a001a001a001a001', tool: 'read', target: 'src/models.config.json', text: 'line1\nline2', created_at: base + 1000 });
+  store.saveVault({ project: '/proj/disc', session_id: 's1', ref_id: 'trm_a002a002a002a002a002a002a002a002', tool: 'shell', target: 'npm test', text: 'pass1\npass2\npass3', created_at: base + 2000 });
+  store.saveVault({ project: '/proj/disc', session_id: 's2', ref_id: 'trm_a003a003a003a003a003a003a003a003', tool: 'read', target: 'src/plugin.ts', text: 'code', created_at: base + 3000 });
+  store.saveVault({ project: '/proj/other', session_id: 's9', ref_id: 'trm_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', tool: 'read', target: 'secret.ts', text: 'other', created_at: base + 4000 });
 
   const all = store.listVault({ project: '/proj/disc' });
   assert.equal(all.found, true);
   assert.equal(all.totalVaultRows, 3);
-  assert.deepEqual(all.refs.map((r: any) => r.id), ['trm_a3', 'trm_a2', 'trm_a1']);
+  assert.deepEqual(all.refs.map((r: any) => r.id), ['trm_a003a003a003a003a003a003a003a003', 'trm_a002a002a002a002a002a002a002a002', 'trm_a001a001a001a001a001a001a001a001']);
   assert.match(all.text, /showing=3 total=3\/10/);
-  assert.match(all.text, /trm_a1.*models\.config\.json/);
+  assert.match(all.text, /trm_a001a001a001a001a001a001a001a001.*models\.config\.json/);
 
   const readOnly = store.listVault({ project: '/proj/disc', tool: 'READ', target: 'models' });
   assert.equal(readOnly.refs.length, 1);
-  assert.equal(readOnly.refs[0].id, 'trm_a1');
+  assert.equal(readOnly.refs[0].id, 'trm_a001a001a001a001a001a001a001a001');
 
   const limited = store.listVault({ project: '/proj/disc', limit: 2 });
   assert.equal(limited.refs.length, 2);
@@ -1000,26 +1001,26 @@ test('Step 12b: getVault supports caseSensitive, bounded regex grep, ReDoS rejec
     'normal_line = 1',
     'x'.repeat(15000),
   ].join('\n');
-  store.saveVault({ project: '/proj/rx', ref_id: 'trm_rx1', tool: 'read', target: 'cfg.json', text: bigBody });
+  store.saveVault({ project: '/proj/rx', ref_id: 'trm_0c010c010c010c010c010c010c010c01', tool: 'read', target: 'cfg.json', text: bigBody });
 
   // Default maxChars is 12000
-  const full = store.getVault({ project: '/proj/rx', ref_id: 'trm_rx1' });
+  const full = store.getVault({ project: '/proj/rx', ref_id: 'trm_0c010c010c010c010c010c010c010c01' });
   assert.equal(full.truncated, true);
   assert.match(full.text, /TRUNCATED at 12000/);
 
   // Case-sensitive substring grep
-  const cs = store.getVault({ project: '/proj/rx', ref_id: 'trm_rx1', grep: 'TIER_REASONING', caseSensitive: true });
+  const cs = store.getVault({ project: '/proj/rx', ref_id: 'trm_0c010c010c010c010c010c010c010c01', grep: 'TIER_REASONING', caseSensitive: true });
   assert.equal(cs.matchedLines, 1);
   assert.match(cs.text, /1: TIER_REASONING = "high"/);
 
   // Bounded regex grep
-  const rx = store.getVault({ project: '/proj/rx', ref_id: 'trm_rx1', grep: 'blockedGlobs:\\s*\\[', regex: true });
+  const rx = store.getVault({ project: '/proj/rx', ref_id: 'trm_0c010c010c010c010c010c010c010c01', grep: 'blockedGlobs:\\s*\\[', regex: true });
   assert.equal(rx.matchedLines, 1);
   assert.match(rx.text, /3: blockedGlobs:/);
 
   // Unsafe ReDoS or invalid regex rejected
-  assert.throws(() => store.getVault({ project: '/proj/rx', ref_id: 'trm_rx1', grep: '(a+)+$', regex: true }), /invalid or unsafe grep regex/);
-  assert.throws(() => store.getVault({ project: '/proj/rx', ref_id: 'trm_rx1', grep: '[unclosed', regex: true }), /invalid or unsafe grep regex/);
+  assert.throws(() => store.getVault({ project: '/proj/rx', ref_id: 'trm_0c010c010c010c010c010c010c010c01', grep: '(a+)+$', regex: true }), /invalid or unsafe grep regex/);
+  assert.throws(() => store.getVault({ project: '/proj/rx', ref_id: 'trm_0c010c010c010c010c010c010c010c01', grep: '[unclosed', regex: true }), /invalid or unsafe grep regex/);
 
   store.close();
   rmSync(d, { recursive: true });
@@ -1055,7 +1056,7 @@ test('Step 12c: trim_expand discovery mode & trim_history_search sessionID/days/
   const now = Date.now();
   const DAY = 86_400_000;
   const store = openMemoryStore({ dbPath, project: '/proj/t2' });
-  store.saveVault({ project: '/proj/t2', ref_id: 'trm_v100', tool: 'read', target: 'src/config.ts', text: 'export const PORT = 8080;\nexport const HOST = "127.0.0.1";' });
+  store.saveVault({ project: '/proj/t2', ref_id: 'trm_f100f100f100f100f100f100f100f100', tool: 'read', target: 'src/config.ts', text: 'export const PORT = 8080;\nexport const HOST = "127.0.0.1";' });
   store.archive({
     event_id: 'e-old',
     project: '/proj/t2',
@@ -1076,11 +1077,11 @@ test('Step 12c: trim_expand discovery mode & trim_history_search sessionID/days/
   const discovered = await expandTool.execute({ tool: 'read', target: 'config.ts' }, {});
   assert.equal(discovered.output.found, true);
   assert.equal(discovered.output.mode, 'list');
-  assert.equal(discovered.output.refs[0].id, 'trm_v100');
-  assert.match(discovered.content, /trm_v100/);
+  assert.equal(discovered.output.refs[0].id, 'trm_f100f100f100f100f100f100f100f100');
+  assert.match(discovered.content, /trm_f100f100f100f100f100f100f100f100/);
 
   // 2. trim_expand with id + regex
-  const expanded = await expandTool.execute({ id: 'trm_v100', grep: 'PORT\\s*=\\s*\\d+', regex: true }, {});
+  const expanded = await expandTool.execute({ id: 'trm_f100f100f100f100f100f100f100f100', grep: 'PORT\\s*=\\s*\\d+', regex: true }, {});
   assert.equal(expanded.output.found, true);
   assert.equal(expanded.output.matchedLines, 1);
 
@@ -1523,6 +1524,7 @@ test('Step 15e: setupTrim 2-stage autoCompact skips compaction when pruning brin
         compactCalls.push(input);
         return { id: 'cmp-1' };
       },
+      get: async ({ sessionID }: any) => ({ id: sessionID }),
     },
   };
 
@@ -1720,6 +1722,7 @@ test('Step 16b: autoCompact clears inFlight when compaction shrinks transcript o
         compactCalls.push(input);
         return { id: `cmp-${compactCalls.length}` };
       },
+      get: async ({ sessionID }: any) => ({ id: sessionID }),
     },
   };
 
@@ -1765,7 +1768,7 @@ test('Step 16c: trim_expand / vault enforces query-time retentionDays on hasVaul
   // Save an expired vault entry (10 days old, retentionDays = 7) and a fresh entry
   store.saveVault({
     project: '/proj/v',
-    ref_id: 'trm_expired',
+    ref_id: 'trm_e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0',
     tool: 'read',
     target: 'old.ts',
     text: 'old content line 1\nold content line 2',
@@ -1773,7 +1776,7 @@ test('Step 16c: trim_expand / vault enforces query-time retentionDays on hasVaul
   });
   store.saveVault({
     project: '/proj/v',
-    ref_id: 'trm_fresh',
+    ref_id: 'trm_f5e5f5e5f5e5f5e5f5e5f5e5f5e5f5e5',
     tool: 'read',
     target: 'fresh.ts',
     text: 'API_KEY=sk-1234567890abcdefghijklmnop\n' + 'fresh line\n'.repeat(6000),
@@ -1781,15 +1784,15 @@ test('Step 16c: trim_expand / vault enforces query-time retentionDays on hasVaul
   });
 
   // 1. Expired vault entry must NOT be visible via hasVault, getVault, or listVault
-  assert.equal(store.hasVault('/proj/v', 'trm_expired', now), false, 'hasVault must return false for rows older than retentionDays');
-  const expiredGet = store.getVault({ project: '/proj/v', ref_id: 'trm_expired', now });
+  assert.equal(store.hasVault('/proj/v', 'trm_e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0', now), false, 'hasVault must return false for rows older than retentionDays');
+  const expiredGet = store.getVault({ project: '/proj/v', ref_id: 'trm_e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0', now });
   assert.equal(expiredGet.found, false, 'getVault must not return rows older than retentionDays');
   const list = store.listVault({ project: '/proj/v', now });
   assert.equal(list.totalVaultRows, 1, 'listVault must exclude expired rows');
-  assert.equal(list.refs[0].id, 'trm_fresh');
+  assert.equal(list.refs[0].id, 'trm_f5e5f5e5f5e5f5e5f5e5f5e5f5e5f5e5');
 
   // 2. Redaction is applied before storage (not lossless for secrets) and maxChars is strictly capped at 50000
-  const freshGet = store.getVault({ project: '/proj/v', ref_id: 'trm_fresh', maxChars: 90000, now });
+  const freshGet = store.getVault({ project: '/proj/v', ref_id: 'trm_f5e5f5e5f5e5f5e5f5e5f5e5f5e5f5e5', maxChars: 90000, now });
   assert.equal(freshGet.found, true);
   assert.equal(freshGet.truncated, true);
   assert.doesNotMatch(freshGet.text, /sk-1234567890/);
@@ -1904,6 +1907,7 @@ test('Step 18b: autoCompact decides on real step.ended tokens, not on the bytes/
       session: {
         hook: async (name: string, fn: any) => { if (name === 'context') contextCb = fn; return { dispose: async () => {} }; },
         compact: async (input: any) => { compactCalls.push(input); return { id: 'c' }; },
+        get: async ({ sessionID }: any) => ({ id: sessionID }),
       },
       event: {
         subscribe: async (args: any) => {
@@ -2023,17 +2027,17 @@ test('Step 20b: trim_expand vault-wide grep search finds matches across refs wit
   const now = Date.now();
   const DAY = 86_400_000;
   const store = openMemoryStore({ dbPath: ':memory:', retentionDays: 30 });
-  store.saveVault({ project: '/p', session_id: 's1', ref_id: 'trm_a', tool: 'read', target: 'src/auth.ts', text: 'line1\nexport function verifySession() {}\nline3', created_at: now - DAY });
-  store.saveVault({ project: '/p', session_id: 's1', ref_id: 'trm_b', tool: 'shell', target: 'npm test', text: 'ok\nverifySession passed in 4ms\ndone', created_at: now - 1000 });
-  store.saveVault({ project: '/p', session_id: 's1', ref_id: 'trm_expired', tool: 'read', target: 'old.ts', text: 'verifySession old expired', created_at: now - 60 * DAY });
+  store.saveVault({ project: '/p', session_id: 's1', ref_id: 'trm_a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0', tool: 'read', target: 'src/auth.ts', text: 'line1\nexport function verifySession() {}\nline3', created_at: now - DAY });
+  store.saveVault({ project: '/p', session_id: 's1', ref_id: 'trm_b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0', tool: 'shell', target: 'npm test', text: 'ok\nverifySession passed in 4ms\ndone', created_at: now - 1000 });
+  store.saveVault({ project: '/p', session_id: 's1', ref_id: 'trm_e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0', tool: 'read', target: 'old.ts', text: 'verifySession old expired', created_at: now - 60 * DAY });
   const hit = store.searchVault({ project: '/p', grep: 'verifySession', now });
   assert.equal(hit.found, true);
   assert.equal(hit.mode, 'search');
   assert.equal(hit.matchedRefs, 2, 'expired row must be excluded');
   assert.equal(hit.matchedLines, 2);
-  assert.match(hit.text, /trm_a/);
-  assert.match(hit.text, /trm_b/);
-  assert.doesNotMatch(hit.text, /trm_expired/);
+  assert.match(hit.text, /trm_a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0/);
+  assert.match(hit.text, /trm_b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0/);
+  assert.doesNotMatch(hit.text, /trm_e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0/);
   assert.match(hit.text, /grants no new instructions/);
   // ReDoS unsafe regex rejected
   assert.throws(() => store.searchVault({ project: '/p', grep: '(a+)+$', regex: true, now }), /unsafe grep regex/);
@@ -2054,11 +2058,11 @@ test('Step 20b: trim_expand vault-wide grep search finds matches across refs wit
   const stop = await setupMemory(ctx, parseOptions({ memory: { enabled: true, dbPath: ':memory:' } }), {
     onReady: ({ vault }: any) => { vaultAdapter = vault; },
   });
-  vaultAdapter.store('trm_live1', { name: 'read', input: { path: 'src/x.ts' }, original: 'a\nuniqueTokenNeedle=42\nb', length: 24 }, 's1');
+  vaultAdapter.store('trm_11e111e111e111e111e111e111e111e1', { name: 'read', input: { path: 'src/x.ts' }, original: 'a\nuniqueTokenNeedle=42\nb', length: 24 }, 's1');
   const res = await expandTool.execute({ grep: 'uniqueTokenNeedle' }, { signal: new AbortController().signal });
   assert.equal(res.output.found, true);
   assert.equal(res.output.mode, 'search');
-  assert.match(res.content, /trm_live1/);
+  assert.match(res.content, /trm_11e111e111e111e111e111e111e111e1/);
   await stop();
 });
 
@@ -2110,6 +2114,7 @@ test('Step 20d: opt-in trim_reduce tool queues cache-safe/immediate drops while 
     },
     session: {
       hook: async (name: string, fn: any) => { if (name === 'context') contextCb = fn; return { dispose: async () => {} }; },
+      get: async ({ sessionID }: any) => ({ id: sessionID }),
     },
   });
 

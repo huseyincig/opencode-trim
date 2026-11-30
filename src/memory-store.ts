@@ -7,7 +7,6 @@ import { redactSecrets, stripRedactedAssignments } from './redact.ts';
 export { redactSecrets };
 
 export const VAULT_REF_PATTERN = /^trm_[0-9a-f]{32}$/;
-const VAULT_REF_PREFIX_PATTERN = /^trm_[A-Za-z0-9_-]{1,124}$/;
 
 export type VaultCompleteness = 'raw-observed' | 'redacted-original' | 'compressed' | 'partial-retention';
 
@@ -1069,7 +1068,8 @@ export function openMemoryStore({
       if (typeof r.project !== 'string' || !r.project) throw new TypeError('project is required');
       if (typeof r.ref_id !== 'string' || !r.ref_id) throw new TypeError('ref_id is required');
       if (typeof r.text !== 'string' || !r.text) throw new TypeError('text is required');
-      const sliced = r.text.length > MAX_TEXT_CHARS ? r.text.slice(0, MAX_TEXT_CHARS) : r.text;
+      // Redact the full text first so a secret spanning the truncation boundary is never cut mid-value.
+      const sliced = r.text;
       const rawRedacted = redactSecrets(sliced);
       const redacted = rawRedacted.length > MAX_TEXT_CHARS ? rawRedacted.slice(0, MAX_TEXT_CHARS) : rawRedacted;
       const rawTarget = str(r.target, 512);
@@ -1078,8 +1078,8 @@ export function openMemoryStore({
       const validComp = new Set(['raw-observed', 'redacted-original', 'compressed', 'partial-retention']);
       const explicitComp = typeof r.completeness === 'string' && validComp.has(r.completeness) ? r.completeness : null;
       const completeness: VaultCompleteness =
-        explicitComp === 'compressed' ? 'compressed'
-          : truncated ? 'partial-retention'
+        truncated ? 'partial-retention'
+          : explicitComp === 'compressed' ? 'compressed'
           : rawRedacted !== sliced ? 'redacted-original'
           : (explicitComp as VaultCompleteness) ?? 'raw-observed';
       const lineCount = redacted.split('\n').length;
@@ -1265,7 +1265,7 @@ export function openMemoryStore({
           text: `[opencode-trim: invalid vault ref "${id}" — expected an opencode-trim vault ref ("trm_<32 hex>").]`,
         };
       }
-      if (!VAULT_REF_PREFIX_PATTERN.test(id)) {
+      if (!VAULT_REF_PATTERN.test(id)) {
         return {
           found: false,
           id,

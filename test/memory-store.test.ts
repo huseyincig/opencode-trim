@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
-import { openMemoryStore, redactSecrets, buildMatchQuery, SCAN_MAX_ROWS, SCAN_MAX_CHARS } from '../src/memory-store.ts';
+import { openMemoryStore, redactSecrets, buildMatchQuery, SCAN_MAX_ROWS, SCAN_MAX_CHARS, MAX_TEXT_CHARS } from '../src/memory-store.ts';
 
 function tmp() {
   const dir = mkdtempSync(join(tmpdir(), 'trim-mem-'));
@@ -701,5 +701,79 @@ test('non-busy migration errors still throw', () => {
   raw.exec('CREATE TABLE history (id INTEGER PRIMARY KEY, event_id TEXT UNIQUE)');
   raw.close();
   assert.throws(() => openMemoryStore({ dbPath: t.path }));
+  t.done();
+});
+
+test('redaction covers cookie/session/csrf/xsrf keys', () => {
+  const a = redactSecrets('cookie=sessionid=abc123');
+  assert.match(a, /\[REDACTED\]/);
+  assert.doesNotMatch(a, /abc123/);
+  const b = redactSecrets('X-CSRF-TOKEN: c5rfvalue99');
+  assert.match(b, /\[REDACTED\]/);
+  assert.doesNotMatch(b, /c5rfvalue99/);
+  const c = redactSecrets('X-XSRF-TOKEN: x5rfvalue99');
+  assert.match(c, /\[REDACTED\]/);
+  assert.doesNotMatch(c, /x5rfvalue99/);
+  const c2 = redactSecrets('csrftoken=tok12345; sessionid=xyz789');
+  assert.doesNotMatch(c2, /tok12345|xyz789/);
+  const d = redactSecrets('session: hunter2');
+  assert.match(d, /\[REDACTED\]/);
+  assert.doesNotMatch(d, /hunter2/);
+});
+
+test('redaction resolves JSON \\uXXXX escaped secret keys', () => {
+  const out = redactSecrets('{"api\\u005fkey":"s3cr3t"}');
+  assert.match(out, /\[REDACTED\]/);
+  assert.doesNotMatch(out, /s3cr3t/);
+  const out2 = redactSecrets('{"\\u0070assword":"hunter2x"}');
+  assert.doesNotMatch(out2, /hunter2x/);
+});
+
+test('saveVault redacts before truncating at MAX_TEXT_CHARS', () => {
+  const t = tmp();
+  const store = openMemoryStore({ dbPath: t.path, project: 'p' });
+  // Cut at the boundary the token would read "Bearer abcdef" (<8 chars) and escape the Bearer pattern.
+  const text = 'a'.repeat(MAX_TEXT_CHARS - 14) + ' Bearer abcdefghijklmnop';
+  store.saveVault({ project: 'p', session_id: 's', ref_id: 'trm_' + '0'.repeat(32), tool: 'shell', text });
+  store.close?.();
+  const raw = new DatabaseSync(t.path);
+  const row = raw.prepare('SELECT text FROM vault').get() as { text: string };
+  raw.close();
+  assert.doesNotMatch(row.text, /abcdef/);
+  t.done();
+});
+
+test('saveVault: truncation wins over explicit compressed completeness', () => {
+  const t = tmp();
+  const store = openMemoryStore({ dbPath: t.path, project: 'p' });
+  const r = store.saveVault({ project: 'p', session_id: 's', ref_id: 'trm_' + '1'.repeat(32), tool: 'shell', text: 'a'.repeat(MAX_TEXT_CHARS + 10), completeness: 'compressed' });
+  assert.equal(r.truncated, true);
+  assert.equal(r.completeness, 'partial-retention');
+  store.close?.();
+  t.done();
+});
+
+test('saveVault: explicit compressed completeness preserved when not truncated', () => {
+  const t = tmp();
+  const store = openMemoryStore({ dbPath: t.path, project: 'p' });
+  const r = store.saveVault({ project: 'p', session_id: 's', ref_id: 'trm_' + '2'.repeat(32), tool: 'shell', text: 'hello', completeness: 'compressed' });
+  assert.equal(r.truncated, false);
+  assert.equal(r.completeness, 'compressed');
+  store.close?.();
+  t.done();
+});
+
+test('getVault enforces strict trm_<32 hex> ref format before SQLite', () => {
+  const t = tmp();
+  const s = openMemoryStore({ dbPath: t.path });
+  for (const bad of ['trm_abc', 'trm_SHORT', 'bash-123', 'trm_' + 'g'.repeat(32), 'trm_' + 'a'.repeat(33), 'trm_' + 'A'.repeat(32)]) {
+    const r = s.getVault({ project: 'p', ref_id: bad });
+    assert.equal(r.found, false, bad);
+    assert.equal(r.reason, 'invalid_ref_format', bad);
+  }
+  const ok = s.getVault({ project: 'p', ref_id: 'trm_' + 'a'.repeat(32) });
+  assert.equal(ok.found, false);
+  assert.equal(ok.reason, 'missing_or_expired');
+  s.close();
   t.done();
 });

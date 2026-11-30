@@ -301,6 +301,7 @@ test('Pattern 2b: TRIM_STATS_RPC exposes flush method and server flush bypasses 
     model: { list: async () => [{ providerID: 'p', id: 'm', limit: { context: 50000, output: 4096 } }] },
     tool: { hook: async () => ({ dispose: async () => {} }) },
     session: {
+      get: async ({ sessionID }: any) => ({ id: sessionID }),
       hook: async (name: string, fn: any) => {
         if (name === 'context') contextHook = fn;
         return { dispose: async () => {} };
@@ -709,6 +710,7 @@ test('DBG-03: /trim flush triggers pruning even below pressureStartRatio and rej
     model: { list: async () => [{ providerID: 'p', id: 'm', limit: { context: 40000, output: 4096 } }] },
     tool: { hook: async () => ({ dispose: async () => {} }) },
     session: {
+      get: async ({ sessionID }: any) => ({ id: sessionID }),
       hook: async (name: string, fn: any) => {
         if (name === 'context') contextHook = fn;
         return { dispose: async () => {} };

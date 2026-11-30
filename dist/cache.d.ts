@@ -8,6 +8,7 @@ export interface CacheGate {
     forceFlush?: boolean;
     adaptiveTier?: 0 | 1 | 2;
     plannedDrops: Set<string>;
+    plannedPreview?: Map<string, number>;
     hydratedDrops?: Set<string>;
     finish: (ids: Iterable<string>, opts?: {
         deferred?: boolean;
@@ -17,6 +18,7 @@ export interface CacheGate {
 export interface CacheSessionEntry {
     identity: string;
     plannedDrops: Set<string>;
+    plannedPreview?: Map<string, number>;
     hydratedDrops?: Set<string>;
     sizeMark?: number;
     lastRemovedChars?: number;

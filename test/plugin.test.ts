@@ -64,7 +64,7 @@ test('partial registration rollback',async()=>{
  await assert.rejects(setupTrim(ctx),/unavailable/);assert.equal(dispose,1);
 });
 test('context event output is not persisted or sent to any MCP tool',async()=>{
- const h=harness({protectRecentMessages:4,pruneAfterToolChars:10000});await plugin.setup(h.ctx);
+ const h=harness({protectRecentMessages:4,pruneAfterToolChars:10000});h.ctx.session.get=async({sessionID})=>({id:sessionID});await plugin.setup(h.ctx);
  const messages=[];
  for(let i=0;i<20;i++){
    messages.push({role:'assistant',content:[{type:'tool-call',id:`id${i}`,name:'shell',input:{command:'npm test'}}]});
@@ -75,4 +75,43 @@ test('context event output is not persisted or sent to any MCP tool',async()=>{
  await h.callbacks().contextCb({sessionID:'s1',model:{providerID:'test',id:'model'},messages:outgoing,tools:{},system:[],options:{}});
  assert.equal(outgoing[1].content[0].result.value,PRUNED);
  assert.equal(stored[1].content[0].result.value,'x'.repeat(1100));
+});
+
+// Regression: session lookup failure must fail closed (treated as child) in the context pruning path.
+async function runLookupScenario(getImpl, pruneSubagents='never') {
+  let contextCb;
+  const session={
+    hook:async(name,fn)=>{if(name==='context')contextCb=fn;return {dispose:async()=>{}}},
+    context:async()=>[{id:'m-end',type:'assistant',tokens:{input:2000,output:100,reasoning:0,cache:{read:238000,write:0}}}],
+  };
+  if(getImpl)session.get=getImpl;
+  const ctx={options:{maxTokens:'250k',pruneSubagents,protectRecentMessages:4,protectRecentTokens:1024,keepRecentToolResults:1,pruneAfterToolChars:10000,pruneMinResultChars:200,prunePreviewLines:0,tui:{enabled:false},memory:{enabled:false}},
+    model:{list:async()=>({data:[{providerID:'p',id:'m',limit:{context:1000000,output:16000}}]})},
+    tool:{hook:async()=>({dispose:async()=>{}})},session};
+  const stop=await setupTrim(ctx);
+  const msgs=[];
+  for(let i=0;i<6;i++){
+    msgs.push({id:`mc-${i}`,role:'assistant',content:[{type:'tool-call',id:`c-${i}`,name:'read',input:{filePath:`src/w${i}.ts`,startLine:1,endLine:100}}]});
+    msgs.push({id:`mr-${i}`,role:'tool',content:[{type:'tool-result',id:`c-${i}`,name:'read',result:{type:'text',value:`// file ${i}\n`+'z'.repeat(12000)}}]});
+  }
+  for(let i=0;i<4;i++)msgs.push({id:`tail-${i}`,role:i%2===0?'user':'assistant',content:[{type:'text',text:`continue ${i}`}]});
+  msgs.push({id:'m-end',role:'assistant',content:[{type:'text',text:'done'}]});
+  await contextCb({sessionID:'ses_lookup_1',model:{providerID:'p',id:'m'},tools:{},system:[],messages:msgs});
+  await stop();
+  return msgs.filter(m=>m.role==='tool'&&String(m.content[0]?.result?.value??'').includes('[opencode-trim:')).length;
+}
+test('context pruning fails closed when session.get is missing (pruneSubagents never)',async()=>{
+  assert.equal(await runLookupScenario(undefined),0);
+});
+test('context pruning fails closed when session.get throws (pruneSubagents never)',async()=>{
+  assert.equal(await runLookupScenario(async()=>{throw new Error('lookup failed')}),0);
+});
+test('context pruning fails closed when session.get returns non-object',async()=>{
+  assert.equal(await runLookupScenario(async()=>undefined),0);
+});
+test('control: confirmed root session still prunes at critical pressure',async()=>{
+  assert.ok(await runLookupScenario(async({sessionID})=>({id:sessionID}))>0);
+});
+test('control: pruneSubagents always prunes regardless of lookup failure',async()=>{
+  assert.ok(await runLookupScenario(undefined,'always')>0);
 });

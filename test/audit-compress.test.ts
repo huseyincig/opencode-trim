@@ -5,7 +5,7 @@ import { applyLineFilters, isProtectedCommand, programOf } from '../src/filters.
 import { processToolEvent } from '../src/plugin.ts';
 import { parseOptions } from '../src/config.ts';
 import { gitSubcommands } from '../src/families/util.ts';
-import { hasTopLevelChain, isProtectedGit } from '../src/git.ts';
+import { hasTopLevelChain, isProtectedGit, isProtectedGitCall } from '../src/git.ts';
 
 const opts = parseOptions({ minOutputChars: 200, maxOutputLines: 25, maxOutputChars: 2500, minSavingsRatio: 0.05 });
 const run = (command, text, exitCode = 0, options = opts) => compressOutput({ command, text, exitCode, options });
@@ -298,6 +298,14 @@ test('git: plain log/status/stash list are not protected', () => {
     assert.equal(isProtectedGit(cmd), false, cmd);
   }
   assert.deepEqual(gitSubcommands("git -C '/tmp/a;b' log -p"), ['log']);
+});
+
+test('git: log --raw (raw diff format) is protected; --no-patch/--oneline are not', () => {
+  assert.equal(isProtectedGit('git log --raw --oneline'), true);
+  assert.equal(isProtectedGit('git log --raw -p'), true);
+  assert.equal(isProtectedGitCall({ sub: 'log', args: ['--raw'] }), true);
+  assert.equal(isProtectedGit('git log --no-patch'), false);
+  assert.equal(isProtectedGit('git log --oneline'), false);
 });
 
 test('git: fail-closed when the command exceeds analysis limits', () => {

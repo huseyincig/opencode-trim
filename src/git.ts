@@ -151,7 +151,7 @@ function optionsOf(args: string[]): string[] {
 
 /** Option that makes log/stash print patch-like content (-p/-u/-c/-m/-L/-U, --cc, --full-diff, --unified, --textconv, --ext-diff, word/color-words diffs...). */
 function isPatchArg(a: string): boolean {
-  return /^--(?:patch|patch-with-stat|patch-with-raw|cc|remerge-diff|diff-merges|word-diff|color-words|full-diff|unified|textconv|ext-diff)(?:=|$)/.test(a) ||
+  return /^--(?:patch|patch-with-stat|patch-with-raw|raw|cc|remerge-diff|diff-merges|word-diff|color-words|full-diff|unified|textconv|ext-diff)(?:=|$)/.test(a) ||
     /^-[A-Za-z]*[pucm][A-Za-z0-9]*$/.test(a) || /^-(?:[pu]\d*|L|U\d*)$/.test(a);
 }
 

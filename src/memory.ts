@@ -123,7 +123,7 @@ function canonDir(v: unknown): string | undefined {
 function locationState(e: any, localDir: string | undefined): 'absent' | 'ambiguous' | 'conflict' | 'local' | 'foreign' {
   try {
     const dirs = new Set();
-    for (const holder of [e, e?.data, e?.properties]) {
+    for (const holder of [e, e?.data, e?.properties, e?.context, e?.session]) {
       const loc = holder?.location;
       if (loc === undefined || loc === null) continue;
       if (!obj(loc)) return 'ambiguous';
@@ -434,6 +434,7 @@ export async function setupMemory(ctx: any, opts: any, hooks?: any): Promise<() 
           }
           const scope = input?.scope === undefined || input?.scope === null ? 'project' : input.scope;
           if (scope !== 'project' && scope !== 'all') throw new Error('scope must be "project" or "all"');
+          if (scope === 'all' && mem.allowCrossProjectSearch !== true) throw new Error('cross-project search is not enabled (set memory.allowCrossProjectSearch: true)');
           let section;
           if (input.section !== undefined && input.section !== null) {
             section = normalizeSection(input.section);
@@ -498,6 +499,9 @@ export async function setupMemory(ctx: any, opts: any, hooks?: any): Promise<() 
                 // Fail closed: if parentID status cannot be verified, do not inject <recent_work>.
                 isChild = true;
               }
+            } else if (!isChild) {
+              // Fail closed: session.get unavailable, so parent status cannot be verified.
+              isChild = true;
             }
             block = isChild ? null : store.recentWork({ project, limit: 5 });
             if (frozenRecentWork.size >= 128) frozenRecentWork.delete(frozenRecentWork.keys().next().value as string);

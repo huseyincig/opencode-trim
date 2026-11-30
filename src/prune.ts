@@ -1728,6 +1728,9 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
   const agedDiffCutoff=Math.max(0,event.messages.length-Math.max(8,options.protectRecentMessages*2));
   const plannedDrops=settings.plannedDrops instanceof Set?settings.plannedDrops:new Set<string>();
   const hydratedDrops=settings.hydratedDrops instanceof Set?settings.hydratedDrops:null;
+  // Preview line count frozen at commit time per drop id, so replays stay byte-identical
+  // even after the monotonic adaptive tier latches upward.
+  const plannedPreview=settings.plannedPreview instanceof Map?settings.plannedPreview as Map<string,number>:null;
   const {entries,fileWrites,pairedReadOnly}=candidates(event,options,baseDir,{
     effMinResultChars,
     effMinReasoningChars,
@@ -1759,7 +1762,21 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
   };
   // Measure live (still-unpruned) tool result chars so already-committed plannedDrops
   // never inflate dueToSize on subsequent turns and cause recurring warm-cache busts.
-  const total=resultEntries.reduce((sum,e)=>sum+(plannedDrops.has(e.id)?Math.min(e.length,PRUNED.length):e.length),0);
+  // A committed drop still occupies its replacement notice (~180 chars) plus any frozen/effective
+  // head+tail preview, so estimate that instead of the bare PRUNED marker; cap at the original length.
+  const plannedNoticeChars=(e: any): number=>{
+    let est=180;
+    const frozen=plannedPreview?.get(e.id);
+    const n=Math.min(20,typeof frozen==='number'?frozen:effPreviewLines);
+    if(n>0&&typeof e.original==='string'&&e.original){
+      let lines=1;
+      for(let i=e.original.indexOf('\n');i>=0;i=e.original.indexOf('\n',i+1))lines++;
+      // Mirrors buildPreviewNotice: preview only applies when lines > 2n+2; each line is capped at 200.
+      if(lines>n*2+2)est+=2*n*Math.min(200,Math.ceil(e.original.length/lines));
+    }
+    return Math.min(e.length,est);
+  };
+  const total=resultEntries.reduce((sum,e)=>sum+(plannedDrops.has(e.id)?plannedNoticeChars(e):e.length),0);
   const sizeBudget=effectiveToolCharBudget(options,settings.pressure);
   const newDrops=settings.allowNewDrops!==false;
   const forceFlush=settings.forceFlush===true;
@@ -1921,7 +1938,7 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
       }
     }
   }
-  let removedChars=0;let replayedChars=0;const committed=[];
+  let removedChars=0;let replayedChars=0;const committed=[];const newPreviewIds: string[]=[];
   try {
     for(const e of operations) {
       if(e.accessor.get()!==e.original)continue;
@@ -1966,8 +1983,13 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
             }
           }
         }
-        if(effPreviewLines>0){
-          replacement=buildPreviewNotice(e.original,replacement,effPreviewLines);
+        const frozen=plannedPreview&&plannedDrops.has(e.id)?plannedPreview.get(e.id):undefined;
+        const previewLines=typeof frozen==='number'?frozen:effPreviewLines;
+        if(previewLines>0){
+          replacement=buildPreviewNotice(e.original,replacement,previewLines);
+        }
+        if(plannedPreview&&!plannedDrops.has(e.id)&&e.length>replacement.length){
+          plannedPreview.set(e.id,previewLines);newPreviewIds.push(e.id);
         }
       }
       if(e.length<=replacement.length)continue;
@@ -1978,6 +2000,7 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
     }
   } catch (cause) {
     // A later plugin may have frozen a message; never leave a partial rewrite.
+    if(plannedPreview)for(const id of newPreviewIds)plannedPreview.delete(id);
     for(const e of committed.reverse()) {
       try{
         const cur=e.accessor.get();

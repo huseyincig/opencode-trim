@@ -51,7 +51,7 @@ function tmpDb() { const d = mkdtempSync(join(tmpdir(), 'trim-mem-')); return { 
 
 test('config: defaults, validation, unknown keys, frozen', () => {
   const o = parseOptions();
-  assert.deepEqual({ ...o.memory, agentAllowlist: [...o.memory.agentAllowlist], agentDenylist: [...o.memory.agentDenylist] }, { enabled: false, agentAllowlist: [], agentDenylist: [], retentionDays: 60 });
+  assert.deepEqual({ ...o.memory, agentAllowlist: [...o.memory.agentAllowlist], agentDenylist: [...o.memory.agentDenylist] }, { enabled: false, agentAllowlist: [], agentDenylist: [], retentionDays: 60, allowCrossProjectSearch: false });
   assert.ok(Object.isFrozen(o.memory) && Object.isFrozen(o.memory.agentAllowlist) && Object.isFrozen(o.memory.agentDenylist));
   assert.throws(() => parseOptions({ memory: { agentDenylist: [1] } }));
   assert.throws(() => parseOptions({ memory: { bogus: 1 } }), /unknown memory/);
@@ -61,6 +61,28 @@ test('config: defaults, validation, unknown keys, frozen', () => {
   assert.throws(() => parseOptions({ memory: [] }));
   assert.equal(parseOptions({ memory: { enabled: true, dbPath: '/x/y.db' } }).memory.dbPath, '/x/y.db');
 });
+
+test('config: memory.allowCrossProjectSearch defaults false and must be boolean', () => {
+  assert.equal(parseOptions().memory.allowCrossProjectSearch, false);
+  assert.equal(parseOptions({ memory: { allowCrossProjectSearch: true } }).memory.allowCrossProjectSearch, true);
+  assert.throws(() => parseOptions({ memory: { allowCrossProjectSearch: 'yes' } }), /allowCrossProjectSearch/);
+});
+
+for (const [label, memory, scope, shouldThrow] of [
+  ['scope:all rejected when cross-project search is not enabled', { enabled: true }, 'all', true],
+  ['scope:project works when cross-project search is not enabled', { enabled: true }, 'project', false],
+  ['scope:all works when cross-project search is enabled', { enabled: true, allowCrossProjectSearch: true }, 'all', false],
+]) {
+  test(`trim_history_search ${label}`, async () => {
+    const { d, p } = tmpDb();
+    const h = harness({ memory, dbPath: p });
+    const stop = await setupTrim(h.ctx);
+    const call = () => h.tool.execute({ query: 'sqlite', scope }, { signal: new AbortController().signal, agent: 'build' });
+    if (shouldThrow) await assert.rejects(call(), /cross-project search is not enabled/);
+    else await assert.doesNotReject(call());
+    await stop(); rmSync(d, { recursive: true });
+  });
+}
 
 test('config: memory.dbPath must be absolute or :memory:', () => {
   for (const bad of ['rel.db', './rel.db', 'a/b.db', '../x.db']) assert.throws(() => parseOptions({ memory: { dbPath: bad } }), /absolute/, bad);
@@ -410,6 +432,38 @@ test('multi-location: foreign events (any location shape) are ignored before pen
   await stop(); rmSync(d, { recursive: true });
 });
 
+test('multi-location: location smuggled via context/session is foreign for events (same attribution as plugin)', async () => {
+  const { d, p } = tmpDb();
+  const h = harness({ memory: { enabled: true }, dbPath: p, directory: '/proj/a' });
+  const calls = ctxCounting(h);
+  const stop = await setupTrim(h.ctx);
+  let i = 0;
+  for (const shape of [(e) => ({ ...e, context: { location: at('/proj/b') } }), (e) => ({ ...e, session: { location: at('/proj/b') } })]) {
+    const sid = `smug${i++}`;
+    h.push(shape(bare('session.compaction.started', sid)));
+    h.push(shape(bareEnded(sid, `f-${sid}`, `smuggled summary ${sid}`)));
+    await tick();
+  }
+  await tick();
+  assert.equal(calls.n, 0, 'foreign (context/session) started must not read context');
+  assert.deepEqual(await rows(p), []);
+  await stop(); rmSync(d, { recursive: true });
+});
+
+test('execute.before: foreign location (any shape) is ignored (no throw) for memory tools, local passes', async () => {
+  const { d, p } = tmpDb();
+  const h = harness({ memory: { enabled: true }, dbPath: p, directory: '/proj/a' });
+  const stop = await setupTrim(h.ctx);
+  for (const tool of ['trim_history_search', 'trim_expand']) {
+    assert.doesNotThrow(() => h.before({ tool, location: at('/proj/b') }), 'top-level');
+    assert.doesNotThrow(() => h.before({ tool, context: { location: at('/proj/b') } }), 'context');
+    assert.doesNotThrow(() => h.before({ tool, session: { location: at('/proj/b') } }), 'session');
+    assert.doesNotThrow(() => h.before({ tool, location: at('/proj/a') }));
+  }
+  assert.doesNotThrow(() => h.before({ tool: 'shell', location: at('/proj/b') }));
+  await stop(); rmSync(d, { recursive: true });
+});
+
 test('multi-location: only local and lexically equivalent absolute locations archive; absent/empty/malformed/relative do not', async () => {
   const { d, p } = tmpDb();
   const h = harness({ memory: { enabled: true }, dbPath: p, directory: '/proj/a' });
@@ -551,3 +605,21 @@ test('setupMemory: rejects non-absolute location and canonicalizes trailing slas
   assert.match(res.content, /canonical project key/);
   await stop(); rmSync(d, { recursive: true });
 });
+
+for (const [label, withGet, expectInjected] of [
+  ['session.get missing and no parentID fails closed (no <recent_work>)', false, false],
+  ['session.get available and confirmed root injects <recent_work>', true, true],
+]) {
+  test(`context hook recentWork: ${label}`, async () => {
+    const h = harness({ memory: { enabled: true, recentWork: true }, dbPath: ':memory:' });
+    if (withGet) h.ctx.session.get = async ({ sessionID }) => ({ id: sessionID });
+    let store;
+    const stop = await setupMemory(h.ctx, parseOptions(h.ctx.options), { onReady: ({ store: s }) => { store = s; } });
+    store.archive({ event_id: 'e1', project: '/proj/a', session_id: 'old1', text: '## Objective\nFinished auth migration\n' });
+    const ev = { sessionID: 's-root', agent: 'build', system: [{ type: 'text', text: 'base' }], messages: [] };
+    for (const fn of h.ctxHooks) await fn(ev);
+    assert.equal(ev.system.length, expectInjected ? 2 : 1);
+    if (expectInjected) assert.match(ev.system[1].text, /recent_work/);
+    await stop();
+  });
+}

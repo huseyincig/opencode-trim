@@ -5,7 +5,6 @@ import { SECTION_NAMES, normalizeSection, parseSections, sectionSnippet } from "
 import { redactSecrets, stripRedactedAssignments } from "./redact.js";
 export { redactSecrets };
 export const VAULT_REF_PATTERN = /^trm_[0-9a-f]{32}$/;
-const VAULT_REF_PREFIX_PATTERN = /^trm_[A-Za-z0-9_-]{1,124}$/;
 function atomsDisjoint(a, b, caseSensitive) {
     if (a === 'any' || b === 'any')
         return false;
@@ -1123,7 +1122,8 @@ export function openMemoryStore({ dbPath, retentionDays = 90, maxResults, maxSni
                 throw new TypeError('ref_id is required');
             if (typeof r.text !== 'string' || !r.text)
                 throw new TypeError('text is required');
-            const sliced = r.text.length > MAX_TEXT_CHARS ? r.text.slice(0, MAX_TEXT_CHARS) : r.text;
+            // Redact the full text first so a secret spanning the truncation boundary is never cut mid-value.
+            const sliced = r.text;
             const rawRedacted = redactSecrets(sliced);
             const redacted = rawRedacted.length > MAX_TEXT_CHARS ? rawRedacted.slice(0, MAX_TEXT_CHARS) : rawRedacted;
             const rawTarget = str(r.target, 512);
@@ -1131,8 +1131,8 @@ export function openMemoryStore({ dbPath, retentionDays = 90, maxResults, maxSni
             const truncated = r.text.length > MAX_TEXT_CHARS || rawRedacted.length > MAX_TEXT_CHARS;
             const validComp = new Set(['raw-observed', 'redacted-original', 'compressed', 'partial-retention']);
             const explicitComp = typeof r.completeness === 'string' && validComp.has(r.completeness) ? r.completeness : null;
-            const completeness = explicitComp === 'compressed' ? 'compressed'
-                : truncated ? 'partial-retention'
+            const completeness = truncated ? 'partial-retention'
+                : explicitComp === 'compressed' ? 'compressed'
                     : rawRedacted !== sliced ? 'redacted-original'
                         : explicitComp ?? 'raw-observed';
             const lineCount = redacted.split('\n').length;
@@ -1307,7 +1307,7 @@ export function openMemoryStore({ dbPath, retentionDays = 90, maxResults, maxSni
                     text: `[opencode-trim: invalid vault ref "${id}" — expected an opencode-trim vault ref ("trm_<32 hex>").]`,
                 };
             }
-            if (!VAULT_REF_PREFIX_PATTERN.test(id)) {
+            if (!VAULT_REF_PATTERN.test(id)) {
                 return {
                     found: false,
                     id,

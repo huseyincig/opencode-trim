@@ -42,7 +42,7 @@ export const DEFAULTS = Object.freeze({
     cacheTtlMs: 300_000,
     cacheMinSavingsChars: 6000,
     filterRules: Object.freeze([]),
-    memory: Object.freeze({ enabled: false, agentAllowlist: Object.freeze([]), agentDenylist: Object.freeze([]), retentionDays: 60 }),
+    memory: Object.freeze({ enabled: false, agentAllowlist: Object.freeze([]), agentDenylist: Object.freeze([]), retentionDays: 60, allowCrossProjectSearch: false }),
     tui: Object.freeze({ enabled: false }),
 });
 const TUI_KEYS = ['enabled'];
@@ -57,7 +57,7 @@ function validateTui(input) {
         throw new TypeError('opencode-trim: tui.enabled must be boolean');
     return Object.freeze({ enabled: t.enabled });
 }
-const MEMORY_KEYS = ['enabled', 'agentAllowlist', 'agentDenylist', 'retentionDays', 'recentWork', 'dbPath'];
+const MEMORY_KEYS = ['enabled', 'agentAllowlist', 'agentDenylist', 'retentionDays', 'recentWork', 'dbPath', 'allowCrossProjectSearch'];
 function validateMemory(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input))
         throw new TypeError('opencode-trim: memory must be an object');
@@ -67,6 +67,8 @@ function validateMemory(input) {
     const m = { ...DEFAULTS.memory, ...input };
     if (typeof m.enabled !== 'boolean')
         throw new TypeError('opencode-trim: memory.enabled must be boolean');
+    if (typeof m.allowCrossProjectSearch !== 'boolean')
+        throw new TypeError('opencode-trim: memory.allowCrossProjectSearch must be boolean');
     if (input.recentWork !== undefined && typeof input.recentWork !== 'boolean')
         throw new TypeError('opencode-trim: memory.recentWork must be boolean');
     if (!Number.isSafeInteger(m.retentionDays) || m.retentionDays < 1 || m.retentionDays > 3650)
@@ -80,7 +82,7 @@ function validateMemory(input) {
         throw new TypeError('opencode-trim: memory.dbPath must be a non-empty string');
     if (m.dbPath !== undefined && m.dbPath !== ':memory:' && !isAbsolute(m.dbPath))
         throw new TypeError('opencode-trim: memory.dbPath must be an absolute path or ":memory:"');
-    const out = { enabled: m.enabled, agentAllowlist: Object.freeze([...new Set(m.agentAllowlist)]), agentDenylist: Object.freeze([...new Set(m.agentDenylist)]), retentionDays: m.retentionDays };
+    const out = { enabled: m.enabled, agentAllowlist: Object.freeze([...new Set(m.agentAllowlist)]), agentDenylist: Object.freeze([...new Set(m.agentDenylist)]), retentionDays: m.retentionDays, allowCrossProjectSearch: m.allowCrossProjectSearch };
     if (input.recentWork !== undefined)
         out.recentWork = input.recentWork;
     if (m.dbPath !== undefined)

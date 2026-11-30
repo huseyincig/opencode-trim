@@ -8,6 +8,7 @@ export interface TrimMemoryOptions {
     readonly agentAllowlist: readonly string[];
     readonly agentDenylist: readonly string[];
     readonly retentionDays: number;
+    readonly allowCrossProjectSearch: boolean;
     recentWork?: boolean;
     dbPath?: string;
 }
@@ -111,6 +112,7 @@ export declare const DEFAULTS: Readonly<{
         agentAllowlist: readonly never[];
         agentDenylist: readonly never[];
         retentionDays: 60;
+        allowCrossProjectSearch: false;
     }>;
     tui: Readonly<{
         enabled: false;

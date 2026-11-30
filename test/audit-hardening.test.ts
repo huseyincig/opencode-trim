@@ -50,10 +50,10 @@ test('TRM-037: ANSI-colored shell output is compressed instead of rejected as st
 
 test('TRM-001: vault regex grep rejects exponential alternation/quantifier ReDoS patterns', () => {
   const store = openMemoryStore({ dbPath: ':memory:', project: '/proj' });
-  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_redos', tool: 'shell', target: 'run', text: 'a'.repeat(22) + '!' });
+  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_00000000000000000000000000000d05', tool: 'shell', target: 'run', text: 'a'.repeat(22) + '!' });
   for (const evil of ['(a|aa)+$', '(a|a)+', '(ab|a)*$', '([a-z]|a)+$']) {
     assert.throws(
-      () => store.getVault({ project: '/proj', ref_id: 'trm_redos', grep: evil, regex: true }),
+      () => store.getVault({ project: '/proj', ref_id: 'trm_00000000000000000000000000000d05', grep: evil, regex: true }),
       /invalid or unsafe grep regex/i,
       `pattern should be rejected: ${evil}`,
     );
@@ -64,7 +64,7 @@ test('TRM-001: vault regex grep rejects exponential alternation/quantifier ReDoS
     );
   }
   // Safe regex still works
-  const ok = store.getVault({ project: '/proj', ref_id: 'trm_redos', grep: '^a+!$', regex: true });
+  const ok = store.getVault({ project: '/proj', ref_id: 'trm_00000000000000000000000000000d05', grep: '^a+!$', regex: true });
   assert.equal(ok.found, true);
   assert.equal(ok.matchedLines, 1);
   store.close();
@@ -72,9 +72,9 @@ test('TRM-001: vault regex grep rejects exponential alternation/quantifier ReDoS
 
 test('TRM-003 & TRM-005: 128-bit SHA-256 vault ref IDs, non-overwriting saveVault, and honest bounded/redacted notice', () => {
   const store = openMemoryStore({ dbPath: ':memory:', project: '/proj' });
-  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_same', tool: 'shell', target: 'cmd1', text: 'first content' });
-  store.saveVault({ project: '/proj', session_id: 's2', ref_id: 'trm_same', tool: 'shell', target: 'cmd2', text: 'second content' });
-  const got = store.getVault({ project: '/proj', ref_id: 'trm_same' });
+  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_0000000000000000000000000000005a', tool: 'shell', target: 'cmd1', text: 'first content' });
+  store.saveVault({ project: '/proj', session_id: 's2', ref_id: 'trm_0000000000000000000000000000005a', tool: 'shell', target: 'cmd2', text: 'second content' });
+  const got = store.getVault({ project: '/proj', ref_id: 'trm_0000000000000000000000000000005a' });
   assert.match(got.text, /first content/, 'saveVault must not silently overwrite an existing distinct ref_id');
 
   const opts = parseOptions({ protectRecentMessages: 4, protectRecentTokens: 1024, keepRecentToolResults: 1, pruneAfterToolChars: 10000, pruneMinResultChars: 500, prunePreviewLines: 0 });
@@ -189,15 +189,15 @@ test('TRM-009: searchVault filters by tool/target in SQL before scan char budget
   const store = openMemoryStore({ dbPath: ':memory:', project: '/proj', maxVaultRows: 100 });
   const base = Date.now() - 100_000;
   // Insert older target match for 'webfetch'
-  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_target', tool: 'webfetch', target: 'https://docs.example.com', text: 'NEEDLE_TOKEN found here\n', created_at: base });
+  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_00000000000000000000000000000a47', tool: 'webfetch', target: 'https://docs.example.com', text: 'NEEDLE_TOKEN found here\n', created_at: base });
   // Insert 12 newer huge 'shell' rows totaling 9.6M chars (> 8M SCAN_MAX_CHARS)
   const huge = 's'.repeat(800_000);
   for (let i = 0; i < 12; i++) {
-    store.saveVault({ project: '/proj', session_id: 's1', ref_id: `trm_big_${i}`, tool: 'shell', target: 'npm test', text: huge, created_at: base + (i + 1) * 1000 });
+    store.saveVault({ project: '/proj', session_id: 's1', ref_id: `trm_${(0xb16000 + i).toString(16).padStart(32, '0')}`, tool: 'shell', target: 'npm test', text: huge, created_at: base + (i + 1) * 1000 });
   }
   const hit = store.searchVault({ project: '/proj', grep: 'NEEDLE_TOKEN', tool: 'webfetch' });
   assert.equal(hit.found, true, 'SQL tool filter must avoid burning scan budget on unrelated shell rows');
-  assert.equal(hit.matches[0].id, 'trm_target');
+  assert.equal(hit.matches[0].id, 'trm_00000000000000000000000000000a47');
   store.close();
 });
 
@@ -330,9 +330,9 @@ test('TRM-022 & TRM-024 & TRM-027 & TRM-030 & TRM-031: memory-store SQL sessionI
     assert.equal(recentTarget[0].session_id, 's-target');
 
     // TRM-024: getVault rejects endLine < startLine and returns 0 matchedLines when startLine > totalLines
-    store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_range', tool: 'shell', target: 'echo', text: 'L1\nL2\nL3' });
-    assert.throws(() => store.getVault({ project: '/proj', ref_id: 'trm_range', startLine: 3, endLine: 1 }), /endLine/i);
-    const outRange = store.getVault({ project: '/proj', ref_id: 'trm_range', startLine: 10, endLine: 20 });
+    store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_0000000000000000000000000000ca9e', tool: 'shell', target: 'echo', text: 'L1\nL2\nL3' });
+    assert.throws(() => store.getVault({ project: '/proj', ref_id: 'trm_0000000000000000000000000000ca9e', startLine: 3, endLine: 1 }), /endLine/i);
+    const outRange = store.getVault({ project: '/proj', ref_id: 'trm_0000000000000000000000000000ca9e', startLine: 10, endLine: 20 });
     assert.equal(outRange.found, true);
     assert.equal(outRange.matchedLines, 0);
     assert.doesNotMatch(outRange.text, /3: L3/);
@@ -557,7 +557,7 @@ test('TRM-008, TRM-044, TRM-045, TRM-047, TRM-049, TRM-064: mesh bridge provenan
 
 test('R2 Wave 1 — TRIM-R2-011 & TRIM-R2-022 & TRIM-R2-052 & TRIM-R2-053: regex ReDoS quantifiers, expired vault re-insert, post-redaction 1M cap, exact listVault count', () => {
   const store = openMemoryStore({ dbPath: ':memory:', project: '/proj', retentionDays: 1, maxVaultRows: 600 });
-  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_r2_re', tool: 'shell', target: 'run', text: 'a'.repeat(80) + '!' });
+  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_000000000000000000000000000002e2', tool: 'shell', target: 'run', text: 'a'.repeat(80) + '!' });
 
   // TRIM-R2-011: adjacent overlapping quantifiers, chained wildcards, and Cox exponential optional chains must be rejected
   for (const evil of [
@@ -570,20 +570,20 @@ test('R2 Wave 1 — TRIM-R2-011 & TRIM-R2-022 & TRIM-R2-052 & TRIM-R2-053: regex
     'a?'.repeat(12) + 'a'.repeat(12),
   ]) {
     assert.throws(
-      () => store.getVault({ project: '/proj', ref_id: 'trm_r2_re', grep: evil, regex: true }),
+      () => store.getVault({ project: '/proj', ref_id: 'trm_000000000000000000000000000002e2', grep: evil, regex: true }),
       /invalid or unsafe grep regex/i,
       `unsafe regex should be rejected: ${evil}`,
     );
   }
   // Safe multi-token grep regex still works
-  assert.equal(store.getVault({ project: '/proj', ref_id: 'trm_r2_re', grep: '^a+!$', regex: true }).matchedLines, 1);
+  assert.equal(store.getVault({ project: '/proj', ref_id: 'trm_000000000000000000000000000002e2', grep: '^a+!$', regex: true }).matchedLines, 1);
 
   // TRIM-R2-022: expired physical vault row must NOT block re-inserting the same ref_id
   const expiredTs = Date.now() - 10 * 86_400_000;
-  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_expired_ref', tool: 'shell', target: 'echo', text: 'expired payload', created_at: expiredTs });
-  assert.equal(store.hasVault('/proj', 'trm_expired_ref'), false);
-  store.saveVault({ project: '/proj', session_id: 's2', ref_id: 'trm_expired_ref', tool: 'shell', target: 'echo', text: 'expired payload' });
-  assert.equal(store.hasVault('/proj', 'trm_expired_ref'), true, 're-saving an expired ref_id must succeed and be visible to hasVault');
+  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_0000000000000000000000000000e0f1', tool: 'shell', target: 'echo', text: 'expired payload', created_at: expiredTs });
+  assert.equal(store.hasVault('/proj', 'trm_0000000000000000000000000000e0f1'), false);
+  store.saveVault({ project: '/proj', session_id: 's2', ref_id: 'trm_0000000000000000000000000000e0f1', tool: 'shell', target: 'echo', text: 'expired payload' });
+  assert.equal(store.hasVault('/proj', 'trm_0000000000000000000000000000e0f1'), true, 're-saving an expired ref_id must succeed and be visible to hasVault');
 
   // TRIM-R2-052: post-redaction vault text must never exceed MAX_TEXT_CHARS
   const capDir = mkdtempSync(join(tmpdir(), 'trim-r2-cap-'));
@@ -592,11 +592,11 @@ test('R2 Wave 1 — TRIM-R2-011 & TRIM-R2-022 & TRIM-R2-052 & TRIM-R2-053: regex
     const capStore = openMemoryStore({ dbPath: capDb, project: '/proj' });
     const expandingSecrets = 'PIN=1234 '.repeat(50_000) + 'x'.repeat(550_000); // 1,000,000 chars before redaction -> 1,300,000 after if unclamped
     assert.equal(expandingSecrets.length, MAX_TEXT_CHARS);
-    const savedCap = capStore.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_expand_cap', tool: 'shell', target: 'env', text: expandingSecrets });
+    const savedCap = capStore.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_0000000000000000000000000000ecab', tool: 'shell', target: 'env', text: expandingSecrets });
     assert.equal(savedCap.truncated, true);
     capStore.close();
     const rawCap = new DatabaseSync(capDb);
-    const rowCap: any = rawCap.prepare("SELECT length(text) AS len FROM vault WHERE ref_id = 'trm_expand_cap'").get();
+    const rowCap: any = rawCap.prepare("SELECT length(text) AS len FROM vault WHERE ref_id = 'trm_0000000000000000000000000000ecab'").get();
     rawCap.close();
     assert.ok(Number(rowCap?.len) <= MAX_TEXT_CHARS, `stored redacted vault text must be <= ${MAX_TEXT_CHARS}, got ${rowCap?.len}`);
   } finally {
@@ -605,7 +605,7 @@ test('R2 Wave 1 — TRIM-R2-011 & TRIM-R2-022 & TRIM-R2-052 & TRIM-R2-053: regex
   // Verify TRIM-R2-053 exact totalVaultRows > 500
   const base = Date.now();
   for (let i = 0; i < 510; i++) {
-    store.saveVault({ project: '/proj', session_id: 's1', ref_id: `trm_row_${i}`, tool: 'shell', target: 'ls', text: `row ${i}`, created_at: base + i });
+    store.saveVault({ project: '/proj', session_id: 's1', ref_id: `trm_${(0x20000 + i).toString(16).padStart(32, '0')}`, tool: 'shell', target: 'ls', text: `row ${i}`, created_at: base + i });
   }
   const listed = store.listVault({ project: '/proj', limit: 5 });
   assert.ok(listed.totalVaultRows >= 510, `expected exact totalVaultRows >= 510, got ${listed.totalVaultRows}`);
@@ -976,16 +976,16 @@ test('v0.11.5 — getVault avoids double line numbers on pre-numbered outputs, a
     '141:   const b = 2;',
     '142:   return a + b;',
   ].join('\n');
-  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_prenum', tool: 'shell', target: 'grep -n', text: preNumbered });
-  const gotPre = store.getVault({ project: '/proj', ref_id: 'trm_prenum' });
+  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_00000000000000000000000000009e01', tool: 'shell', target: 'grep -n', text: preNumbered });
+  const gotPre = store.getVault({ project: '/proj', ref_id: 'trm_00000000000000000000000000009e01' });
   assert.equal(gotPre.found, true);
   assert.match(gotPre.text, /\n140:   const a = 1;/);
   assert.doesNotMatch(gotPre.text, /\n1: 140:/, 'pre-numbered lines must not be double-numbered');
 
   // 2. Ordinary unnumbered log output STILL gets 1-based line numbers
   const plainLog = 'build started\ncompiling module\nbuild finished';
-  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_plain', tool: 'shell', target: 'npm run build', text: plainLog });
-  const gotPlain = store.getVault({ project: '/proj', ref_id: 'trm_plain' });
+  store.saveVault({ project: '/proj', session_id: 's1', ref_id: 'trm_000000000000000000000000000091a1', tool: 'shell', target: 'npm run build', text: plainLog });
+  const gotPlain = store.getVault({ project: '/proj', ref_id: 'trm_000000000000000000000000000091a1' });
   assert.match(gotPlain.text, /\n1: build started\n2: compiling module\n3: build finished/);
   store.close();
 
