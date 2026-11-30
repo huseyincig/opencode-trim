@@ -156,6 +156,30 @@ test('pruning/cache policy', () => {
   assert.equal(stats.snapshot('s').cache.policy, 'stable');
 });
 
+test('pruning stats track active net drops/removedChars without inflating across replay turns and reset on compaction', () => {
+  const { stats } = mk();
+  // Same 5 pruned outputs (12,000 chars) replayed across 4 turns must stay 5 / 12,000, not 20 / 48,000!
+  for (let i = 0; i < 4; i++) {
+    stats.recordPrune({ sessionID: 's-rep', pruned: 5, removedChars: 12_000, reason: 'pruned', allowNewDrops: i === 0 });
+  }
+  const s1 = stats.snapshot('s-rep');
+  assert.equal(s1.pruning.calls, 4);
+  assert.equal(s1.pruning.drops, 5, 'replayed drops must not accumulate linearly per turn');
+  assert.equal(s1.pruning.removedChars, 12_000, 'replayed removedChars must not inflate across turns');
+
+  // Adding 2 more drops on turn 5 updates active totals accurately to 7 / 18,500
+  stats.recordPrune({ sessionID: 's-rep', pruned: 7, removedChars: 18_500, reason: 'pruned', allowNewDrops: true });
+  const s2 = stats.snapshot('s-rep');
+  assert.equal(s2.pruning.drops, 7);
+  assert.equal(s2.pruning.removedChars, 18_500);
+
+  // Compaction ending resets active pruning counts for the fresh post-compaction window
+  stats.recordCompactionEvent({ sessionID: 's-rep', type: 'ended', reason: 'auto' });
+  const s3 = stats.snapshot('s-rep');
+  assert.equal(s3.pruning.drops, 0);
+  assert.equal(s3.pruning.removedChars, 0);
+});
+
 test('compaction: counts by reason, before from latest context, after from next context, reduced only when both known', () => {
   const { stats } = mk();
   stats.recordCompactionEvent({ sessionID: 's', type: 'started' }); // no context known yet

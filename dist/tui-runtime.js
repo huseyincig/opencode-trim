@@ -972,7 +972,6 @@ export default Plugin.define({
             palette: true,
             slash: {
               name: "trim",
-              aliases: ["trim-gain"],
               arguments: true
             },
             enabled: () => true,

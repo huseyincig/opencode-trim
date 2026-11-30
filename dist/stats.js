@@ -327,8 +327,11 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
                 const at = clock();
                 const p = s.pruning;
                 p.calls += 1;
-                p.drops += intOf(pruned) ?? 0;
-                p.removedChars += intOf(removedChars) ?? 0;
+                // Track active net drops/removedChars for the current live context rather than
+                // re-adding identical replayed drops on every turn (which inflated counts to millions
+                // and jumped wildly across server restarts).
+                p.drops = intOf(pruned) ?? 0;
+                p.removedChars = intOf(removedChars) ?? 0;
                 p.lastReason = reasonOf(reason, PRUNE_REASONS);
                 p.lastAt = at;
                 p.allowNewDrops = typeof allowNewDrops === 'boolean' ? allowNewDrops : null;
@@ -368,6 +371,9 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
                     k.manualEvents += 1;
                 k.lastReason = r;
                 k.awaitingAfter = true;
+                // Compaction starts a fresh post-compaction context window: reset active prune counters.
+                s.pruning.drops = 0;
+                s.pruning.removedChars = 0;
             });
         },
         recordMemorySearch({ sessionID, results } = {}) {

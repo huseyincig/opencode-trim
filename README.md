@@ -4,7 +4,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/opencode-trim?color=blue&logo=npm&logoColor=white)](https://www.npmjs.com/package/opencode-trim)
 [![OpenCode: V2 (>=2.3.0)](https://img.shields.io/badge/OpenCode-V2%20(%3E%3D2.3.0)-10b981?logo=terminal&logoColor=white)](https://opencode.ai)
 [![V2 host baseline](https://img.shields.io/badge/Host%20baseline-v2.4.3%20verified-10b981?logo=checkmarx&logoColor=white)](AUDIT.md)
-[![Tests: 619/619 Passing](https://img.shields.io/badge/Tests-619%2F619%20Passing-339933?logo=githubactions&logoColor=white)](AUDIT.md)
+[![Tests: 620/620 Passing](https://img.shields.io/badge/Tests-620%2F620%20Passing-339933?logo=githubactions&logoColor=white)](AUDIT.md)
 [![Node.js](https://img.shields.io/badge/node-%5E26.0.0-339933?logo=nodedotjs&logoColor=white)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -18,16 +18,16 @@ OpenCode Trim operates **100% standalone (`Solo`)** with zero runtime dependenci
 
 ## 📊 Verification & Live Acceptance
 
-> OpenCode Trim **v0.13.3** was verified on **30 November 2026** against **OpenCode V2 (`v2.4.3`, `>=2.3.0`)** on Node **26.13.1** and Bun **1.4.5**.
+> OpenCode Trim **v0.13.4** was verified on **30 November 2026** against **OpenCode V2 (`v2.4.3`, `>=2.3.0`)** on Node **26.13.1** and Bun **1.4.5**.
 
-- **Current Automated Verification:** **619 / 619** unit, unified semantic diagnostics manifest (`src/diagnostics.ts`), terminal CR/ANSI/backspace normalization & conservative template folding (`normalizeTerminalText`, `foldTemplateRuns`), 30 command-family compressors, live-only tool-char accounting & pressure-aware `effectiveToolCharBudget` scaling, subagent/worker context pruning isolation (`pruneSubagents: "emergency" | "never" | "always"`), working-set repeated-read hotspot prioritization, shell-mutated stale-read invalidation (`extractShellWritePaths`), security, multi-location isolation, Universal Plugin Mesh interoperability, list-path prefix compaction, cold-cache break-even gating + critical-band (`94%–99.9%`) warm-cache micro-drop batching, write-invalidated stale-read pruning, `supersedeWrites` & opt-in non-prompt `tool-call` payload pruning, atomic `trim_reduce` span collapse (with stable replay & rollback) & `/trim flush`, persistent `prune_decisions` across restarts, monotonic high-water pressure-adaptive thresholds & zero-oscillation replay, media-aware base64-safe token/char estimation (`pressure.ts`, `tui-model.ts`, `memory.ts`), aged read-only diff & resolved verification-error pruning (including `mypy`/`pyright`/`basedpyright`/`oxlint`), zero-LLM local semantic relevance ranking, raw-before-compression selective ingestion virtualization (`virtualizeOutputChars`) with SQLite `completeness` & recall accounting, opt-in read-only native `ShellObserver` (`shellObserver: false`) + quiet TUI projection, OpenCode V2 `ReasoningPart.encrypted` protection, live-disk vault exclusion (`liveDiskNotice`), strict `trim_expand` `^trm_[0-9a-f]{32}$` ref-contract schema & `invalid_ref_format` vs `missing_or_expired` diagnostics, FNV-1a `stableMessageKey` replay, post-compaction verification, top-3 tool bloat & overhead diagnostics, SQLite FTS5 memory (`recent`/`scope: "all"` + opt-in frozen `<recent_work>` with `ses_aut_*` automation exclusion), vault-wide `trim_expand` search, real provider token accounting (`session.step.ended`), `session.deleted`/`fork` lifecycle, non-blocking startup prewarm, root-only 2-stage auto-compaction fallback, OpenCode `v2.4.3` Code Mode, and low-overhead dynamic 3-mode TUI + `/trim` slash command tests passing (`npm run check` — strict `tsc --noEmit`, `dist/` build, syntax check, 39 test suites).
+- **Current Automated Verification:** **620 / 620** unit, unified semantic diagnostics manifest (`src/diagnostics.ts`), terminal CR/ANSI/backspace normalization & conservative template folding (`normalizeTerminalText`, `foldTemplateRuns`), 30 command-family compressors, live-only tool-char accounting & pressure-aware `effectiveToolCharBudget` scaling, subagent/worker context pruning isolation (`pruneSubagents: "emergency" | "never" | "always"`), working-set repeated-read hotspot prioritization, shell-mutated stale-read invalidation (`extractShellWritePaths`), security, multi-location isolation, Universal Plugin Mesh interoperability, list-path prefix compaction, cold-cache break-even gating + critical-band (`94%–99.9%`) warm-cache micro-drop batching, write-invalidated stale-read pruning, `supersedeWrites` & opt-in non-prompt `tool-call` payload pruning, atomic `trim_reduce` span collapse (with stable replay & rollback) & `/trim flush`, persistent `prune_decisions` across restarts, monotonic high-water pressure-adaptive thresholds & zero-oscillation replay, media-aware base64-safe token/char estimation (`pressure.ts`, `tui-model.ts`, `memory.ts`), aged read-only diff & resolved verification-error pruning (including `mypy`/`pyright`/`basedpyright`/`oxlint`), zero-LLM local semantic relevance ranking, raw-before-compression selective ingestion virtualization (`virtualizeOutputChars`) with SQLite `completeness` & recall accounting, opt-in read-only native `ShellObserver` (`shellObserver: false`) + quiet TUI projection, OpenCode V2 `ReasoningPart.encrypted` protection, live-disk vault exclusion (`liveDiskNotice`), strict `trim_expand` `^trm_[0-9a-f]{32}$` ref-contract schema & `invalid_ref_format` vs `missing_or_expired` diagnostics, FNV-1a `stableMessageKey` replay, post-compaction verification, top-3 tool bloat & overhead diagnostics, SQLite FTS5 memory (`recent`/`scope: "all"` + opt-in frozen `<recent_work>` with `ses_aut_*` automation exclusion), vault-wide `trim_expand` search, real provider token accounting (`session.step.ended`), `session.deleted`/`fork` lifecycle, non-blocking startup prewarm, root-only 2-stage auto-compaction fallback, OpenCode `v2.4.3` Code Mode, and low-overhead dynamic 3-mode TUI + `/trim` slash command tests passing (`npm run check` — strict `tsc --noEmit`, `dist/` build, syntax check, 39 test suites).
 - **Deterministic Compression & Pruning Benchmark (`npm run bench`):**
   - **Command Families (30 total, 24-family benchmark corpus):** `1,801,616 B` input → `2,527 B` output (`≈99.86%` reduction on the adversarial progress/noise corpus, `allChanged: true`, per-family worst median **0.18 ms** with RAM LRU memoization).
   - **Context Pruning:** `392 / 400` eligible historical tool results pruned (`765,074` characters / `≈255,025` estimated tokens reclaimed, median `≈19 ms`).
 - **Packed Tarball & Dual-Runtime Verification:** `npm pack` `.tgz` artifact verified in isolated Node **26.13.1** and Bun **1.4.5** sandboxes across `.`, `./tui`, `./rpc`, `./core`, `./prune`, and `./pressure` entrypoints.
 - **Live OpenCode V2 Host Acceptance:** Verified plugin load, `tool.execute.after` shell compression, `session.context` pruning, real-provider compression/pruning (`opencode-go/deepseek-v4.1-flash` and `opencode-go/beam-free`), SQLite FTS5 compaction archiving & `trim_history_search`, multi-location fail-closed isolation, read-only 8-session live V2 replay, and TUI sidebar rendering across 80–200 column widths.
 
-Read the comprehensive [Audit & Production Acceptance Report](AUDIT.md) for reproduction commands, host evidence, and documented boundaries, and see the [0.13.3 release notes](CHANGELOG.md) for the latest changes.
+Read the comprehensive [Audit & Production Acceptance Report](AUDIT.md) for reproduction commands, host evidence, and documented boundaries, and see the [0.13.4 release notes](CHANGELOG.md) for the latest changes.
 
 ---
 
@@ -49,7 +49,7 @@ Read the comprehensive [Audit & Production Acceptance Report](AUDIT.md) for repr
 
 ## 📦 Installation
 
-The current version is **0.13.3** (OpenCode **V2 `>=2.3.0`**, verified on **`v2.4.3`**, Node.js **`^26.0.0`**).
+The current version is **0.13.4** (OpenCode **V2 `>=2.3.0`**, verified on **`v2.4.3`**, Node.js **`^26.0.0`**).
 
 OpenCode Trim supports **Global**, **Project-Local**, **`.opencode/plugins/` Local Wrapper / Symlink**, **Local Development (`file://`)**, and **Remote TUI Client (`cli.json`)** installation modes.
 
@@ -76,7 +76,7 @@ Or pin an exact version and configure optional features (such as the TUI sidebar
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     [
-      "opencode-trim@0.13.3",
+      "opencode-trim@0.13.4",
       {
         "maxTokens": "250k",
         "tui": {
@@ -297,7 +297,7 @@ Because OpenCode V2 auto-discovers `./tui` from `package.json`, the sidebar uses
 ### 🔽 Open / Normal View (Default)
 
 ```text
-▼ [ trim ] v0.13.3 · ● healthy
+▼ [ trim ] v0.13.4 · ● healthy
 
   ██████████████████████████████████
   sys 10%      chat 24%     tools 66%
@@ -305,16 +305,16 @@ Because OpenCode V2 auto-discovers `./tui` from `package.json`, the sidebar uses
   Compactions       1 compact · 12m ago
 ```
 
-- **Header:** Clickable 3-mode pill header (`▼ [ trim ]` / `▶ [ trim ]`) cycling **Normal → Detail → Minimal**, showing current version (`v0.13.3`), live health status (`● healthy` / `● caution` / `● critical`), and status marker (`!` when stale, `?` before first snapshot).
+- **Header:** Clickable 3-mode pill header (`▼ [ trim ]` / `▶ [ trim ]`) cycling **Normal → Detail → Minimal**, showing current version (`v0.13.4`), live health status (`● healthy` / `● caution` / `● critical`), and status marker (`!` when stale, `?` before first snapshot).
 - **Centered 100%-Filled 3-Color Composition Bar:** Always fills 100% of the bar width centered inside the sidebar with `sys` (purple), `chat` (cyan), and `tools` (green) estimated character shares, with bold aligned `sys X%` / `chat Y%` / `tools Z%` percentages directly underneath (`sys + chat + tools = 100%`).
-- **Dynamic Two-Column `StatRow` Metrics & `/trim` Command:** `Context` adapts automatically to the user's active configuration (`maxTokens` / `pruneAt` cap when active, or full model window otherwise, evaluated against configured `pressureStartRatio` / `pressureForceRatio`). Run **`/trim`** (or `/trim-gain`) in the prompt for a full savings breakdown (including top-3 tool consumers, system/schema overhead diagnostics, and post-compaction effectiveness check), or `/trim minimal | normal | detail | toggle` to switch sidebar modes.
+- **Dynamic Two-Column `StatRow` Metrics & `/trim` Command:** `Context` adapts automatically to the user's active configuration (`maxTokens` / `pruneAt` cap when active, or full model window otherwise, evaluated against configured `pressureStartRatio` / `pressureForceRatio`). Run **`/trim`** in the prompt for a full savings breakdown (including top-3 tool consumers, system/schema overhead diagnostics, and post-compaction effectiveness check), or `/trim minimal | normal | detail | toggle | flush` to switch sidebar modes or queue a flush.
 
 ### 🔼 Expanded / Detail View & Minimal Collapsed View
 
 Clicking the `trim` header cycles to the two-column detail breakdown and then to the 1-line minimal bar:
 
 ```text
-▼ [ trim ] v0.13.3 · ● healthy
+▼ [ trim ] v0.13.4 · ● healthy
 
   ██████████████████████████████████
   sys 10%      chat 24%     tools 66%
@@ -491,8 +491,8 @@ All options are validated strictly at startup (unknown keys or out-of-range numb
 Run the full verification suite locally:
 
 ```bash
-npm run check     # Strict tsc --noEmit, dist/ build, syntax check + 619 tests
-npm test          # Node.js test runner (619 tests across 39 suites)
+npm run check     # Strict tsc --noEmit, dist/ build, syntax check + 620 tests
+npm test          # Node.js test runner (620 tests across 39 suites)
 npm run bench     # Deterministic 24-family corpus compression & 800-message pruning benchmark
 npm run pack:dry  # Verify packed npm tarball contents
 ```

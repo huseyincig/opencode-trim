@@ -708,7 +708,7 @@ export default Plugin.define({
               title: "Trim status and savings",
               group: "Trim",
               palette: true,
-              slash: { name: "trim", aliases: ["trim-gain"], arguments: true },
+              slash: { name: "trim", arguments: true },
               enabled: () => true,
               run: runTrimCommand,
             },

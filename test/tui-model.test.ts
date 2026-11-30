@@ -218,8 +218,8 @@ test("sections: ordered, only non-empty, label/value/tone/bar exposed", () => {
 })
 
 test("header: title with version, summary only collapsed, marker", () => {
-  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.13.3", summary: "68% | -106k | 12 | mem off", marker: "" })
-  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.13.3", summary: "", marker: "!" })
+  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.13.4", summary: "68% | -106k | 12 | mem off", marker: "" })
+  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.13.4", summary: "", marker: "!" })
   assert.equal(buildHeader(null).marker, "?")
   for (const h of [buildHeader(snap()), buildHeader(null, { expanded: true })]) assert.ok(isAscii(h.title + h.summary + h.marker))
 })
@@ -511,6 +511,22 @@ test("buildSidebarModel: 5 states, dynamic config budget, 100% composition bar, 
   assert.equal(mCapped.detailRows.find((r) => r.key === "context")?.value, "300k/350k | 86% (1M)")
   assert.equal(mCapped.detailRows.find((r) => r.key === "cache"), undefined)
   assert.equal(mCapped.detailRows.find((r) => r.key === "memory"), undefined)
+
+  // Compactions merge across live / host history / DB without regressing after server restart
+  const mMerged = buildSidebarModel(snap({
+    now: T0,
+    compaction: { known: true, running: false, autoEvents: 1, manualEvents: 0, failedEvents: 0, lastAt: T0 - 60_000, lastReason: "auto" },
+    memory: {
+      enabled: true, active: true, summaries: 10, vaultRefs: 4,
+      sessionCompactions: 4, sessionAutoCompactions: 3, sessionManualCompactions: 1,
+      sessionLastCompactionAt: T0 - 300_000, sessionLastCompactionReason: "manual",
+    },
+  }), T0, {
+    nativeTokens: 90_000, nativeLimitTokens: 1_000_000,
+    compactionBreakdown: { total: 2, auto: 1, manual: 1, failed: 1, lastAt: T0 - 120_000, lastReason: "auto" },
+  })
+  assert.deepEqual(mMerged.activity.parts, ["4 compact", "1m ago"], "must keep highest verified session compaction count and latest timestamp")
+  assert.equal(mMerged.detailRows.find((r) => r.key === "compactions")?.value, "3 auto, 1 manual | 1 failed")
 })
 
 test("buildGainReport: produces pure ASCII savings and composition breakdown for /trim", () => {
@@ -524,7 +540,7 @@ test("buildGainReport: produces pure ASCII savings and composition breakdown for
     memory: { enabled: true, active: true, summaries: 3, vaultRefs: 12, dbBytes: 4096 },
   }), T0, { nativeTokens: 106000, nativeLimitTokens: 1000000 })
   assert.ok(rep.split("\n").every((l) => isAscii(l)), rep)
-  assert.match(rep, /Trim v0\.13\.3 \(healthy\)/)
+  assert.match(rep, /Trim v0\.13\.4 \(healthy\)/)
   assert.match(rep, /Context: context 106k\/350k \| 30% \(1M\)/)
   assert.match(rep, /Composition \(est\): sys 10% \| chat 24% \| tools 66%/)
   assert.match(rep, /Savings: -106k chars/)

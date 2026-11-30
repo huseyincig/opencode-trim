@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.4 — 2026-11-30
+
+- **Accurate Restart-Stable Sidebar & `/trim` Statistics (`src/stats.ts`, `src/plugin.ts`, `src/tui-model.ts`)**:
+  - **Eliminated Replay Inflation on `Saved` / `drops` (`src/stats.ts`, `src/plugin.ts`):** `recordPrune()` now records the active net pruned count and characters for the current primary `session.context` window (`=` instead of `+=`), preventing identical replayed `plannedDrops` from accumulating linearly across every turn into inflated multi-megabyte totals that reset wildly on server restart. Active prune counts reset cleanly on `session.compaction.ended`, and compaction-input pruning no longer overwrites live context counters.
+  - **Monotonic Multi-Source `Compactions` Merge (`src/tui-model.ts`):** `buildSidebarModel()` now merges live RPC counters, host message history, and persisted `memory.db` session compactions instead of letting a fresh post-restart live counter (`1`) or partial host history overwrite a higher verified session total (`4`), while always preserving the latest compaction timestamp and highest failure count.
+- **Single Clean `/trim` Slash Command (`src/tui.tsx`)**:
+  - Removed the duplicate `aliases: ["trim-gain"]` entry from the `/trim` slash command registration so OpenCode's command palette lists a single `/trim` command.
+- **Verification:** **`620 / 620`** tests passing across 39 suites (`npm run check` — strict `tsc --noEmit`, `dist/` build, 110-file syntax check, new regression tests in `test/stats.test.ts`, `test/tui-model.test.ts`, and `test/tui-package.test.ts`).
+
 ## 0.13.3 — 2026-11-30
 
 - **Hotfix: Pre-0.13 `memory.db` `vault.completeness` Migration (`src/memory-store.ts`)**:

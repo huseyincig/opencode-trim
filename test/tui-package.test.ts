@@ -8,7 +8,7 @@ const tsx = readFileSync(new URL("src/tui.tsx", root), "utf8")
 const peers = ["@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"]
 
 test("package exposes ./tui and keeps existing exports", () => {
-  assert.equal(pkg.version, "0.13.3")
+  assert.equal(pkg.version, "0.13.4")
   assert.deepEqual(pkg.exports["./tui"], { types: "./dist/tui.d.ts", default: "./dist/tui.js" })
   assert.deepEqual(pkg.exports["./rpc"], { types: "./dist/stats-rpc.d.ts", default: "./dist/stats-rpc.js" })
   for (const k of [".", "./core", "./prune", "./pressure"]) {
@@ -134,7 +134,8 @@ test("tui handles v2.4.0 non-blocking startup and plugin/model reload events", (
 
 test("tui registers /trim slash command via pure keymap.layer and disposes cleanly", () => {
   assert.match(tsx, /context\.keymap\?\.layer/)
-  assert.match(tsx, /slash: \{ name: "trim"/)
+  assert.match(tsx, /slash: \{ name: "trim", arguments: true \}/)
+  assert.doesNotMatch(tsx, /trim-gain/)
   assert.match(tsx, /buildGainReport\(/)
   assert.match(tsx, /disposeKeymap/)
 })

@@ -205,7 +205,7 @@ function totalSaved(snap) {
         }
     return any ? sum : null;
 }
-export const TRIM_VERSION = "0.13.3";
+export const TRIM_VERSION = "0.13.4";
 export const SECTION_TITLES = { context: "Context", optimization: "Optimization", compaction: "Compaction", memory: "Memory" };
 // Flat row model. Each row: key, section, kind (stat|warn), label, value, tone, line (compat).
 export function buildRows(raw, now = Date.now(), options = {}) {
@@ -681,16 +681,16 @@ export function buildSidebarModel(raw, now = Date.now(), options = {}) {
     // Session age: prefer host SessionInfo.time.created, then DB earliest session timestamp, then live RPC since.
     const createdAt = n(options?.sessionCreatedAt) ?? snap?.memory?.sessionFirstAt ?? snap?.since ?? null;
     const sessionAge = createdAt !== null && createdAt > 0 ? fmtAge(Math.max(0, refNow - createdAt)) : null;
-    // Compactions: live RPC > host message compaction history > DB session compactions.
+    // Compactions: merge live RPC, host message compaction history, and DB session compactions
+    // so counts never regress after server restarts or partial message pagination.
     const k = snap?.compaction;
     const hostHist = isObj(options?.compactionBreakdown) ? options.compactionBreakdown : historyOf(options);
     const mem = snap?.memory;
-    let comp = { running: false, count: 0, auto: 0, manual: 0, failed: 0, lastAt: null, lastReason: null, source: "none" };
+    const sources = [];
     if (k && (k.running === true || k.known)) {
         const a = k.autoEvents ?? 0;
         const mCount = k.manualEvents ?? 0;
-        comp = {
-            running: k.running === true,
+        sources.push({
             count: a + mCount,
             auto: a,
             manual: mCount,
@@ -698,11 +698,10 @@ export function buildSidebarModel(raw, now = Date.now(), options = {}) {
             lastAt: k.lastAt,
             lastReason: k.lastReason,
             source: "live",
-        };
+        });
     }
-    else if (hostHist && ((n(hostHist.total) ?? 0) > 0 || (n(hostHist.failed) ?? 0) > 0)) {
-        comp = {
-            running: false,
+    if (hostHist && ((n(hostHist.total) ?? 0) > 0 || (n(hostHist.failed) ?? 0) > 0)) {
+        sources.push({
             count: n(hostHist.total) ?? 0,
             auto: n(hostHist.auto) ?? 0,
             manual: n(hostHist.manual) ?? 0,
@@ -710,11 +709,10 @@ export function buildSidebarModel(raw, now = Date.now(), options = {}) {
             lastAt: n(hostHist.lastAt),
             lastReason: hostHist.lastReason === "auto" || hostHist.lastReason === "manual" ? hostHist.lastReason : null,
             source: "history",
-        };
+        });
     }
-    else if (mem && mem.sessionCompactions !== null && mem.sessionCompactions > 0) {
-        comp = {
-            running: false,
+    if (mem && mem.sessionCompactions !== null && mem.sessionCompactions > 0) {
+        sources.push({
             count: mem.sessionCompactions,
             auto: mem.sessionAutoCompactions ?? 0,
             manual: mem.sessionManualCompactions ?? 0,
@@ -722,8 +720,33 @@ export function buildSidebarModel(raw, now = Date.now(), options = {}) {
             lastAt: mem.sessionLastCompactionAt,
             lastReason: mem.sessionLastCompactionReason,
             source: "db",
-        };
+        });
     }
+    let best = { count: 0, auto: 0, manual: 0, failed: 0, lastAt: null, lastReason: null, source: "none" };
+    let maxFailed = 0;
+    let newestAt = null;
+    let newestReason = null;
+    for (const src of sources) {
+        if (src.count > best.count || (src.count === best.count && best.source === "none")) {
+            best = src;
+        }
+        if (src.failed > maxFailed)
+            maxFailed = src.failed;
+        if (src.lastAt !== null && (newestAt === null || src.lastAt > newestAt)) {
+            newestAt = src.lastAt;
+            newestReason = src.lastReason;
+        }
+    }
+    const comp = {
+        running: k?.running === true,
+        count: best.count,
+        auto: best.auto,
+        manual: best.manual,
+        failed: maxFailed,
+        lastAt: newestAt ?? best.lastAt,
+        lastReason: newestReason ?? best.lastReason,
+        source: best.source,
+    };
     // Session-scoped savings: live session savedChars/drops, or persisted DB session vault chars after restart.
     const liveSaved = snap ? totalSaved(snap) : null;
     const liveDrops = snap?.pruning?.known ? (snap.pruning.drops ?? 0) : 0;

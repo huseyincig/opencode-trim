@@ -834,10 +834,12 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
         }
       }
       observe((s: any)=>{
-        // A native compaction request is not the live model context; only its prune counters apply.
-        if(kind==='context')contextStats(event,postPressure);
-        s.recordPrune({sessionID:sessionOf(event),pruned:result.pruned,removedChars:result.removedChars,
-          reason:result.reason,allowNewDrops:gate.allowNewDrops});
+        // A native compaction request is not the live model context; only record live context metrics on primary context turns.
+        if(kind==='context'){
+          contextStats(event,postPressure);
+          s.recordPrune({sessionID:sessionOf(event),pruned:result.pruned,removedChars:result.removedChars,
+            reason:result.reason,allowNewDrops:gate.allowNewDrops});
+        }
       });
     }catch{/* No optimization is safer than breaking a model request. */}
   };
