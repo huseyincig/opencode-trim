@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.3 — 2026-11-30
+
+- **Hotfix: Pre-0.13 `memory.db` `vault.completeness` Migration (`src/memory-store.ts`)**:
+  - **Root Cause:** In `initSchema()`, the additive `ALTER TABLE vault ADD COLUMN completeness TEXT NOT NULL DEFAULT 'redacted-original'` migration introduced in `v0.13.0` was omitted from the existing-composite-DB (`!hasGlobalEventIdUnique(db)`) branch, causing upgrades from `v0.7.x–v0.12.6` databases to throw `table vault has no column named completeness` and report `Memory error setup-failed` in the TUI sidebar.
+  - **Fix:** Consolidated the migration into a single idempotent `ensureVaultCompletenessColumn(db)` helper invoked across all three `initSchema()` branches inside the `BEGIN IMMEDIATE` transaction so existing `memory.db` files migrate cleanly without data loss.
+- **Verification:** **`619 / 619`** tests passing across 39 suites (`npm run check` + new pre-0.13 upgrade regression test in `test/wp-vault-and-shell-observer.test.ts` + live verification on a copy of the production `memory.db`).
+
 ## 0.13.2 — 2026-11-30
 
 - **Shell-Mutated Stale-Read Invalidation (`src/prune.ts`)**:

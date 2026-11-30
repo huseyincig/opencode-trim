@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -234,5 +235,74 @@ test('WP05: setupTrim wires read-only ShellObserver into execute.before/after an
     assert.equal(afterSnap.shell.failed, 1);
   } finally {
     await stop();
+  }
+});
+
+test('WP06-hotfix: upgrading a pre-0.13 composite memory.db without vault.completeness migrates cleanly without setup-failed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'trim-vault-migrate-'));
+  const dbPath = join(dir, 'memory.db');
+  const legacy = new DatabaseSync(dbPath);
+  try {
+    // Exact pre-0.13.0 schema: composite UNIQUE(project, event_id), user_version=1, vault table WITHOUT completeness column
+    legacy.exec(`
+      CREATE TABLE history (
+        id INTEGER PRIMARY KEY,
+        event_id TEXT NOT NULL,
+        project TEXT NOT NULL,
+        session_id TEXT,
+        model TEXT,
+        reason TEXT,
+        created_at INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        tokens_json TEXT,
+        context_before_tokens INTEGER,
+        context_after_tokens INTEGER,
+        UNIQUE(project, event_id)
+      );
+      CREATE TABLE vault (
+        id INTEGER PRIMARY KEY,
+        project TEXT NOT NULL,
+        session_id TEXT,
+        ref_id TEXT NOT NULL,
+        tool TEXT,
+        target TEXT,
+        tokens INTEGER,
+        line_count INTEGER,
+        created_at INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        UNIQUE(project, ref_id)
+      );
+      PRAGMA user_version = 1;
+    `);
+    legacy.prepare(`
+      INSERT INTO vault (project, session_id, ref_id, tool, target, tokens, line_count, created_at, text)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run('/proj/upgrade', 's0', 'trm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'shell', 'npm test', 10, 2, Date.now(), 'old row line 1\nold row line 2');
+  } finally {
+    legacy.close();
+  }
+
+  let store: any = null;
+  try {
+    store = openMemoryStore({ dbPath, project: '/proj/upgrade', retentionDays: 60 });
+    const oldRow = store.getVault({ project: '/proj/upgrade', ref_id: 'trm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
+    assert.equal(oldRow.found, true);
+    assert.equal(oldRow.completeness, 'redacted-original');
+    assert.match(oldRow.text, /old row line 1/);
+
+    store.saveVault({
+      project: '/proj/upgrade',
+      session_id: 's1',
+      ref_id: 'trm_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      tool: 'shell',
+      target: 'npm run check',
+      text: 'new row after migration\n',
+    });
+    const newRow = store.getVault({ project: '/proj/upgrade', ref_id: 'trm_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' });
+    assert.equal(newRow.found, true);
+    assert.equal(newRow.completeness, 'raw-observed');
+  } finally {
+    try { store?.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -498,6 +498,13 @@ function hasGlobalEventIdUnique(db) {
 function tableExists(db) {
     return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history'").get();
 }
+/** Add additive vault.completeness column on pre-0.13 databases idempotently inside the active write transaction. */
+function ensureVaultCompletenessColumn(db) {
+    const vCols = db.prepare('PRAGMA table_info(vault)').all();
+    if (vCols.length && !vCols.some((c) => c.name === 'completeness')) {
+        db.exec("ALTER TABLE vault ADD COLUMN completeness TEXT NOT NULL DEFAULT 'redacted-original'");
+    }
+}
 /**
  * Create the schema or migrate a legacy one (global UNIQUE(event_id)) to UNIQUE(project, event_id).
  * Migration is one BEGIN IMMEDIATE transaction that copies every row with its id, rebuilds the FTS
@@ -511,13 +518,7 @@ function initSchema(db) {
             if (!tableExists(db))
                 db.exec(TABLE_SQL('history'));
             db.exec(DERIVED_SQL);
-            try {
-                const vCols = db.prepare('PRAGMA table_info(vault)').all();
-                if (vCols.length && !vCols.some((c) => c.name === 'completeness')) {
-                    db.exec("ALTER TABLE vault ADD COLUMN completeness TEXT NOT NULL DEFAULT 'redacted-original'");
-                }
-            }
-            catch { /* ignore on legacy/read-only */ }
+            ensureVaultCompletenessColumn(db);
             db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
             db.exec('COMMIT');
         }
@@ -539,6 +540,7 @@ function initSchema(db) {
                 db.exec('DROP TRIGGER IF EXISTS history_au');
             }
             db.exec(DERIVED_SQL); // pre-existing composite table: just make sure derived objects exist
+            ensureVaultCompletenessColumn(db);
             if (!hadFts) {
                 db.exec("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
             }
@@ -580,14 +582,8 @@ function initSchema(db) {
       `);
         }
         db.exec(DERIVED_SQL);
+        ensureVaultCompletenessColumn(db);
         db.exec("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
-        try {
-            const vCols = db.prepare('PRAGMA table_info(vault)').all();
-            if (vCols.length && !vCols.some((c) => c.name === 'completeness')) {
-                db.exec("ALTER TABLE vault ADD COLUMN completeness TEXT NOT NULL DEFAULT 'redacted-original'");
-            }
-        }
-        catch { /* ignore on legacy/read-only */ }
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         db.exec('COMMIT');
     }
