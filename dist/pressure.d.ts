@@ -28,6 +28,7 @@ export interface PressureEstimate {
     estimatedTokens: number;
     estimatedChars: number;
     modelContext: number | undefined;
+    uncappedModelContext?: number;
     modelSource: ResolvedModelLimit['source'];
     usableTokens: number | undefined;
     ratio: number | undefined;

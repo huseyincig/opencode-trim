@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.8 — 2026-12-01
+
+- **End-to-End Context, Composition & Savings Math Hardening (`src/plugin.ts`, `src/pressure.ts`, `src/stats.ts`, `src/memory-store.ts`, `src/memory.ts`, `src/tui-model.ts`)**:
+  - **Auxiliary Context Isolation (`src/plugin.ts`):** Guarded `runPruning(event, 'context')` and `statsOnlyContext(event)` with `isAuxContextKind(event)` (`title` / `generate` / `compaction`) so auxiliary host requests never overwrite live session `context`, `breakdown`, `sessionPressure`, `ContextCache`, or `pruning` metrics.
+  - **Accurate Post-Compaction Composition Bar (`src/stats.ts`, `src/memory-store.ts`, `src/memory.ts`, `src/tui-model.ts`):** Cleared stale pre-compaction `s.context` on `recordCompactionEvent('ended')` while preserving `lastSystemChars` (persisted idempotently in `session_stats.last_system_chars` on `>= 2,000`-char deltas), and included the completed compaction message's `summary` report in `messageBreakdown()` `chatChars` — producing accurate post-compaction bars (`sys ~80% | chat ~20% | tools 0%`).
+  - **Raw `systemChars` & Uncapped `limitTokens` Accounting (`src/pressure.ts`, `src/plugin.ts`):** Measured V2 `SystemPart` (`{ type: "text", text }`) from raw `part.text` instead of `JSON.stringify` (eliminating newline/quote escape inflation in `systemChars`); exposed `uncappedModelContext` on `PressureEstimate` and passed `limitTokens: pressure.uncappedModelContext ?? pressure.modelContext` so capped configs (`maxTokens: "400k"` on a `1M` model) always report both the active budget (`400k`) and full model window (`1M`) consistently.
+  - **Monotonic Vault Baseline Seeding & Exact `/trim` Sum (`src/memory-store.ts`, `src/tui-model.ts`):** Added idempotent `ensureSessionStatsColumns()` migration across all `initSchema()` branches (`vault_baseline_chars` + `last_system_chars`), seeding pre-existing vault chars once without double-counting new writes or shrinking when `vault` evicts rows at the project cap; aligned `/trim` sub-lines (`shell + filter + prune`) to sum cleanly to `Savings` and label post-restart persisted totals honestly instead of `0 runs (-Xk chars)`.
+- **Verification:** **`685 / 685`** tests passing across 40 suites (`npm run check` — strict `tsc --noEmit`, `dist/` + TUI emit, 123-file syntax + 17-file canonical mesh SHA-256 verification, +5 new math regression tests, `npm run bench`, `npm run pack:dry`, and disposable-copy live DB replay).
+
 ## 0.13.7 — 2026-12-01
 
 - **Accurate Restart- & Compaction-Safe Sidebar / `/trim` Accounting (`src/stats.ts`, `src/memory-store.ts`, `src/memory.ts`, `src/plugin.ts`, `src/tui-model.ts`)**:

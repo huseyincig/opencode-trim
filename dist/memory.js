@@ -337,6 +337,9 @@ export async function setupMemory(ctx, opts, hooks) {
             bankCompactionPrune(sessionID) {
                 store.bankSessionCompactionPrune(project, sessionID);
             },
+            updateSystemChars(sessionID, systemChars) {
+                store.updateSessionSystemChars(project, sessionID, systemChars);
+            },
         };
         callHook(hooks?.onReady, { project, store, dbPath, vault, pruneDecisions, sessionStats, forgetSession });
         const isAgentAllowed = (holder) => {

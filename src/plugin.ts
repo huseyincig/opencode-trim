@@ -713,12 +713,14 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       return false;
     }catch{return true;}
   };
+  const isAuxContextKind=(event: any): boolean => event?.kind==='title'||event?.kind==='generate'||event?.kind==='compaction';
   const contextStats=(event: any, pressure: any)=>observe((s: any)=>s.recordContext({
     sessionID:sessionOf(event),estimatedTokens:typeof pressure.effectiveTokens==='number'?pressure.effectiveTokens:pressure.reportedTokens!==undefined?Math.max(pressure.estimatedTokens,pressure.reportedTokens):pressure.estimatedTokens,estimatedChars:pressure.estimatedChars,
-    usableTokens:pressure.usableTokens,limitTokens:pressure.modelContext,ratio:pressure.ratio,
+    usableTokens:pressure.usableTokens,limitTokens:pressure.uncappedModelContext??pressure.modelContext,ratio:pressure.ratio,
     source:pressure.modelSource,media:pressure.mediaPresent,breakdown:pressure.breakdown,diagnostics:pressure.diagnostics}));
   const runPruning=async(event: any, kind: string): Promise<void> => {
     if(disposed||!opts.pruning||foreignEvent(event))return;
+    if(kind==='context'&&isAuxContextKind(event))return;
     try{
       await ensureModelLimit(ctx,modelLimits,event?.model,modelLookups);
       if(disposed)return;
@@ -860,7 +862,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
   };
   const statsOnlyContext=async(event: any): Promise<void> => {
     try{
-      if(disposed||foreignEvent(event))return;
+      if(disposed||foreignEvent(event)||isAuxContextKind(event))return;
       await ensureModelLimit(ctx,modelLimits,event?.model,modelLookups);
       if(disposed)return;
       contextStats(event,estimateRequest(event,modelLimits,opts));

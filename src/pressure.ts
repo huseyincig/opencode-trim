@@ -29,6 +29,7 @@ export interface PressureEstimate {
   estimatedTokens: number;
   estimatedChars: number;
   modelContext: number | undefined;
+  uncappedModelContext?: number;
   modelSource: ResolvedModelLimit['source'];
   usableTokens: number | undefined;
   ratio: number | undefined;
@@ -230,7 +231,11 @@ export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitE
     return t==='tool'||t==='tool-call'||t==='tool_use'||t==='tool-result'||t==='tool_result'||t==='tool-invocation'||t==='dynamic-tool';
   };
   for(const part of event?.system??[]) {
-    const text=limitedStringify(part);
+    const text=typeof part==='string'
+      ? part.slice(0,600_000)
+      : obj(part)&&typeof part.text==='string'
+        ? part.text.slice(0,600_000)
+        : limitedStringify(part);
     estimatedChars+=text.length;
     systemChars+=text.length;
     const tok=estimateTokens(text);
@@ -325,7 +330,9 @@ export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitE
   const reserve=Math.max(0,rawReserve-uncappedHeadroom);
   const usable=context && context>reserve ? context-reserve:undefined;
   const ratio=usable ? effectiveTokens/usable:undefined;
-  const out: PressureEstimate = {estimatedTokens,estimatedChars,modelContext:context,modelSource:model.source,usableTokens:usable,
+  const out: PressureEstimate = {estimatedTokens,estimatedChars,modelContext:context,
+    ...(model.uncappedContext!==undefined?{uncappedModelContext:model.uncappedContext}:{}),
+    modelSource:model.source,usableTokens:usable,
     ratio,estimated:true,mediaPresent,effectiveTokens,overheadTokens,breakdown:{systemChars,chatChars,toolChars},
     diagnostics:{toolSchemaChars,toolCount,topTools}};
   if(reportedTokens!==undefined) out.reportedTokens=reportedTokens;

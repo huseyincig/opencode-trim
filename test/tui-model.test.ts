@@ -218,8 +218,8 @@ test("sections: ordered, only non-empty, label/value/tone/bar exposed", () => {
 })
 
 test("header: title with version, summary only collapsed, marker", () => {
-  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.13.7", summary: "68% | -106k | 12 | mem off", marker: "" })
-  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.13.7", summary: "", marker: "!" })
+  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.13.8", summary: "68% | -106k | 12 | mem off", marker: "" })
+  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.13.8", summary: "", marker: "!" })
   assert.equal(buildHeader(null).marker, "?")
   for (const h of [buildHeader(snap()), buildHeader(null, { expanded: true })]) assert.ok(isAscii(h.title + h.summary + h.marker))
 })
@@ -540,7 +540,7 @@ test("buildGainReport: produces pure ASCII savings and composition breakdown for
     memory: { enabled: true, active: true, summaries: 3, vaultRefs: 12, dbBytes: 4096 },
   }), T0, { nativeTokens: 106000, nativeLimitTokens: 1000000 })
   assert.ok(rep.split("\n").every((l) => isAscii(l)), rep)
-  assert.match(rep, /Trim v0\.13\.7 \(healthy\)/)
+  assert.match(rep, /Trim v0\.13\.8 \(healthy\)/)
   assert.match(rep, /Context: context 106k\/350k \| 30% \(1M\)/)
   assert.match(rep, /Composition \(est\): sys 10% \| chat 24% \| tools 66%/)
   assert.match(rep, /Savings: -106k chars/)
@@ -649,4 +649,46 @@ test("messageBreakdown handles real V2 host messages with empty content: [] + pa
   assert.ok(bd !== null, "messageBreakdown must NOT return null on real V2 messages with content: [] and non-empty parts")
   assert.ok(bd.chatChars >= 900, `expected user+synthetic+assistant chatChars >= 900, got ${bd.chatChars}`)
   assert.ok(bd.toolChars >= 1200 && bd.toolChars < 1400, `expected toolChars to count content/input (~1212) without internal metadata (+500), got ${bd.toolChars}`)
+})
+
+test("post-compaction composition bar reflects high sys%, summary report as chat%, and ~0% tools", () => {
+  const T0 = 1_700_000_000_000
+  const postCompMsgs = [
+    { type: "assistant", content: [], parts: [{ type: "tool", name: "shell", state: { content: [{ type: "text", text: "Z".repeat(500_000) }] } }] },
+    { type: "compaction", status: "completed", reason: "manual", summary: "R".repeat(30_000), time: { completed: T0 - 5000 } },
+  ]
+  const bd = messageBreakdown(postCompMsgs)
+  assert.ok(bd !== null, "post-compaction summary report must be measured in messageBreakdown")
+  assert.equal(bd.toolChars, 0, "pre-compaction tools must not leak into post-compaction breakdown")
+  assert.equal(bd.chatChars, 30_000, "compaction summary report must count as chatChars")
+
+  const postCompSnap = snap({
+    now: T0,
+    context: { known: false, lastSystemChars: 150_000 },
+    compaction: { known: true, running: false, autoEvents: 0, manualEvents: 4, totalReducedTokens: 1_254_570, lastAt: T0 - 5000, lastReason: "manual" },
+    memory: { enabled: true, active: true, summaries: 10, vaultRefs: 59, sessionLastSystemChars: 150_000, sessionCompactions: 4, sessionManualCompactions: 4, sessionCompactionReducedTokens: 1_254_570 },
+  })
+  const m = buildSidebarModel(postCompSnap, T0, { messageBreakdown: bd, nativeLimitTokens: 1_000_000 })
+  assert.equal(m.composition.known, true)
+  assert.equal(m.composition.sysPct, 83, `expected sys ~83%, got ${m.composition.sysPct}%`)
+  assert.equal(m.composition.chatPct, 17, `expected chat ~17% (summary report), got ${m.composition.chatPct}%`)
+  assert.equal(m.composition.toolsPct, 0, `expected tools 0% right after compaction, got ${m.composition.toolsPct}%`)
+})
+
+test("buildGainReport sub-lines always sum cleanly to Savings even when only pre-stats vault exists", () => {
+  const T0 = 1_700_000_000_000
+  const s = snap({
+    now: T0,
+    shell: { known: true, runs: 0, savedChars: 0 },
+    filtering: { known: true, runs: 0, savedChars: 0 },
+    pruning: { known: true, calls: 0, drops: 0, removedChars: 0, totalDrops: 0, totalRemovedChars: 0 },
+    memory: {
+      enabled: true, active: true, summaries: 4, vaultRefs: 59,
+      sessionVaultRefs: 59, sessionVaultChars: 131_236,
+      sessionSavedChars: 0, sessionShellSavedChars: 0, sessionFilterSavedChars: 0, sessionPruneSavedChars: 0, sessionPruneDrops: 0,
+    },
+  })
+  const rep = buildGainReport(s, T0)
+  assert.match(rep, /Savings: -131k chars \(~44k tokens\)/)
+  assert.match(rep, /prune: 59 drops \(-131k chars\)|prune: 0 drops \(-131k chars\)/)
 })

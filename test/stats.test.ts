@@ -312,3 +312,36 @@ test('stats persistence callbacks fire only on actual deltas and memoryProvider 
   assert.equal(mem.sessionPruneSavedChars, 120_000);
   assert.equal(mem.sessionPruneDrops, 42);
 });
+
+test('compaction end clears stale pre-compaction context breakdown while preserving lastSystemChars', () => {
+  const persistedSys: number[] = [];
+  const { stats } = mk();
+  stats.setPersistence({
+    updateSystemChars: (_sid: string, chars: number) => persistedSys.push(chars),
+  });
+  stats.recordContext({
+    sessionID: 's',
+    ...ctxOf({
+      estimatedTokens: 380_000,
+      estimatedChars: 1_140_000,
+      breakdown: { systemChars: 150_000, chatChars: 300_000, toolChars: 690_000 },
+    }),
+  });
+  // Small jitter (< 2000 chars) should NOT trigger redundant DB write
+  stats.recordContext({
+    sessionID: 's',
+    ...ctxOf({
+      estimatedTokens: 382_000,
+      estimatedChars: 1_146_000,
+      breakdown: { systemChars: 150_500, chatChars: 305_500, toolChars: 690_000 },
+    }),
+  });
+  assert.deepEqual(persistedSys, [150_000]);
+
+  stats.recordCompactionEvent({ sessionID: 's', type: 'started' });
+  stats.recordCompactionEvent({ sessionID: 's', type: 'ended', reason: 'manual' });
+  const afterEnd = stats.snapshot('s');
+  assert.equal(afterEnd.context.known, false, 'stale pre-compaction context must be cleared on compaction end');
+  assert.equal(afterEnd.context.breakdown, undefined, 'stale 60% tool breakdown must not linger after compaction');
+  assert.equal(afterEnd.context.lastSystemChars, 150_500, 'lastSystemChars must survive compaction for post-compaction bar hydration');
+});

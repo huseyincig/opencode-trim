@@ -114,9 +114,11 @@ export declare function openMemoryStore({ dbPath, retentionDays, maxResults, max
         sessionFilterSavedChars: number | null;
         sessionPruneSavedChars: number | null;
         sessionPruneDrops: number | null;
+        sessionLastSystemChars: number | null;
     };
     addSessionToolSaved(statsProject: unknown, sessionId: unknown, kind: unknown, chars: unknown, now?: number): void;
     updateSessionPruneActive(statsProject: unknown, sessionId: unknown, chars: unknown, drops: unknown, now?: number): void;
+    updateSessionSystemChars(statsProject: unknown, sessionId: unknown, systemChars: unknown, now?: number): void;
     bankSessionCompactionPrune(statsProject: unknown, sessionId: unknown, now?: number): void;
     prune(pruneProject: unknown, now?: number): {
         deleted: number;

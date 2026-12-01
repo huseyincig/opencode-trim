@@ -20,6 +20,8 @@ function newState(at: number): any {
     pruning: { calls: 0, drops: 0, removedChars: 0, archivedDrops: 0, archivedRemovedChars: 0, lastReason: null, lastAt: null, allowNewDrops: null },
     cache: { allowNewDrops: null, reason: null, at: null },
     context: null,
+    lastSystemChars: null,
+    persistedSystemChars: 0,
     compaction: {
       seen: false, running: false, autoEvents: 0, manualEvents: 0, failedEvents: 0, lastAt: null, lastReason: null,
       beforeTokens: null, beforeChars: null, afterTokens: null, afterChars: null, afterRatio: null, verification: null, awaitingAfter: false,
@@ -149,6 +151,7 @@ export function createTrimStats({
           if ('sessionFilterSavedChars' in m) memory.sessionFilterSavedChars = intOf(m.sessionFilterSavedChars);
           if ('sessionPruneSavedChars' in m) memory.sessionPruneSavedChars = intOf(m.sessionPruneSavedChars);
           if ('sessionPruneDrops' in m) memory.sessionPruneDrops = intOf(m.sessionPruneDrops);
+          if ('sessionLastSystemChars' in m) memory.sessionLastSystemChars = intOf(m.sessionLastSystemChars);
         }
       } catch { /* provider failure leaves nulls */ }
     }
@@ -170,8 +173,12 @@ export function createTrimStats({
             limitTokens: c.limitTokens, ratio: c.ratio, source: c.source, media: c.media, at: c.at,
             ...(c.breakdown ? { breakdown: c.breakdown } : {}),
             ...(c.diagnostics ? { diagnostics: c.diagnostics } : {}),
+            ...(s?.lastSystemChars ? { lastSystemChars: s.lastSystemChars } : {}),
           }
-        : { known: false, estimatedTokens: null, estimatedChars: null, usableTokens: null, limitTokens: null, ratio: null, source: null, media: null, at: null },
+        : {
+            known: false, estimatedTokens: null, estimatedChars: null, usableTokens: null, limitTokens: null, ratio: null, source: null, media: null, at: null,
+            ...(s?.lastSystemChars ? { lastSystemChars: s.lastSystemChars } : {}),
+          },
       shell: (() => {
         const base: Record<string, any> = feature(s?.shell ?? { runs: 0, changed: 0, savedChars: 0 }, !!o.shell);
         if (o.shell && typeof shellObserverProvider === 'function') {
@@ -251,7 +258,8 @@ export function createTrimStats({
       return ok;
     },
     recordContext({ sessionID, estimatedTokens, estimatedChars, usableTokens, limitTokens, ratio, source, media, breakdown, diagnostics }: any = {}) {
-      return mutate(sessionID, (s: any) => {
+      let sysToPersist = 0;
+      const ok = mutate(sessionID, (s: any) => {
         const at = clock();
         const bd = breakdown && typeof breakdown === 'object'
           ? {
@@ -260,6 +268,13 @@ export function createTrimStats({
               toolChars: intOf(breakdown.toolChars) ?? 0,
             }
           : null;
+        if (bd && bd.systemChars > 0) {
+          s.lastSystemChars = bd.systemChars;
+          if (Math.abs(bd.systemChars - s.persistedSystemChars) >= 2000) {
+            s.persistedSystemChars = bd.systemChars;
+            sysToPersist = bd.systemChars;
+          }
+        }
         const diag = diagnostics && typeof diagnostics === 'object'
           ? {
               toolSchemaChars: intOf(diagnostics.toolSchemaChars) ?? 0,
@@ -302,6 +317,10 @@ export function createTrimStats({
           }
         }
       });
+      if (ok && sysToPersist > 0) {
+        try { persistence?.updateSystemChars?.(sidOf(sessionID), sysToPersist); } catch { /* best effort */ }
+      }
+      return ok;
     },
     recordPrune({ sessionID, pruned, removedChars, reason, allowNewDrops }: any = {}) {
       let increased = false;
@@ -339,8 +358,8 @@ export function createTrimStats({
         if (type === 'started') {
           k.running = true;
           k.awaitingAfter = false;
-          k.beforeTokens = s.context?.estimatedTokens ?? null;
-          k.beforeChars = s.context?.estimatedChars ?? null;
+          k.beforeTokens = s.context?.estimatedTokens ?? k.beforeTokens;
+          k.beforeChars = s.context?.estimatedChars ?? k.beforeChars;
           k.afterTokens = null;
           k.afterChars = null;
           k.afterRatio = null;
@@ -360,6 +379,9 @@ export function createTrimStats({
         s.pruning.archivedRemovedChars += s.pruning.removedChars;
         s.pruning.drops = 0;
         s.pruning.removedChars = 0;
+        // Clear stale pre-compaction context/breakdown while keeping lastSystemChars for accurate post-compaction display.
+        if (s.context?.breakdown?.systemChars > 0) s.lastSystemChars = s.context.breakdown.systemChars;
+        s.context = null;
       });
       if (ok && type === 'ended') {
         try { persistence?.bankCompactionPrune?.(sidOf(sessionID)); } catch { /* best effort */ }

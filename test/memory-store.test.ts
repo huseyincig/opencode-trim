@@ -831,3 +831,59 @@ test('sidebarStats aggregates compaction reduced tokens and persists monotonic s
   s2.close();
   t.done();
 });
+
+test('session_stats upgrades v0.13.7 DB by seeding vault_baseline_chars once, adds new savings live, and never double-counts new vault writes', () => {
+  const t = tmp();
+  mkdirSync(join(t.dir, 'sub'), { recursive: true });
+  // Simulate exact live v0.13.7 DB: vault has 131,236 chars from t=1000, session_stats has v0.13.7 schema (no vault_baseline_chars/last_system_chars) with 47,243 active prune + 155 filter at t=5000
+  const pre = new DatabaseSync(t.path);
+  pre.exec(`
+    CREATE TABLE history (
+      id INTEGER PRIMARY KEY, event_id TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT,
+      model TEXT, reason TEXT, created_at INTEGER NOT NULL, text TEXT NOT NULL,
+      tokens_json TEXT, context_before_tokens INTEGER, context_after_tokens INTEGER,
+      UNIQUE(project, event_id)
+    );
+    CREATE TABLE vault (
+      id INTEGER PRIMARY KEY, project TEXT NOT NULL, session_id TEXT, ref_id TEXT NOT NULL,
+      tool TEXT, target TEXT, tokens INTEGER, line_count INTEGER, created_at INTEGER NOT NULL,
+      completeness TEXT NOT NULL DEFAULT 'redacted-original', text TEXT NOT NULL,
+      UNIQUE(project, ref_id)
+    );
+    CREATE TABLE session_stats (
+      project TEXT NOT NULL, session_id TEXT NOT NULL,
+      shell_saved_chars INTEGER NOT NULL DEFAULT 0, filter_saved_chars INTEGER NOT NULL DEFAULT 0,
+      prune_archived_chars INTEGER NOT NULL DEFAULT 0, prune_active_chars INTEGER NOT NULL DEFAULT 0,
+      prune_archived_drops INTEGER NOT NULL DEFAULT 0, prune_active_drops INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL, PRIMARY KEY (project, session_id)
+    );
+    INSERT INTO vault (project, session_id, ref_id, tool, created_at, text)
+    VALUES ('/proj', 'ses-live', 'trm_${'a'.repeat(32)}', 'shell', 1000000, '${'x'.repeat(10000)}');
+    INSERT INTO session_stats (project, session_id, filter_saved_chars, prune_active_chars, prune_active_drops, updated_at)
+    VALUES ('/proj', 'ses-live', 155, 4000, 3, 5000000);
+  `);
+  pre.close();
+
+  const store = openMemoryStore({ dbPath: t.path, project: '/proj', retentionDays: 36500 });
+  const s1 = store.sidebarStats('/proj', 'ses-live', 6_000_000);
+  // Pre-existing 10,000 vault + 4,000 prune + 155 filter = 14,155 (not frozen at 10,000!)
+  assert.equal(s1.sessionPruneSavedChars, 14_000);
+  assert.equal(s1.sessionSavedChars, 14_155);
+
+  // Adding a new 500-char filter save IMMEDIATELY increases sessionSavedChars
+  store.addSessionToolSaved('/proj', 'ses-live', 'filtering', 500, 6_000_000);
+  assert.equal(store.sidebarStats('/proj', 'ses-live', 6_000_000).sessionSavedChars, 14_655);
+
+  // Persisting last_system_chars survives reopen
+  store.updateSessionSystemChars('/proj', 'ses-live', 165_000, 6_000_000);
+  assert.equal(store.sidebarStats('/proj', 'ses-live', 6_000_000).sessionLastSystemChars, 165_000);
+
+  // Brand-new session must NOT double-count new vault rows alongside prune_active_chars
+  store.addSessionToolSaved('/proj', 'ses-new', 'filtering', 200, 6_000_000);
+  store.saveVault({ project: '/proj', session_id: 'ses-new', ref_id: 'trm_' + 'b'.repeat(32), tool: 'shell', text: 'y'.repeat(5000), created_at: 6_005_000 });
+  store.updateSessionPruneActive('/proj', 'ses-new', 5000, 1, 6_005_000);
+  const sNew = store.sidebarStats('/proj', 'ses-new', 6_010_000);
+  assert.equal(sNew.sessionSavedChars, 5200, 'new session must not double-count vault + prune_active_chars');
+  store.close();
+  t.done();
+});

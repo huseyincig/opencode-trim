@@ -210,6 +210,41 @@ test('compaction events: counts by reason, before from latest context, after fro
   await stop();
 });
 
+test('auxiliary context kinds (title, generate, compaction) never overwrite live context or pruning stats', async () => {
+  const h = harness({ ...BASE, tui: { enabled: true }, maxTokens: '400k' });
+  const stop = await setupTrim(h.ctx);
+  const bigEvent = {
+    ...ctxEvent(toolMessages(12)),
+    kind: 'primary',
+    model: { id: 'hy4-flash', providerID: 'opencode-go', limit: { context: 1_000_000, output: 65_536 } },
+    system: [{ type: 'text', text: 'line1\nline2\n'.repeat(200) }],
+  };
+  await h.contextCb(bigEvent);
+  const before = await h.snapshot('s1');
+  assert.equal(before.context.usableTokens, 400_000);
+  assert.equal(before.context.limitTokens, 1_000_000, 'limitTokens must preserve uncapped model window alongside usableTokens cap');
+  assert.equal(before.context.breakdown.systemChars, 'line1\nline2\n'.repeat(200).length, 'systemChars must measure raw part.text without JSON escape inflation');
+
+  // Now fire auxiliary title, generate, and compaction requests on the session.context hook
+  for (const auxKind of ['title', 'generate', 'compaction']) {
+    await h.contextCb({
+      sessionID: 's1',
+      kind: auxKind,
+      model: { id: 'small', providerID: 'p', limit: { context: 32_000, output: 2048 } },
+      system: [{ type: 'text', text: 'summarize title' }],
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: {},
+    });
+  }
+  const after = await h.snapshot('s1');
+  assert.equal(after.context.estimatedTokens, before.context.estimatedTokens, 'auxiliary requests must not overwrite live estimatedTokens');
+  assert.equal(after.context.usableTokens, 400_000, 'auxiliary requests must not overwrite live usableTokens');
+  assert.equal(after.context.limitTokens, 1_000_000, 'auxiliary requests must not overwrite live limitTokens');
+  assert.deepEqual(after.context.breakdown, before.context.breakdown, 'auxiliary requests must not overwrite live breakdown');
+  assert.equal(after.pruning.calls, before.pruning.calls, 'auxiliary requests must not overwrite pruning stats');
+  await stop();
+});
+
 test('changed event is emitted (throttled) with {sessionID, revision}', async () => {
   const h = harness({ ...BASE, tui: { enabled: true } });
   const stop = await setupTrim(h.ctx);

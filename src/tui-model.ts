@@ -60,7 +60,7 @@ export function normalizeSnapshot(raw: any): any {
       autoCompact: b(e.autoCompact),
       thresholds: { start: n(th.start), force: n(th.force), critical: n(th.critical) },
     },
-    context: { known: b(c.known) === true, estimatedTokens: n(c.estimatedTokens), estimatedChars: n(c.estimatedChars), usableTokens: n(c.usableTokens), limitTokens: n(c.limitTokens), ratio: n(c.ratio), source: safeText(c.source), media: b(c.media), at: n(c.at), breakdown: bd, diagnostics: diag },
+    context: { known: b(c.known) === true, estimatedTokens: n(c.estimatedTokens), estimatedChars: n(c.estimatedChars), usableTokens: n(c.usableTokens), limitTokens: n(c.limitTokens), ratio: n(c.ratio), source: safeText(c.source), media: b(c.media), at: n(c.at), breakdown: bd, diagnostics: diag, lastSystemChars: n(c.lastSystemChars) },
     shell: {
       known: b(sh.known) === true,
       runs: n(sh.runs),
@@ -114,6 +114,7 @@ export function normalizeSnapshot(raw: any): any {
       sessionFilterSavedChars: n(m.sessionFilterSavedChars),
       sessionPruneSavedChars: n(m.sessionPruneSavedChars),
       sessionPruneDrops: n(m.sessionPruneDrops),
+      sessionLastSystemChars: n(m.sessionLastSystemChars),
     },
   }
 }
@@ -209,7 +210,7 @@ function totalSaved(snap: any): number | null {
   return any ? sum : null
 }
 
-export const TRIM_VERSION = "0.13.7"
+export const TRIM_VERSION = "0.13.8"
 
 export const SECTION_TITLES: Record<string, string> = { context: "Context", optimization: "Optimization", compaction: "Compaction", memory: "Memory" }
 
@@ -443,12 +444,17 @@ const MEASURE_DATA_URI = /^data:[^;,\s]{1,80};base64,/i
 export function messageBreakdown(messages: unknown): SidebarBreakdown | null {
   if (!Array.isArray(messages) || !messages.length) return null
   let start = 0
+  let compSummaryChars = 0
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
-    if (isObj(m) && m.type === "compaction" && m.status === "completed") { start = i + 1; break }
+    if (isObj(m) && m.type === "compaction" && m.status === "completed") {
+      start = i + 1
+      if (typeof m.summary === "string" && m.summary.length > 0) compSummaryChars = m.summary.length
+      break
+    }
   }
   let systemChars = 0
-  let chatChars = 0
+  let chatChars = compSummaryChars
   let toolChars = 0
   let budget = 4096
   const seen = new WeakSet<object>()
@@ -661,13 +667,17 @@ export function buildSidebarModel(raw: any, now: number = Date.now(), options: a
     ? [`context ${pairText}`, ...(percent !== null ? [isCapped && modelLimitText ? `${percentText} (${modelLimitText})` : percentText] : [])]
     : ["context --"]
 
-  const rawBreakdown: SidebarBreakdown | null = c?.breakdown ?? (isObj(options?.messageBreakdown)
+  const knownSysChars = Math.max(0, c?.lastSystemChars ?? snap?.memory?.sessionLastSystemChars ?? 0)
+  const fallbackBreakdown: SidebarBreakdown | null = isObj(options?.messageBreakdown)
     ? {
-        systemChars: Math.max(0, n(options.messageBreakdown.systemChars) ?? 0),
+        systemChars: Math.max(knownSysChars, Math.max(0, n(options.messageBreakdown.systemChars) ?? 0)),
         chatChars: Math.max(0, n(options.messageBreakdown.chatChars) ?? 0),
         toolChars: Math.max(0, n(options.messageBreakdown.toolChars) ?? 0),
       }
-    : null)
+    : knownSysChars > 0
+      ? { systemChars: knownSysChars, chatChars: 0, toolChars: 0 }
+      : null
+  const rawBreakdown: SidebarBreakdown | null = c?.breakdown ?? fallbackBreakdown
   const composition = computeCompositionShares(rawBreakdown)
 
   // Session age: prefer host SessionInfo.time.created, then DB earliest session timestamp, then live RPC since.
@@ -976,14 +986,18 @@ export function buildGainReport(raw: any, now: number = Date.now(), options: any
         lines.push(`Compaction check: WARNING grew (${pair})`)
       }
     }
+    const preStatsVault = (snap.memory.sessionSavedChars ?? 0) === 0 ? (snap.memory.sessionVaultChars ?? 0) : 0
+    const preStatsVaultRefs = (snap.memory.sessionSavedChars ?? 0) === 0 ? (snap.memory.sessionVaultRefs ?? 0) : 0
     const shSaved = Math.max(snap.shell.savedChars ?? 0, snap.memory.sessionShellSavedChars ?? 0)
     const fiSaved = Math.max(snap.filtering.savedChars ?? 0, snap.memory.sessionFilterSavedChars ?? 0)
-    const prSaved = Math.max(snap.pruning.totalRemovedChars ?? snap.pruning.removedChars ?? 0, snap.memory.sessionPruneSavedChars ?? 0)
-    const prDrops = Math.max(snap.pruning.totalDrops ?? snap.pruning.drops ?? 0, snap.memory.sessionPruneDrops ?? 0)
-    const sh = snap.shell.known ? `${fmtCount(snap.shell.runs ?? 0)} runs (-${fmtChars(shSaved)} chars)` : "off"
-    const fi = snap.filtering.known ? `${fmtCount(snap.filtering.runs ?? 0)} runs (-${fmtChars(fiSaved)} chars)` : "off"
-    const pr = snap.pruning.known ? `${fmtCount(prDrops)} drops (-${fmtChars(prSaved)} chars)` : "off"
-    const total = Math.max(totalSaved(snap) ?? 0, snap.memory.sessionSavedChars ?? 0, snap.memory.sessionVaultChars ?? 0)
+    const prSaved = Math.max(snap.pruning.totalRemovedChars ?? snap.pruning.removedChars ?? 0, snap.memory.sessionPruneSavedChars ?? 0, preStatsVault)
+    const prDrops = Math.max(snap.pruning.totalDrops ?? snap.pruning.drops ?? 0, snap.memory.sessionPruneDrops ?? 0, preStatsVault > 0 ? preStatsVaultRefs : 0)
+    const shRuns = snap.shell.runs ?? 0
+    const fiRuns = snap.filtering.runs ?? 0
+    const sh = snap.shell.known ? (shRuns > 0 || shSaved === 0 ? `${fmtCount(shRuns)} runs (-${fmtChars(shSaved)} chars)` : `-${fmtChars(shSaved)} chars (persisted)`) : "off"
+    const fi = snap.filtering.known ? (fiRuns > 0 || fiSaved === 0 ? `${fmtCount(fiRuns)} runs (-${fmtChars(fiSaved)} chars)` : `-${fmtChars(fiSaved)} chars (persisted)`) : "off"
+    const pr = snap.pruning.known ? (prDrops > 0 || prSaved === 0 ? `${fmtCount(prDrops)} drops (-${fmtChars(prSaved)} chars)` : `-${fmtChars(prSaved)} chars (persisted)`) : "off"
+    const total = Math.max(shSaved + fiSaved + prSaved, totalSaved(snap) ?? 0, snap.memory.sessionSavedChars ?? 0, snap.memory.sessionVaultChars ?? 0)
     const estTok = Math.round(total / 3)
     lines.push(`Savings: -${fmtChars(total)} chars (~${fmtCount(estTok)} tokens)`)
     lines.push(`  shell: ${sh}`)

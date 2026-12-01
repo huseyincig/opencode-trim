@@ -496,6 +496,8 @@ const DERIVED_SQL = `
     prune_active_chars INTEGER NOT NULL DEFAULT 0,
     prune_archived_drops INTEGER NOT NULL DEFAULT 0,
     prune_active_drops INTEGER NOT NULL DEFAULT 0,
+    last_system_chars INTEGER NOT NULL DEFAULT 0,
+    vault_baseline_chars INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (project, session_id)
   );
@@ -523,6 +525,28 @@ function ensureVaultCompletenessColumn(db: DatabaseSync): void {
   }
 }
 
+/** Add additive session_stats columns on pre-0.13.8 databases and seed vault_baseline_chars once inside the active write transaction. */
+function ensureSessionStatsColumns(db: DatabaseSync): void {
+  const sCols = db.prepare('PRAGMA table_info(session_stats)').all() as Array<{ name?: string }>;
+  if (!sCols.length) return;
+  if (!sCols.some((c) => c.name === 'last_system_chars')) {
+    db.exec('ALTER TABLE session_stats ADD COLUMN last_system_chars INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!sCols.some((c) => c.name === 'vault_baseline_chars')) {
+    db.exec('ALTER TABLE session_stats ADD COLUMN vault_baseline_chars INTEGER NOT NULL DEFAULT 0');
+    // One-time seed for existing v0.13.7 rows: capture pre-existing vault chars strictly older than updated_at so Saved is never frozen or shrunk by vault eviction.
+    db.exec(`
+      UPDATE session_stats
+      SET vault_baseline_chars = COALESCE((
+        SELECT SUM(LENGTH(v.text)) FROM vault v
+        WHERE v.project = session_stats.project
+          AND v.session_id = session_stats.session_id
+          AND v.created_at < session_stats.updated_at
+      ), 0)
+    `);
+  }
+}
+
 /**
  * Create the schema or migrate a legacy one (global UNIQUE(event_id)) to UNIQUE(project, event_id).
  * Migration is one BEGIN IMMEDIATE transaction that copies every row with its id, rebuilds the FTS
@@ -536,6 +560,7 @@ function initSchema(db: DatabaseSync): void {
       if (!tableExists(db)) db.exec(TABLE_SQL('history'));
       db.exec(DERIVED_SQL);
       ensureVaultCompletenessColumn(db);
+      ensureSessionStatsColumns(db);
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       db.exec('COMMIT');
     } catch (error) {
@@ -554,6 +579,7 @@ function initSchema(db: DatabaseSync): void {
       }
       db.exec(DERIVED_SQL); // pre-existing composite table: just make sure derived objects exist
       ensureVaultCompletenessColumn(db);
+      ensureSessionStatsColumns(db);
       if (!hadFts) {
         db.exec("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
       }
@@ -591,6 +617,7 @@ function initSchema(db: DatabaseSync): void {
     }
     db.exec(DERIVED_SQL);
     ensureVaultCompletenessColumn(db);
+    ensureSessionStatsColumns(db);
     db.exec("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
@@ -634,7 +661,7 @@ export function openMemoryStore({
   let sessionVaultStatsStmt: any, pruneStmt: any, vaultDeleteExpiredRefStmt: any, vaultInsertStmt: any, vaultHasStmt: any;
   let vaultGetStmt: any, vaultListStmt: any, vaultSearchCountStmt: any, vaultSearchPageStmt: any, vaultCountStmt: any, vaultEvictStmt: any, vaultPruneStmt: any;
   let dropsLoadStmt: any, dropsInsertStmt: any, dropsCountStmt: any, dropsEvictStmt: any, dropsClearStmt: any, dropsPruneStmt: any;
-  let sessionStatsGetStmt: any, sessionStatsAddShellStmt: any, sessionStatsAddFilterStmt: any, sessionStatsUpdatePruneStmt: any, sessionStatsBankPruneStmt: any, sessionStatsPruneStmt: any;
+  let sessionStatsGetStmt: any, sessionStatsAddShellStmt: any, sessionStatsAddFilterStmt: any, sessionStatsUpdatePruneStmt: any, sessionStatsBankPruneStmt: any, sessionStatsUpdateSysStmt: any, sessionStatsPruneStmt: any;
   try {
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     db.exec('PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;');
@@ -775,24 +802,25 @@ export function openMemoryStore({
       SELECT shell_saved_chars, filter_saved_chars,
              prune_archived_chars, prune_active_chars,
              prune_archived_drops, prune_active_drops,
+             last_system_chars, vault_baseline_chars,
              updated_at
       FROM session_stats
       WHERE project = ? AND session_id = ? AND updated_at >= ?`);
     sessionStatsAddShellStmt = db.prepare(`
-      INSERT INTO session_stats (project, session_id, shell_saved_chars, updated_at)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO session_stats (project, session_id, shell_saved_chars, vault_baseline_chars, updated_at)
+      VALUES (?, ?, ?, COALESCE((SELECT SUM(LENGTH(v.text)) FROM vault v WHERE v.project = ? AND v.session_id = ? AND v.created_at < ?), 0), ?)
       ON CONFLICT(project, session_id) DO UPDATE SET
         shell_saved_chars = shell_saved_chars + excluded.shell_saved_chars,
         updated_at = MAX(updated_at, excluded.updated_at)`);
     sessionStatsAddFilterStmt = db.prepare(`
-      INSERT INTO session_stats (project, session_id, filter_saved_chars, updated_at)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO session_stats (project, session_id, filter_saved_chars, vault_baseline_chars, updated_at)
+      VALUES (?, ?, ?, COALESCE((SELECT SUM(LENGTH(v.text)) FROM vault v WHERE v.project = ? AND v.session_id = ? AND v.created_at < ?), 0), ?)
       ON CONFLICT(project, session_id) DO UPDATE SET
         filter_saved_chars = filter_saved_chars + excluded.filter_saved_chars,
         updated_at = MAX(updated_at, excluded.updated_at)`);
     sessionStatsUpdatePruneStmt = db.prepare(`
-      INSERT INTO session_stats (project, session_id, prune_active_chars, prune_active_drops, updated_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO session_stats (project, session_id, prune_active_chars, prune_active_drops, vault_baseline_chars, updated_at)
+      VALUES (?, ?, ?, ?, COALESCE((SELECT SUM(LENGTH(v.text)) FROM vault v WHERE v.project = ? AND v.session_id = ? AND v.created_at < ?), 0), ?)
       ON CONFLICT(project, session_id) DO UPDATE SET
         prune_active_chars = MAX(prune_active_chars, excluded.prune_active_chars),
         prune_active_drops = MAX(prune_active_drops, excluded.prune_active_drops),
@@ -805,6 +833,12 @@ export function openMemoryStore({
           prune_active_drops = 0,
           updated_at = MAX(updated_at, ?)
       WHERE project = ? AND session_id = ?`);
+    sessionStatsUpdateSysStmt = db.prepare(`
+      INSERT INTO session_stats (project, session_id, last_system_chars, vault_baseline_chars, updated_at)
+      VALUES (?, ?, ?, COALESCE((SELECT SUM(LENGTH(v.text)) FROM vault v WHERE v.project = ? AND v.session_id = ? AND v.created_at < ?), 0), ?)
+      ON CONFLICT(project, session_id) DO UPDATE SET
+        last_system_chars = excluded.last_system_chars,
+        updated_at = MAX(updated_at, excluded.updated_at)`);
     sessionStatsPruneStmt = db.prepare('DELETE FROM session_stats WHERE updated_at < ? AND project = ?');
     if (typeof project === 'string' && project) {
       const cutoff = Date.now() - retentionMs;
@@ -1079,7 +1113,7 @@ export function openMemoryStore({
           sessionLastCompactionAt: null, sessionLastCompactionReason: null, sessionFirstAt: null,
           sessionVaultRefs: null, sessionVaultChars: null,
           sessionSavedChars: null, sessionShellSavedChars: null, sessionFilterSavedChars: null,
-          sessionPruneSavedChars: null, sessionPruneDrops: null,
+          sessionPruneSavedChars: null, sessionPruneDrops: null, sessionLastSystemChars: null,
         };
       }
       const t = Number.isFinite(Number(now)) ? Number(now) : Date.now();
@@ -1101,6 +1135,7 @@ export function openMemoryStore({
       let sessionFilterSavedChars: number | null = null;
       let sessionPruneSavedChars: number | null = null;
       let sessionPruneDrops: number | null = null;
+      let sessionLastSystemChars: number | null = null;
       if (sid) {
         const sc = sessionCompactionsStmt.get(statsProject, sid, cutoff) as any;
         sessionCompactions = Number(sc?.c ?? 0);
@@ -1118,9 +1153,11 @@ export function openMemoryStore({
         const ss = sessionStatsGetStmt.get(statsProject, sid, cutoff) as any;
         sessionShellSavedChars = Number(ss?.shell_saved_chars ?? 0);
         sessionFilterSavedChars = Number(ss?.filter_saved_chars ?? 0);
-        sessionPruneSavedChars = Number(ss?.prune_archived_chars ?? 0) + Number(ss?.prune_active_chars ?? 0);
+        sessionPruneSavedChars = Number(ss?.vault_baseline_chars ?? 0) + Number(ss?.prune_archived_chars ?? 0) + Number(ss?.prune_active_chars ?? 0);
         sessionPruneDrops = Number(ss?.prune_archived_drops ?? 0) + Number(ss?.prune_active_drops ?? 0);
         sessionSavedChars = sessionShellSavedChars + sessionFilterSavedChars + sessionPruneSavedChars;
+        const rawSys = Number(ss?.last_system_chars ?? 0);
+        sessionLastSystemChars = rawSys > 0 ? rawSys : null;
         const hFirst = sc?.first_at == null ? null : Number(sc.first_at);
         const vFirst = sv?.first_at == null ? null : Number(sv.first_at);
         sessionFirstAt = hFirst !== null && vFirst !== null ? Math.min(hFirst, vFirst) : (hFirst ?? vFirst);
@@ -1144,6 +1181,7 @@ export function openMemoryStore({
         sessionFilterSavedChars,
         sessionPruneSavedChars,
         sessionPruneDrops,
+        sessionLastSystemChars,
       };
     },
 
@@ -1154,8 +1192,9 @@ export function openMemoryStore({
       const n = Number(chars);
       if (!Number.isFinite(n) || n <= 0) return;
       const t = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+      const sid = sessionId.slice(0, 256);
       const stmt = kind === 'shell' ? sessionStatsAddShellStmt : sessionStatsAddFilterStmt;
-      stmt.run(statsProject, sessionId.slice(0, 256), Math.trunc(n), t);
+      stmt.run(statsProject, sid, Math.trunc(n), statsProject, sid, t - 1000, t);
       if (!memory) secureFile(dbPath);
     },
 
@@ -1167,7 +1206,19 @@ export function openMemoryStore({
       if (!Number.isFinite(c) || c < 0 || !Number.isFinite(d) || d < 0) return;
       if (c === 0 && d === 0) return;
       const t = Number.isFinite(Number(now)) ? Number(now) : Date.now();
-      sessionStatsUpdatePruneStmt.run(statsProject, sessionId.slice(0, 256), Math.trunc(c), Math.trunc(d), t);
+      const sid = sessionId.slice(0, 256);
+      sessionStatsUpdatePruneStmt.run(statsProject, sid, Math.trunc(c), Math.trunc(d), statsProject, sid, t - 1000, t);
+      if (!memory) secureFile(dbPath);
+    },
+
+    updateSessionSystemChars(statsProject: unknown, sessionId: unknown, systemChars: unknown, now: number = Date.now()): void {
+      if (closed) return;
+      if (typeof statsProject !== 'string' || !statsProject || typeof sessionId !== 'string' || !sessionId) return;
+      const c = Number(systemChars);
+      if (!Number.isFinite(c) || c <= 0) return;
+      const t = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+      const sid = sessionId.slice(0, 256);
+      sessionStatsUpdateSysStmt.run(statsProject, sid, Math.trunc(c), statsProject, sid, t - 1000, t);
       if (!memory) secureFile(dbPath);
     },
 
