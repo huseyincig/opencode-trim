@@ -47,6 +47,7 @@ export declare const PRUNED_ERROR_INPUT = "[opencode-trim: oversized input of fa
 export declare const PRUNED_REASONING = "[opencode-trim: historical reasoning trace omitted]";
 export declare const PRUNED_SUPERSEDED_WRITE = "[opencode-trim: superseded write input omitted]";
 export declare const PRUNED_OLD_INPUT = "[opencode-trim: aged tool input omitted]";
+export declare const PRUNED_DELEGATION_BRIEF = "[opencode-trim: archived completed brief";
 export declare const PRUNED_RESOLVED_ERROR = "[opencode-trim: resolved error output omitted \u2014 later rerun succeeded]";
 export declare function recoverableNotice(refId: string, tool?: string, tokens?: number, lines?: number, opts?: {
     truncated?: boolean;

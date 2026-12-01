@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.9 — 2026-12-01
+
+- **Self-Calibrating Token Density & Real Prompt-Cache Hit Rate (`src/plugin.ts`, `src/stats.ts`, `src/tui-model.ts`)**:
+  - **EWMA `charsPerToken` Calibration:** Automatically calibrates each session's observed character-to-token density (`estimatedChars / reportedTokens`, clamped to `[1.5, 6.0]`, EWMA `alpha = 0.25`, preserved across compactions) from real provider token reports so `Saved` token equivalents and `/trim` reports reflect the active model's actual tokenizer density (`calibrated X.X chars/tok`) instead of a fixed `/ 3` heuristic.
+  - **Real Measured Prompt-Cache Hit Rate:** Records cumulative `cache.read / (input + cache.read + cache.write)` across `session.step.ended` events (integer counters only; preserved across compactions) and surfaces the live hit percentage directly on the sidebar `Cache` row (`deferred · 96% hit`) and in `/trim`.
+- **Opt-In Aged Delegation-Brief Pruning (`pruneDelegationBriefs`, `src/config.ts`, `src/prune.ts`)**:
+  - Added strict boolean option `pruneDelegationBriefs: false` (default off). When enabled under pressure (`dueToPressure`, `force`, `critical`, or explicit directives), archives oversized (`>= 1,600` chars) completed, non-error delegation/task input briefs (`prompt`, `description`, `instructions`, `brief`, `task`) to the secret-redacted `tool_vault` and replaces them with a readable ~240-char redacted head plus a `trim_expand({ id })` reference.
+  - Preserves the **last 2 completed calls per delegation tool** at full length as clean few-shot examples (preventing stub imitation), replays byte-identically via `plannedDrops` across turns and restarts, and never mutates failed calls, signed-reasoning messages, mesh-protected parts, write/sensitive tools, or recent tail messages.
+- **Verification:** **`688 / 688`** tests passing across 40 suites (`npm run check` — strict `tsc --noEmit`, `dist/` + TUI emit, 123-file syntax + 17-file canonical mesh SHA-256 verification, +3 new regression suites, `npm run bench`, `npm run pack:dry`, and real live-session A/B replay).
+
 ## 0.13.8 — 2026-12-01
 
 - **End-to-End Context, Composition & Savings Math Hardening (`src/plugin.ts`, `src/pressure.ts`, `src/stats.ts`, `src/memory-store.ts`, `src/memory.ts`, `src/tui-model.ts`)**:

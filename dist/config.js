@@ -33,6 +33,7 @@ export const DEFAULTS = Object.freeze({
     pruneUnrelatedDiagnostics: true,
     supersedeWrites: true,
     pruneOldToolInputs: false,
+    pruneDelegationBriefs: false,
     pruneAgedDiffs: true,
     pruneResolvedErrors: true,
     adaptivePruning: true,
@@ -184,7 +185,7 @@ export function parseOptions(options = {}) {
         if (parsed.ratioCap !== undefined)
             result.contextWindowRatioCap = parsed.ratioCap;
     }
-    for (const key of ['enabled', 'shell', 'shellObserver', 'toolFiltering', 'pruning', 'compactionInputPruning', 'autoCompact', 'reduceTool', 'purgeErrorInputs', 'pruneHistoricalReasoning', 'pruneUnrelatedDiagnostics', 'supersedeWrites', 'pruneOldToolInputs', 'pruneAgedDiffs', 'pruneResolvedErrors', 'adaptivePruning']) {
+    for (const key of ['enabled', 'shell', 'shellObserver', 'toolFiltering', 'pruning', 'compactionInputPruning', 'autoCompact', 'reduceTool', 'purgeErrorInputs', 'pruneHistoricalReasoning', 'pruneUnrelatedDiagnostics', 'supersedeWrites', 'pruneOldToolInputs', 'pruneDelegationBriefs', 'pruneAgedDiffs', 'pruneResolvedErrors', 'adaptivePruning']) {
         if (typeof result[key] !== 'boolean')
             throw new TypeError(`opencode-trim: ${key} must be boolean`);
     }

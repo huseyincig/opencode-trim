@@ -13,6 +13,7 @@ import {
   scorePruningRelevance,
   PRUNED_SUPERSEDED_WRITE,
   PRUNED_OLD_INPUT,
+  PRUNED_DELEGATION_BRIEF,
   PRUNED_RESOLVED_ERROR,
 } from '../src/prune.ts';
 import { ContextCache } from '../src/cache.ts';
@@ -933,4 +934,101 @@ test('v0.12.2 regression: committed adaptive drops (small outputs, short reasoni
   assert.match(msgs3[1].content[0].result.value, /RECOVERABLE, not lost/);
   assert.equal(msgs3[2].content[0].text, '[opencode-trim: historical reasoning trace omitted]');
   assert.match(msgs3[3].content[0].result.value, /RECOVERABLE, not lost/);
+});
+
+test('pruneDelegationBriefs: opt-in, preserves last 2 calls per tool as few-shot examples, vaults older briefs, replays byte-identically, and protects errors/writes/sensitive/signed calls', () => {
+  assert.equal(DEFAULTS.pruneDelegationBriefs, false, 'pruneDelegationBriefs must default to false (opt-in)');
+  assert.throws(() => parseOptions({ pruneDelegationBriefs: 'yes' as any }), /boolean/);
+
+  const opts = parseOptions({
+    pruneDelegationBriefs: true,
+    protectRecentMessages: 4,
+    protectRecentTokens: 1024,
+    keepRecentToolResults: 1,
+    pruneAfterToolChars: 10000,
+    pruneMinResultChars: 400,
+    prunePreviewLines: 0,
+  });
+
+  const mkBrief = (title: string) => `${title}\nGoal: implement clean architecture module.\n` + 'Detailed acceptance criterion and context line.\n'.repeat(60);
+  const b1 = mkBrief('Brief 1 — Oldest Subagent');
+  const b2 = mkBrief('Brief 2 — Failed Subagent');
+  const b3 = mkBrief('Brief 3 — Second Recent Subagent');
+  const b4 = mkBrief('Brief 4 — Latest Subagent');
+  const t1 = mkBrief('Task 1 — Oldest Completed Task');
+  const t2 = mkBrief('Task 2 — Second Recent Task');
+  const t3 = mkBrief('Task 3 — Latest Task');
+  const secBrief = mkBrief('Security Agent Brief');
+  const signedBrief = mkBrief('Signed Reasoning Subagent Brief');
+
+  const makeMsgs = () => [
+    // Oldest completed subagent (index 0) -> MUST be archived & pruned (2 newer completed subagents follow!)
+    { id: 'm0', role: 'assistant', content: [{ type: 'tool-call', id: 'sub-1', name: 'subagent', input: { agent: 'worker', prompt: b1 } }] },
+    { id: 'm1', role: 'tool', content: [{ type: 'tool-result', id: 'sub-1', name: 'subagent', result: { type: 'text', value: 'completed ok' } }] },
+    // Failed subagent (index 2) -> MUST NEVER be pruned
+    { id: 'm2', role: 'assistant', content: [{ type: 'tool-call', id: 'sub-err', name: 'subagent', input: { agent: 'worker', prompt: b2 } }] },
+    { id: 'm3', role: 'tool', content: [{ type: 'tool-result', id: 'sub-err', name: 'subagent', result: { type: 'error', value: 'failed' } }] },
+    // Signed reasoning subagent (index 4) -> MUST NEVER be pruned
+    { id: 'm4', role: 'assistant', content: [{ type: 'reasoning', text: 'thought', signature: 'sig-abc' }, { type: 'tool-call', id: 'sub-sig', name: 'subagent', input: { agent: 'worker', prompt: signedBrief } }] },
+    { id: 'm5', role: 'tool', content: [{ type: 'tool-result', id: 'sub-sig', name: 'subagent', result: { type: 'text', value: 'completed ok' } }] },
+    // Security agent (index 6) -> MUST NEVER be pruned
+    { id: 'm6', role: 'assistant', content: [{ type: 'tool-call', id: 'sec-1', name: 'security_agent', input: { prompt: secBrief } }] },
+    { id: 'm7', role: 'tool', content: [{ type: 'tool-result', id: 'sec-1', name: 'security_agent', result: { type: 'text', value: 'ok' } }] },
+    // Two newer completed subagents (index 8, 10) -> MUST STAY FULL as clean few-shot examples!
+    { id: 'm8', role: 'assistant', content: [{ type: 'tool-call', id: 'sub-2', name: 'subagent', input: { agent: 'worker', prompt: b3 } }] },
+    { id: 'm9', role: 'tool', content: [{ type: 'tool-result', id: 'sub-2', name: 'subagent', result: { type: 'text', value: 'completed ok' } }] },
+    { id: 'm10', role: 'assistant', content: [{ type: 'tool-call', id: 'sub-3', name: 'subagent', input: { agent: 'worker', prompt: b4 } }] },
+    { id: 'm11', role: 'tool', content: [{ type: 'tool-result', id: 'sub-3', name: 'subagent', result: { type: 'text', value: 'completed ok' } }] },
+    // Oldest completed work_task (index 12) + 2 newer work_tasks (index 14, 16) -> only oldest pruned!
+    { id: 'm12', role: 'assistant', content: [{ type: 'tool-call', id: 'tsk-1', name: 'work_task', input: { action: 'dispatch', description: t1 } }] },
+    { id: 'm13', role: 'tool', content: [{ type: 'tool-result', id: 'tsk-1', name: 'work_task', result: { type: 'text', value: 'done' } }] },
+    { id: 'm14', role: 'assistant', content: [{ type: 'tool-call', id: 'tsk-2', name: 'work_task', input: { action: 'dispatch', description: t2 } }] },
+    { id: 'm15', role: 'tool', content: [{ type: 'tool-result', id: 'tsk-2', name: 'work_task', result: { type: 'text', value: 'done' } }] },
+    { id: 'm16', role: 'assistant', content: [{ type: 'tool-call', id: 'tsk-3', name: 'work_task', input: { action: 'dispatch', description: t3 } }] },
+    { id: 'm17', role: 'tool', content: [{ type: 'tool-result', id: 'tsk-3', name: 'work_task', result: { type: 'text', value: 'done' } }] },
+    ...makeTail(6),
+  ];
+
+  const store = openMemoryStore({ dbPath: ':memory:', project: '/proj' });
+  const vault = {
+    store: (refId: string, entry: any, sessionID?: string) => store.saveVault({ project: '/proj', session_id: sessionID ?? 's', ref_id: refId, tool: entry.name, target: entry.input?.agent ?? '', text: entry.original }).saved,
+    has: (refId: string) => store.hasVault('/proj', refId),
+  };
+
+  // Turn 1: under pressure (0.86) -> prunes oldest subagent (b1) and oldest work_task (t1) ONLY
+  const msgs1 = makeMsgs();
+  const r1 = pruneContext({ sessionID: 's-del', messages: msgs1 }, opts, { allowNewDrops: true, pressure: { ratio: 0.86, usableTokens: 50000 }, vault });
+  assert.ok(r1.pruned >= 2, `expected >= 2 pruned briefs, got ${r1.pruned}`);
+  assert.ok(msgs1[0].content[0].input.prompt.includes('Brief 1 — Oldest Subagent'), 'pruned brief must keep readable head');
+  assert.ok(msgs1[0].content[0].input.prompt.includes(PRUNED_DELEGATION_BRIEF), 'pruned brief must include PRUNED_DELEGATION_BRIEF notice');
+  const refMatch = msgs1[0].content[0].input.prompt.match(/trm_[0-9a-f]{32}/);
+  assert.ok(refMatch, 'vaulted brief must include trim_expand ref ID');
+  const expanded = store.getVault({ project: '/proj', ref_id: refMatch[0] });
+  assert.equal(expanded.found, true, 'archived brief must round-trip cleanly from vault');
+  assert.ok(expanded.text.includes('Brief 1 — Oldest Subagent'));
+
+  // Protected / recent calls MUST remain byte-identical
+  assert.equal(msgs1[2].content[0].input.prompt, b2, 'failed subagent brief must NEVER be pruned');
+  assert.equal(msgs1[4].content[1].input.prompt, signedBrief, 'signed reasoning subagent brief must NEVER be pruned');
+  assert.equal(msgs1[6].content[0].input.prompt, secBrief, 'security_agent brief must NEVER be pruned');
+  assert.equal(msgs1[8].content[0].input.prompt, b3, '2nd-most-recent subagent brief must stay full as few-shot example');
+  assert.equal(msgs1[10].content[0].input.prompt, b4, 'most-recent subagent brief must stay full as few-shot example');
+  assert.ok(msgs1[12].content[0].input.description.includes(PRUNED_DELEGATION_BRIEF), 'oldest completed work_task brief must be pruned');
+  assert.equal(msgs1[14].content[0].input.description, t2, '2nd-most-recent work_task brief must stay full');
+  assert.equal(msgs1[16].content[0].input.description, t3, 'most-recent work_task brief must stay full');
+
+  // Turn 2: byte-identical replay via plannedDrops even with allowNewDrops: false
+  const msgs2 = makeMsgs();
+  const r2 = pruneContext({ sessionID: 's-del', messages: msgs2 }, opts, { allowNewDrops: false, plannedDrops: new Set(r1.plannedIds), pressure: { ratio: 0.70, usableTokens: 50000 }, vault });
+  assert.equal(r2.pruned, r1.pruned);
+  assert.equal(msgs2[0].content[0].input.prompt, msgs1[0].content[0].input.prompt, 'Turn 2 replay must be byte-identical');
+  assert.equal(msgs2[12].content[0].input.description, msgs1[12].content[0].input.description, 'Turn 2 task replay must be byte-identical');
+
+  // Default (pruneDelegationBriefs: false) must leave ALL briefs untouched
+  const msgsDefault = makeMsgs();
+  pruneContext({ sessionID: 's-del-off', messages: msgsDefault }, parseOptions({ ...opts, pruneDelegationBriefs: false }), { allowNewDrops: true, pressure: { ratio: 0.90, usableTokens: 50000 }, vault });
+  assert.equal(msgsDefault[0].content[0].input.prompt, b1, 'default pruneDelegationBriefs: false must leave briefs untouched');
+  assert.equal(msgsDefault[12].content[0].input.description, t1, 'default pruneDelegationBriefs: false must leave task briefs untouched');
+
+  store.close();
 });

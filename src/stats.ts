@@ -18,10 +18,11 @@ function newState(at: number): any {
     shell: { runs: 0, changed: 0, savedChars: 0 },
     filtering: { runs: 0, changed: 0, savedChars: 0 },
     pruning: { calls: 0, drops: 0, removedChars: 0, archivedDrops: 0, archivedRemovedChars: 0, lastReason: null, lastAt: null, allowNewDrops: null },
-    cache: { allowNewDrops: null, reason: null, at: null },
+    cache: { allowNewDrops: null, reason: null, at: null, readTokens: 0, totalInputTokens: 0 },
     context: null,
     lastSystemChars: null,
     persistedSystemChars: 0,
+    charsPerToken: null,
     compaction: {
       seen: false, running: false, autoEvents: 0, manualEvents: 0, failedEvents: 0, lastAt: null, lastReason: null,
       beforeTokens: null, beforeChars: null, afterTokens: null, afterChars: null, afterRatio: null, verification: null, awaitingAfter: false,
@@ -174,10 +175,12 @@ export function createTrimStats({
             ...(c.breakdown ? { breakdown: c.breakdown } : {}),
             ...(c.diagnostics ? { diagnostics: c.diagnostics } : {}),
             ...(s?.lastSystemChars ? { lastSystemChars: s.lastSystemChars } : {}),
+            ...(typeof s?.charsPerToken === 'number' ? { charsPerToken: s.charsPerToken } : {}),
           }
         : {
             known: false, estimatedTokens: null, estimatedChars: null, usableTokens: null, limitTokens: null, ratio: null, source: null, media: null, at: null,
             ...(s?.lastSystemChars ? { lastSystemChars: s.lastSystemChars } : {}),
+            ...(typeof s?.charsPerToken === 'number' ? { charsPerToken: s.charsPerToken } : {}),
           },
       shell: (() => {
         const base: Record<string, any> = feature(s?.shell ?? { runs: 0, changed: 0, savedChars: 0 }, !!o.shell);
@@ -220,7 +223,14 @@ export function createTrimStats({
             allowNewDrops: p?.allowNewDrops ?? null,
           }
         : { known: false, calls: null, drops: null, removedChars: null, totalDrops: null, totalRemovedChars: null, lastReason: null, lastAt: null, allowNewDrops: null },
-      cache: { policy: cachePolicy, allowNewDrops: s?.cache.allowNewDrops ?? null, at: s?.cache.at ?? null },
+      cache: {
+        policy: cachePolicy,
+        allowNewDrops: s?.cache.allowNewDrops ?? null,
+        at: s?.cache.at ?? null,
+        ...(s && s.cache.totalInputTokens > 0
+          ? { hitRate: Math.round((s.cache.readTokens / s.cache.totalInputTokens) * 1000) / 1000 }
+          : {}),
+      },
       compaction: {
         known: !!k?.seen, running: !!k?.running,
         autoEvents: k?.seen ? k.autoEvents : null, manualEvents: k?.seen ? k.manualEvents : null, failedEvents: k?.seen ? k.failedEvents : null,
@@ -257,10 +267,15 @@ export function createTrimStats({
       }
       return ok;
     },
-    recordContext({ sessionID, estimatedTokens, estimatedChars, usableTokens, limitTokens, ratio, source, media, breakdown, diagnostics }: any = {}) {
+    recordContext({ sessionID, estimatedTokens, estimatedChars, usableTokens, limitTokens, ratio, source, media, breakdown, diagnostics, charsPerToken }: any = {}) {
       let sysToPersist = 0;
       const ok = mutate(sessionID, (s: any) => {
         const at = clock();
+        if (typeof charsPerToken === 'number' && Number.isFinite(charsPerToken) && charsPerToken >= 1.5 && charsPerToken <= 6.0) {
+          const prev = typeof s.charsPerToken === 'number' ? s.charsPerToken : null;
+          const next = prev === null ? charsPerToken : (prev * 0.75 + charsPerToken * 0.25);
+          s.charsPerToken = Math.round(next * 100) / 100;
+        }
         const bd = breakdown && typeof breakdown === 'object'
           ? {
               systemChars: intOf(breakdown.systemChars) ?? 0,
@@ -341,12 +356,25 @@ export function createTrimStats({
         p.lastReason = reasonOf(reason, PRUNE_REASONS);
         p.lastAt = at;
         p.allowNewDrops = typeof allowNewDrops === 'boolean' ? allowNewDrops : null;
-        s.cache = { allowNewDrops: p.allowNewDrops, reason: p.lastReason, at };
+        s.cache.allowNewDrops = p.allowNewDrops;
+        s.cache.reason = p.lastReason;
+        s.cache.at = at;
       });
       if (ok && increased) {
         try { persistence?.updatePruneActive?.(sidOf(sessionID), nextChars, nextDrops); } catch { /* best effort */ }
       }
       return ok;
+    },
+    recordCacheUsage({ sessionID, input, cacheRead, cacheWrite }: any = {}) {
+      const inp = intOf(input) ?? 0;
+      const cr = intOf(cacheRead) ?? 0;
+      const cw = intOf(cacheWrite) ?? 0;
+      const total = inp + cr + cw;
+      if (total <= 0) return false;
+      return mutate(sessionID, (s: any) => {
+        s.cache.readTokens += cr;
+        s.cache.totalInputTokens += total;
+      });
     },
     /** type: 'started' | 'ended' | 'failed'; reason 'auto' | 'manual' (others counted nowhere but still mark lastAt). */
     recordCompactionEvent({ sessionID, type, reason }: any = {}) {
@@ -423,7 +451,7 @@ export function createTrimStats({
       if (timer !== null) { try { clearT(timer); } catch { /* ignore */ } timer = null; }
     },
   };
-  for (const name of ['recordTool', 'recordContext', 'recordPrune', 'recordCompactionEvent', 'recordMemorySearch', 'recordVaultRecall', 'setMemoryState']) {
+  for (const name of ['recordTool', 'recordContext', 'recordPrune', 'recordCacheUsage', 'recordCompactionEvent', 'recordMemorySearch', 'recordVaultRecall', 'setMemoryState']) {
     api[name] = safe(api[name]);
   }
   const rawSnapshot = api.snapshot;

@@ -60,7 +60,7 @@ export function normalizeSnapshot(raw: any): any {
       autoCompact: b(e.autoCompact),
       thresholds: { start: n(th.start), force: n(th.force), critical: n(th.critical) },
     },
-    context: { known: b(c.known) === true, estimatedTokens: n(c.estimatedTokens), estimatedChars: n(c.estimatedChars), usableTokens: n(c.usableTokens), limitTokens: n(c.limitTokens), ratio: n(c.ratio), source: safeText(c.source), media: b(c.media), at: n(c.at), breakdown: bd, diagnostics: diag, lastSystemChars: n(c.lastSystemChars) },
+    context: { known: b(c.known) === true, estimatedTokens: n(c.estimatedTokens), estimatedChars: n(c.estimatedChars), usableTokens: n(c.usableTokens), limitTokens: n(c.limitTokens), ratio: n(c.ratio), source: safeText(c.source), media: b(c.media), at: n(c.at), breakdown: bd, diagnostics: diag, lastSystemChars: n(c.lastSystemChars), charsPerToken: n(c.charsPerToken) },
     shell: {
       known: b(sh.known) === true,
       runs: n(sh.runs),
@@ -91,7 +91,7 @@ export function normalizeSnapshot(raw: any): any {
       lastAt: n(p.lastAt),
       allowNewDrops: b(p.allowNewDrops),
     },
-    cache: { policy: safeText(ca.policy, 12), allowNewDrops: b(ca.allowNewDrops), at: n(ca.at) },
+    cache: { policy: safeText(ca.policy, 12), allowNewDrops: b(ca.allowNewDrops), at: n(ca.at), hitRate: n(ca.hitRate) },
     compaction: {
       known: b(co.known) === true, running: b(co.running), autoEvents: n(co.autoEvents), manualEvents: n(co.manualEvents), failedEvents: n(co.failedEvents),
       lastAt: n(co.lastAt), lastReason: safeText(co.lastReason, 10), beforeTokens: n(co.beforeTokens), afterTokens: n(co.afterTokens), reducedTokens: n(co.reducedTokens),
@@ -210,7 +210,7 @@ function totalSaved(snap: any): number | null {
   return any ? sum : null
 }
 
-export const TRIM_VERSION = "0.13.8"
+export const TRIM_VERSION = "0.13.9"
 
 export const SECTION_TITLES: Record<string, string> = { context: "Context", optimization: "Optimization", compaction: "Compaction", memory: "Memory" }
 
@@ -852,9 +852,11 @@ export function buildSidebarModel(raw: any, now: number = Date.now(), options: a
     },
   ]
 
+  const rawCpt = c?.charsPerToken
+  const charsPerTok = rawCpt !== null && rawCpt !== undefined && rawCpt >= 1.5 && rawCpt <= 6.0 ? rawCpt : 3
   const savedParts = effectiveSavedChars > 0
     ? (effectiveSavedChars >= 3000
-        ? [`-${fmtChars(effectiveSavedChars)} chars`, `~${fmtCount(Math.round(effectiveSavedChars / 3))} tok`]
+        ? [`-${fmtChars(effectiveSavedChars)} chars`, `~${fmtCount(Math.round(effectiveSavedChars / charsPerTok))} tok`]
         : [`-${fmtChars(effectiveSavedChars)} chars`])
     : effectiveDrops > 0
       ? [`${fmtCount(effectiveDrops)} drops`]
@@ -881,7 +883,10 @@ export function buildSidebarModel(raw: any, now: number = Date.now(), options: a
     { key: "saved", label: "Saved", parts: savedParts, value: savedValue, tone: savedValue === "0" ? "muted" : "success" },
   ]
   if (effectivePolicy) {
-    detailRows.push({ key: "cache", label: "Cache", parts: [effectivePolicy], value: effectivePolicy, tone: cacheTone })
+    const rawHit = snap?.cache?.hitRate
+    const hitStr = rawHit !== null && rawHit !== undefined && rawHit >= 0 && rawHit <= 1 ? `${Math.round(rawHit * 100)}% hit` : null
+    const cacheParts = hitStr ? [effectivePolicy, hitStr] : [effectivePolicy]
+    detailRows.push({ key: "cache", label: "Cache", parts: cacheParts, value: cacheParts.join(" | "), tone: cacheTone })
   }
   const activeShell = snap?.shell?.active ?? 0
   if (activeShell > 0) {
@@ -997,12 +1002,21 @@ export function buildGainReport(raw: any, now: number = Date.now(), options: any
     const sh = snap.shell.known ? (shRuns > 0 || shSaved === 0 ? `${fmtCount(shRuns)} runs (-${fmtChars(shSaved)} chars)` : `-${fmtChars(shSaved)} chars (persisted)`) : "off"
     const fi = snap.filtering.known ? (fiRuns > 0 || fiSaved === 0 ? `${fmtCount(fiRuns)} runs (-${fmtChars(fiSaved)} chars)` : `-${fmtChars(fiSaved)} chars (persisted)`) : "off"
     const pr = snap.pruning.known ? (prDrops > 0 || prSaved === 0 ? `${fmtCount(prDrops)} drops (-${fmtChars(prSaved)} chars)` : `-${fmtChars(prSaved)} chars (persisted)`) : "off"
+    const rawCpt = snap.context.charsPerToken
+    const hasCalib = rawCpt !== null && rawCpt !== undefined && rawCpt >= 1.5 && rawCpt <= 6.0
+    const cpt = hasCalib ? rawCpt : 3
     const total = Math.max(shSaved + fiSaved + prSaved, totalSaved(snap) ?? 0, snap.memory.sessionSavedChars ?? 0, snap.memory.sessionVaultChars ?? 0)
-    const estTok = Math.round(total / 3)
-    lines.push(`Savings: -${fmtChars(total)} chars (~${fmtCount(estTok)} tokens)`)
+    const estTok = Math.round(total / cpt)
+    const calibNote = hasCalib ? `, calibrated ${cpt.toFixed(1)} chars/tok` : ""
+    lines.push(`Savings: -${fmtChars(total)} chars (~${fmtCount(estTok)} tokens${calibNote})`)
     lines.push(`  shell: ${sh}`)
     lines.push(`  filter: ${fi}`)
     lines.push(`  prune: ${pr}`)
+    const rawHit = snap.cache.hitRate
+    const cachePol = deriveCachePolicy(snap)
+    if (cachePol && rawHit !== null && rawHit !== undefined && rawHit >= 0 && rawHit <= 1) {
+      lines.push(`Cache: ${cachePol} (${Math.round(rawHit * 100)}% hit)`)
+    }
     const compReduced = Math.max(
       snap.compaction.totalReducedTokens ?? 0,
       snap.compaction.reducedTokens !== null && snap.compaction.reducedTokens > 0 ? snap.compaction.reducedTokens : 0,

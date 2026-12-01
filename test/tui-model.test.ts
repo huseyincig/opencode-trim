@@ -218,8 +218,8 @@ test("sections: ordered, only non-empty, label/value/tone/bar exposed", () => {
 })
 
 test("header: title with version, summary only collapsed, marker", () => {
-  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.13.8", summary: "68% | -106k | 12 | mem off", marker: "" })
-  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.13.8", summary: "", marker: "!" })
+  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.13.9", summary: "68% | -106k | 12 | mem off", marker: "" })
+  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.13.9", summary: "", marker: "!" })
   assert.equal(buildHeader(null).marker, "?")
   for (const h of [buildHeader(snap()), buildHeader(null, { expanded: true })]) assert.ok(isAscii(h.title + h.summary + h.marker))
 })
@@ -540,7 +540,7 @@ test("buildGainReport: produces pure ASCII savings and composition breakdown for
     memory: { enabled: true, active: true, summaries: 3, vaultRefs: 12, dbBytes: 4096 },
   }), T0, { nativeTokens: 106000, nativeLimitTokens: 1000000 })
   assert.ok(rep.split("\n").every((l) => isAscii(l)), rep)
-  assert.match(rep, /Trim v0\.13\.8 \(healthy\)/)
+  assert.match(rep, /Trim v0\.13\.9 \(healthy\)/)
   assert.match(rep, /Context: context 106k\/350k \| 30% \(1M\)/)
   assert.match(rep, /Composition \(est\): sys 10% \| chat 24% \| tools 66%/)
   assert.match(rep, /Savings: -106k chars/)
@@ -691,4 +691,24 @@ test("buildGainReport sub-lines always sum cleanly to Savings even when only pre
   const rep = buildGainReport(s, T0)
   assert.match(rep, /Savings: -131k chars \(~44k tokens\)/)
   assert.match(rep, /prune: 59 drops \(-131k chars\)|prune: 0 drops \(-131k chars\)/)
+})
+
+test("buildSidebarModel & buildGainReport use calibrated charsPerToken for Saved tokens and display measured cache hitRate", () => {
+  const T0 = 1_700_000_000_000
+  const s = snap({
+    now: T0,
+    context: { known: true, estimatedTokens: 156_000, usableTokens: 400_000, limitTokens: 1_000_000, ratio: 0.39, charsPerToken: 4.0 },
+    shell: { known: true, runs: 0, savedChars: 0 },
+    filtering: { known: true, runs: 2, savedChars: 1000 },
+    pruning: { known: true, calls: 5, drops: 30, removedChars: 199_000, totalDrops: 30, totalRemovedChars: 199_000, allowNewDrops: false },
+    cache: { policy: "deferred", allowNewDrops: false, hitRate: 0.955 },
+  })
+  const m = buildSidebarModel(s, T0, { nativeTokens: 156_000, nativeLimitTokens: 1_000_000 })
+  // 200,000 chars / 4.0 calibrated charsPerToken = ~50k tok (NOT 67k tok at hardcoded /3!)
+  assert.equal(m.detailRows.find((r) => r.key === "saved")?.value, "-200k chars | ~50k tok")
+  assert.equal(m.detailRows.find((r) => r.key === "cache")?.value, "deferred | 96% hit")
+
+  const rep = buildGainReport(s, T0, { nativeTokens: 156_000, nativeLimitTokens: 1_000_000 })
+  assert.match(rep, /Savings: -200k chars \(~50k tokens, calibrated 4\.0 chars\/tok\)/)
+  assert.match(rep, /Cache: deferred \(96% hit\)/)
 })

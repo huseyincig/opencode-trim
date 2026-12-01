@@ -51,6 +51,7 @@ export interface TrimOptions {
     readonly pruneUnrelatedDiagnostics: boolean;
     readonly supersedeWrites: boolean;
     readonly pruneOldToolInputs: boolean;
+    readonly pruneDelegationBriefs: boolean;
     readonly pruneAgedDiffs: boolean;
     readonly pruneResolvedErrors: boolean;
     readonly adaptivePruning: boolean;
@@ -98,6 +99,7 @@ export declare const DEFAULTS: Readonly<{
     pruneUnrelatedDiagnostics: true;
     supersedeWrites: true;
     pruneOldToolInputs: false;
+    pruneDelegationBriefs: false;
     pruneAgedDiffs: true;
     pruneResolvedErrors: true;
     adaptivePruning: true;

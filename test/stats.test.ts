@@ -345,3 +345,22 @@ test('compaction end clears stale pre-compaction context breakdown while preserv
   assert.equal(afterEnd.context.breakdown, undefined, 'stale 60% tool breakdown must not linger after compaction');
   assert.equal(afterEnd.context.lastSystemChars, 150_500, 'lastSystemChars must survive compaction for post-compaction bar hydration');
 });
+
+test('EWMA charsPerToken calibration and real measured prompt cache hitRate survive compaction cleanly', () => {
+  const { stats } = mk();
+  stats.recordContext({ sessionID: 's', ...ctxOf({ estimatedTokens: 100_000, estimatedChars: 400_000, charsPerToken: 4.0 }) });
+  stats.recordContext({ sessionID: 's', ...ctxOf({ estimatedTokens: 100_000, estimatedChars: 440_000, charsPerToken: 4.4 }) });
+  // EWMA: 4.0 * 0.75 + 4.4 * 0.25 = 4.10
+  assert.equal(stats.snapshot('s').context.charsPerToken, 4.1);
+
+  stats.recordCacheUsage({ sessionID: 's', input: 500, cacheRead: 95_000, cacheWrite: 4_500 });
+  stats.recordCacheUsage({ sessionID: 's', input: 500, cacheRead: 99_500, cacheWrite: 0 });
+  // Total read = 194,500 / 200,000 = 0.9725 -> 0.973
+  assert.equal(stats.snapshot('s').cache.hitRate, 0.973);
+
+  stats.recordCompactionEvent({ sessionID: 's', type: 'started' });
+  stats.recordCompactionEvent({ sessionID: 's', type: 'ended', reason: 'manual' });
+  const post = stats.snapshot('s');
+  assert.equal(post.context.charsPerToken, 4.1, 'calibrated charsPerToken must survive compaction');
+  assert.equal(post.cache.hitRate, 0.973, 'session cache hitRate must survive compaction');
+});

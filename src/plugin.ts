@@ -714,10 +714,17 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }catch{return true;}
   };
   const isAuxContextKind=(event: any): boolean => event?.kind==='title'||event?.kind==='generate'||event?.kind==='compaction';
-  const contextStats=(event: any, pressure: any)=>observe((s: any)=>s.recordContext({
-    sessionID:sessionOf(event),estimatedTokens:typeof pressure.effectiveTokens==='number'?pressure.effectiveTokens:pressure.reportedTokens!==undefined?Math.max(pressure.estimatedTokens,pressure.reportedTokens):pressure.estimatedTokens,estimatedChars:pressure.estimatedChars,
-    usableTokens:pressure.usableTokens,limitTokens:pressure.uncappedModelContext??pressure.modelContext,ratio:pressure.ratio,
-    source:pressure.modelSource,media:pressure.mediaPresent,breakdown:pressure.breakdown,diagnostics:pressure.diagnostics}));
+  const contextStats=(event: any, pressure: any)=>observe((s: any)=>{
+    const cpt=!pressure.mediaPresent&&typeof pressure.reportedTokens==='number'&&pressure.reportedTokens>=500&&typeof pressure.estimatedChars==='number'&&pressure.estimatedChars>=3000
+      ? Math.min(6,Math.max(1.5,pressure.estimatedChars/pressure.reportedTokens))
+      : undefined;
+    s.recordContext({
+      sessionID:sessionOf(event),estimatedTokens:typeof pressure.effectiveTokens==='number'?pressure.effectiveTokens:pressure.reportedTokens!==undefined?Math.max(pressure.estimatedTokens,pressure.reportedTokens):pressure.estimatedTokens,estimatedChars:pressure.estimatedChars,
+      usableTokens:pressure.usableTokens,limitTokens:pressure.uncappedModelContext??pressure.modelContext,ratio:pressure.ratio,
+      source:pressure.modelSource,media:pressure.mediaPresent,breakdown:pressure.breakdown,diagnostics:pressure.diagnostics,
+      ...(cpt!==undefined?{charsPerToken:cpt}:{}),
+    });
+  });
   const runPruning=async(event: any, kind: string): Promise<void> => {
     if(disposed||!opts.pruning||foreignEvent(event))return;
     if(kind==='context'&&isAuxContextKind(event))return;
@@ -1086,7 +1093,17 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
               const p=obj(e?.data)?e.data:obj(e?.properties)?e.properties:(obj(e)?e:{});
               const sid=p.sessionID??p.sessionId??e?.sessionID;
               if(e?.type==='session.step.ended'){
-                if(typeof sid==='string'&&sid)rememberNative(sid,p.assistantMessageID,p.tokens);
+                if(typeof sid==='string'&&sid){
+                  rememberNative(sid,p.assistantMessageID,p.tokens);
+                  if(obj(p.tokens)){
+                    observe((s: any)=>s.recordCacheUsage({
+                      sessionID:sid,
+                      input:p.tokens.input,
+                      cacheRead:p.tokens.cache?.read,
+                      cacheWrite:p.tokens.cache?.write,
+                    }));
+                  }
+                }
                 continue;
               }
               if(e?.type==='session.deleted'){

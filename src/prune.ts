@@ -72,6 +72,7 @@ export const PRUNED_ERROR_INPUT='[opencode-trim: oversized input of failed tool 
 export const PRUNED_REASONING='[opencode-trim: historical reasoning trace omitted]';
 export const PRUNED_SUPERSEDED_WRITE='[opencode-trim: superseded write input omitted]';
 export const PRUNED_OLD_INPUT='[opencode-trim: aged tool input omitted]';
+export const PRUNED_DELEGATION_BRIEF='[opencode-trim: archived completed brief';
 export const PRUNED_RESOLVED_ERROR='[opencode-trim: resolved error output omitted — later rerun succeeded]';
 export function recoverableNotice(refId: string, tool?: string, tokens?: number, lines?: number, opts?: { truncated?: boolean }): string {
   const from = tool ? ` from \`${tool}\`` : '';
@@ -1324,6 +1325,10 @@ const ERROR_INPUT_SKIP=new Set(['path','filePath','file_path','directory','id','
 const WRITE_INPUT_FIELDS=new Set(['content','newString','oldString','patch','patchText','new_str','old_str','text','code','body']);
 const OLD_INPUT_SKIP=new Set([...ERROR_INPUT_SKIP,'command','url','pattern','role','agent','title','status','mode','type','scope','target','taskId','sessionId','sessionID','refId','prompt','message','messages','instruction','instructions','description','query','summary','evidence','text','system']);
 const SENSITIVE_INPUT_TOOL=/(?:permission|auth|security|guardian|recovery|credential|secret|payment|deploy|approve)/i;
+const DELEGATION_TOOL_NAME=/(?:^|[_-])(?:subagent|agent|spawn|delegate|task)(?:$|[_-])/i;
+const DELEGATION_BRIEF_FIELDS=new Set(['prompt','description','instructions','instruction','brief','task']);
+const DELEGATION_BRIEF_MIN_CHARS=1600;
+const KEEP_RECENT_DELEGATION_CALLS=2;
 const SUPERSEDED_WRITE_MIN_CHARS=400;
 const OLD_INPUT_MIN_CHARS=1000;
 function collectErrorInputCandidates(call: any, resultMi: number, callId: unknown, name: string, opts: any, out: any[], minChars: number): void {
@@ -1361,6 +1366,27 @@ function collectOldToolInputCandidates(call: any, resultMi: number, callId: unkn
       id,mi:call.mi,protectMi,pi:call.pi,name,input:inp,
       accessor:{get:()=>data(inp,k),set:(v: string)=>{inp[k]=v;}},
       length:val.length,supKey:'',range:undefined,original:val,isOldToolInput:true,
+    });
+  }
+}
+function collectDelegationBriefCandidates(call: any, resultMi: number, callId: unknown, name: string, opts: any, out: any[]): void {
+  if(opts.pruneDelegationBriefs!==true||!call||!DELEGATION_TOOL_NAME.test(name)||/^trim_/i.test(name)||SENSITIVE_INPUT_TOOL.test(name)||FILE_WRITE_TOOL.test(name)||WRITE_NAME.test(name))return;
+  if(msgHasSignedReasoning(call.msg))return;
+  const inp=call.input;
+  if(!obj(inp)||trapped(inp)||touchesInstructionTarget(inp))return;
+  const protectMi=Math.max(call.mi,resultMi);
+  const toolKey=name.toLowerCase();
+  const callKey=`${call.msgId}:${call.pi}`;
+  for(const k of Object.keys(inp)){
+    if(!DELEGATION_BRIEF_FIELDS.has(k)||!writable(inp,k))continue;
+    const val=data(inp,k);
+    if(typeof val!=='string'||val.length<DELEGATION_BRIEF_MIN_CHARS||val.includes(PRUNED_DELEGATION_BRIEF)||val.includes(PRUNED_OLD_INPUT)||val===PRUNED_ERROR_INPUT||val.includes(PRUNED_SUPERSEDED_WRITE))continue;
+    const id=`delegbrief:${safeString(callId)||'?'}:${k}:${fingerprint(val)}:${call.msgId}`;
+    out.push({
+      id,mi:call.mi,protectMi,pi:call.pi,name,input:inp,
+      accessor:{get:()=>data(inp,k),set:(v: string)=>{inp[k]=v;}},
+      length:val.length,supKey:'',range:undefined,original:val,
+      isDelegationBrief:true,toolKey,callKey,
     });
   }
 }
@@ -1531,6 +1557,7 @@ function candidates(event: any, opts: any, baseDir?: string, ctx?: CandidateCont
         const okCall=call??(type==='tool'?{name,input,mi,pi,msgId,part,msg}:null);
         if(okCall&&!isTrimMeshProtected(okCall.part,okCall.msg,event?.sessionID)){
           collectOldToolInputCandidates(okCall,mi,callId,name,opts,out);
+          collectDelegationBriefCandidates(okCall,mi,callId,name,opts,out);
         }
       }
       // Track passing verification shell runs (for resolved-error pruning) and concrete
@@ -1816,7 +1843,7 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
     agedDiffCutoff,
     plannedDrops,
   });
-  const isNonResult=(x: any): boolean => !!(x.isErrorInput||x.isReasoning||x.isSupersededWriteInput||x.isOldToolInput||x.isResolvedError);
+  const isNonResult=(x: any): boolean => !!(x.isErrorInput||x.isReasoning||x.isSupersededWriteInput||x.isOldToolInput||x.isDelegationBrief||x.isResolvedError);
   const resultEntries=entries.filter(x=>!isNonResult(x));
   const keep=new Set(resultEntries.slice(-options.keepRecentToolResults).map(x=>x.id));
   const tail=Math.max(0,event.messages.length-options.protectRecentMessages);
@@ -1894,6 +1921,22 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
   const errorInputs=entries.filter(e=>e.isErrorInput&&!protectedEntry(e));
   const supersededWrites=entries.filter(e=>e.isSupersededWriteInput&&!protectedEntry(e));
   const oldToolInputs=entries.filter(e=>e.isOldToolInput&&!protectedEntry(e));
+  // Preserve the latest KEEP_RECENT_DELEGATION_CALLS completed calls per delegation tool as clean
+  // few-shot examples so models never imitate archived brief notices on future calls.
+  const recentDelegCallKeys=new Set<string>();
+  const delegCallsByTool=new Map<string, string[]>();
+  for(const e of entries){
+    if(!e.isDelegationBrief)continue;
+    const tk=String(e.toolKey??'');
+    const ck=String(e.callKey??e.id);
+    let list=delegCallsByTool.get(tk);
+    if(!list){list=[];delegCallsByTool.set(tk,list);}
+    if(!list.includes(ck))list.push(ck);
+  }
+  for(const list of delegCallsByTool.values()){
+    for(const ck of list.slice(-KEEP_RECENT_DELEGATION_CALLS))recentDelegCallKeys.add(ck);
+  }
+  const delegationBriefs=entries.filter(e=>e.isDelegationBrief&&!protectedEntry(e)&&(plannedDrops.has(e.id)||!recentDelegCallKeys.has(String(e.callKey??e.id))));
   const resolvedErrors=entries.filter(e=>e.isResolvedError&&!protectedEntry(e));
   const reasoningEntries=entries.filter(e=>e.isReasoning&&!protectedEntry(e));
   const supersessionMass=superseded.reduce((n,e)=>n+e.length,0);
@@ -1946,7 +1989,7 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
     for(const e of nonsupResults)e.relevance=scorePruningRelevance(e,activeTerms,hotspot);
     nonsupResults.sort((a,b)=>(a.relevance-b.relevance)||(a.mi-b.mi)||(a.pi-b.pi));
   }
-  const ordered=[...errorInputs,...supersededWrites,...resolvedErrors,...reasoningEntries,...superseded,...oldToolInputs,...nonsupResults];
+  const ordered=[...errorInputs,...supersededWrites,...resolvedErrors,...reasoningEntries,...superseded,...oldToolInputs,...delegationBriefs,...nonsupResults];
   // Translate estimated excess token mass into an approximate byte-reclaim
   // target. Never claim exact provider usage or touch protected content.
   const pressureGoal=critical?Math.max(0.35,options.pressureStartRatio-0.15):
@@ -1957,7 +2000,7 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
   const operations=[];let remaining=total;let reduction=0;
   const applied=new Set();
   const vault=obj(settings.vault)&&typeof settings.vault.store==='function'&&typeof settings.vault.has==='function'?settings.vault:null;
-  const minLenOf=(e: any): number => e.isErrorInput?PRUNED_ERROR_INPUT.length:e.isSupersededWriteInput?PRUNED_SUPERSEDED_WRITE.length:e.isOldToolInput?PRUNED_OLD_INPUT.length:e.isResolvedError?PRUNED_RESOLVED_ERROR.length:e.isReasoning?PRUNED_REASONING.length:PRUNED.length;
+  const minLenOf=(e: any): number => e.isErrorInput?PRUNED_ERROR_INPUT.length:e.isSupersededWriteInput?PRUNED_SUPERSEDED_WRITE.length:e.isOldToolInput?PRUNED_OLD_INPUT.length:e.isDelegationBrief?360:e.isResolvedError?PRUNED_RESOLVED_ERROR.length:e.isReasoning?PRUNED_REASONING.length:PRUNED.length;
   for(const e of ordered){
     const minLen=minLenOf(e);
     if(protectedEntry(e)||e.length<=minLen||applied.has(e.id))continue;
@@ -1966,7 +2009,8 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
     const directed=directiveIds.has(e.id);
     const pressureTarget=dueToSize||dueToPressure;
     const oldInputEligible=e.isOldToolInput&&(pressureTarget||force||critical||hasDirectiveTargets);
-    const selected=already || (canReclaim && (directed || e.isErrorInput || e.isSupersededWriteInput || e.isResolvedError || e.isReasoning || oldInputEligible || (obsolete && dueToSupersession)|| (pressureTarget&&(remaining>target||reduction<needChars))));
+    const delegationBriefEligible=e.isDelegationBrief&&(dueToPressure||force||critical||hasDirectiveTargets);
+    const selected=already || (canReclaim && (directed || e.isErrorInput || e.isSupersededWriteInput || e.isResolvedError || e.isReasoning || oldInputEligible || delegationBriefEligible || (obsolete && dueToSupersession)|| (pressureTarget&&(remaining>target||reduction<needChars))));
     if(!selected)continue;
     operations.push(e);applied.add(e.id);
     if(!isNonResult(e)&&!already)remaining-=e.length-minLen;
@@ -2006,7 +2050,7 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
   const refIds=new Map<any, string>();
   if(vault){
     for(const e of operations){
-      if(isNonResult(e)||isLiveDiskOutput(e.name,e.input))continue;
+      if((isNonResult(e)&&!e.isDelegationBrief)||isLiveDiskOutput(e.name,e.input))continue;
       if(e.accessor.get()!==e.original)continue;
       const refId=`trm_${createHash('sha256').update(`${event?.sessionID??''}\0${e.id}\0${e.original}`).digest('hex').slice(0,32)}`;
       refIds.set(e,refId);
@@ -2031,6 +2075,36 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
         const estTok=Math.max(1,Math.ceil(e.length/3));
         const head=redactSecrets(e.original.split('\n').find((l: string)=>l.trim())?.trim()??'').replace(/\s+/g,' ').slice(0,80);
         replacement=head?`${PRUNED_OLD_INPUT} (~${estTok} tokens; head: "${head}")`:`${PRUNED_OLD_INPUT} (~${estTok} tokens)`;
+      }else if(e.isDelegationBrief){
+        const estTok=Math.max(1,Math.ceil(e.length/3));
+        const headLines: string[]=[];
+        let headLen=0;
+        for(const rawLine of e.original.split('\n')){
+          const clean=redactSecrets(rawLine).replace(/\s+/g,' ').trim();
+          if(!clean)continue;
+          const remain=240-headLen;
+          if(remain<=20)break;
+          const piece=clean.length>remain?`${clean.slice(0,remain-3)}...`:clean;
+          headLines.push(piece);
+          headLen+=piece.length+1;
+          if(headLines.length>=3)break;
+        }
+        const headBlock=headLines.join('\n');
+        let footer: string;
+        if(vault){
+          const refId=refIds.get(e)??`trm_${createHash('sha256').update(`${event?.sessionID??''}\0${e.id}\0${e.original}`).digest('hex').slice(0,32)}`;
+          const already=plannedDrops.has(e.id);
+          if(vault.has(refId)){
+            footer=`${PRUNED_DELEGATION_BRIEF} (~${estTok} tokens); call trim_expand({ id: "${refId}" }) for full text]`;
+          }else if(already){
+            footer=`${PRUNED_DELEGATION_BRIEF} (~${estTok} tokens); archived ref "${refId}" expired]`;
+          }else{
+            continue;
+          }
+        }else{
+          footer=`${PRUNED_DELEGATION_BRIEF} (~${estTok} tokens)]`;
+        }
+        replacement=headBlock?`${headBlock}\n\n${footer}`:footer;
       }else if(e.isResolvedError){
         const estTok=Math.max(1,Math.ceil(e.length/3));
         const cmd=safeString(data(e.input,'command')).trim().slice(0,64);

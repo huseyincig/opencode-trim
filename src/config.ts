@@ -53,6 +53,7 @@ export interface TrimOptions {
   readonly pruneUnrelatedDiagnostics: boolean;
   readonly supersedeWrites: boolean;
   readonly pruneOldToolInputs: boolean;
+  readonly pruneDelegationBriefs: boolean;
   readonly pruneAgedDiffs: boolean;
   readonly pruneResolvedErrors: boolean;
   readonly adaptivePruning: boolean;
@@ -101,6 +102,7 @@ export const DEFAULTS = Object.freeze({
   pruneUnrelatedDiagnostics: true,
   supersedeWrites: true,
   pruneOldToolInputs: false,
+  pruneDelegationBriefs: false,
   pruneAgedDiffs: true,
   pruneResolvedErrors: true,
   adaptivePruning: true,
@@ -232,7 +234,7 @@ export function parseOptions(options: Record<string, any> = {}): TrimOptions {
     if (parsed.cap !== undefined) result.contextWindowCap = parsed.cap;
     if (parsed.ratioCap !== undefined) result.contextWindowRatioCap = parsed.ratioCap;
   }
-  for(const key of ['enabled','shell','shellObserver','toolFiltering','pruning','compactionInputPruning','autoCompact','reduceTool','purgeErrorInputs','pruneHistoricalReasoning','pruneUnrelatedDiagnostics','supersedeWrites','pruneOldToolInputs','pruneAgedDiffs','pruneResolvedErrors','adaptivePruning']) {
+  for(const key of ['enabled','shell','shellObserver','toolFiltering','pruning','compactionInputPruning','autoCompact','reduceTool','purgeErrorInputs','pruneHistoricalReasoning','pruneUnrelatedDiagnostics','supersedeWrites','pruneOldToolInputs','pruneDelegationBriefs','pruneAgedDiffs','pruneResolvedErrors','adaptivePruning']) {
     if(typeof result[key] !== 'boolean') throw new TypeError(`opencode-trim: ${key} must be boolean`);
   }
   if (result.pruneSubagents !== 'never' && result.pruneSubagents !== 'emergency' && result.pruneSubagents !== 'always') {
