@@ -13,7 +13,7 @@ export const SUMMARY = /(?:^\s*(?:Test Files|Test Suites:|Tests|Ran|BUILD\s+(?:S
 // Quantifiers are bounded so adversarial single-line inputs stay linear.
 export const STACK = D_STACK;
 export const ANCHOR = D_ANCHOR;
-const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-_])/g;
+const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)|[@-_])/g;
 export function clean(text) {
     return typeof text === "string" ? text.replace(ANSI, "").replace(/\r\n?/g, "\n") : "";
 }
@@ -55,8 +55,13 @@ export function foldMatching(rows, predicate, label) {
 export function headTail(rows, max, label) {
     if (rows.length <= max)
         return render(rows);
-    const head = Math.max(1, Math.ceil(max * 0.6));
-    const tail = Math.max(1, max - head);
+    if (max <= 1)
+        return `[${rows.length} ${label}]`;
+    if (max === 2)
+        return [rows[0], `[${rows.length - 1} ${label}]`].join("\n");
+    const avail = max - 1;
+    const head = Math.max(1, Math.ceil(avail * 0.6));
+    const tail = Math.max(1, avail - head);
     const omitted = rows.length - head - tail;
     return [...rows.slice(0, head), `[${omitted} ${label}]`, ...rows.slice(-tail)].join("\n");
 }

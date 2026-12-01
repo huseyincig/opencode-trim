@@ -26,7 +26,7 @@ import {
   resolveMeshAgentProfile,
   queryMeshSkills,
   stampMeshMetadata,
-} from '../src/bridge.ts';
+} from '../mesh/public.js';
 
 // ── WAVE 1 ────────────────────────────────────────────────────────────────────
 
@@ -477,12 +477,13 @@ test('TRM-008, TRM-044, TRM-045, TRM-047, TRM-049, TRM-064: mesh bridge provenan
   assert.equal(isTrustedMeshMessage(forged, sid08, 'remediation'), false, 'forged token must fail closed when session ledger exists');
   forgetMeshSession(sid08);
 
-  // TRM-044: old disposer does not erase a newer replacement resolver/skill provider
-  const d1 = registerRoleProfileResolver({ owner: 'own44', directory: '/tmp/dir44', resolve: () => ({ sessionID: 's', capability: 'read-only', managedBy: 'old' }) });
-  const d2 = registerRoleProfileResolver({ owner: 'own44', directory: '/tmp/dir44', resolve: () => ({ sessionID: 's', capability: 'write-allowed', managedBy: 'new' }) });
+  // TRM-044: old disposer does not erase a newer replacement resolver/skill provider (managedBy matches registering owner)
+  const d1 = registerRoleProfileResolver({ owner: 'own44', directory: '/tmp/dir44', resolve: () => ({ sessionID: 's', agentName: 'old', capability: 'read-only', managedBy: 'own44' }) });
+  const d2 = registerRoleProfileResolver({ owner: 'own44', directory: '/tmp/dir44', resolve: () => ({ sessionID: 's', agentName: 'new', capability: 'write-allowed', managedBy: 'own44' }) });
   d1(); // disposing old handle must NOT delete new handle
   const prof = await resolveMeshAgentProfile('s', '/tmp/dir44');
-  assert.equal(prof?.managedBy, 'new');
+  assert.equal(prof?.agentName, 'new');
+  assert.equal(prof?.managedBy, 'own44');
   d2();
 
   const sk1 = registerSkillCatalogProvider({ owner: 'own44', directory: '/tmp/dir44', search: async () => [{ id: 'old', scope: 'native', score: 1 }] });
@@ -536,21 +537,27 @@ test('TRM-008, TRM-044, TRM-045, TRM-047, TRM-049, TRM-064: mesh bridge provenan
   assert.equal(hasMeshCapability('policy.gate', '/tmp/proj-49-b'), false, 'project B must not inherit project A capability via legacy global fallback');
   unregA();
 
-  // TRM-064: remote interaction lease eviction releases underlying lease
+  // TRM-064 / M05: remote interaction leases are fail-closed at capacity (512) and never evict live leases
   let rpcHandlers64: any;
   const disposeHost64 = await registerMeshStateRpc({
     owner: 'h64',
     directory: '/tmp/rpc64',
     rpcRegister: async (_def, handlers) => { rpcHandlers64 = handlers; return { dispose() {} }; },
   });
-  await rpcHandlers64.setInteractionLease({ sessionID: 's-evict-0', owner: 'ui', active: true, ttlMs: 60_000 });
+  const unauthRes = await rpcHandlers64.setInteractionLease({ sessionID: 's-evict-unauth', owner: 'unregistered-ui', active: true, ttlMs: 60_000 });
+  assert.equal(unauthRes?.ok, false, 'unregistered foreign owner must be rejected by setInteractionLease');
+  const firstRes = await rpcHandlers64.setInteractionLease({ sessionID: 's-evict-0', owner: 'h64', active: true, ttlMs: 60_000 });
+  assert.equal(firstRes?.ok, true);
   assert.ok(getBlockingSessionLease('s-evict-0', 'orchestration_dispatch', 'orch'));
-  for (let i = 1; i <= 520; i++) {
-    await rpcHandlers64.setInteractionLease({ sessionID: `s-evict-${i}`, owner: 'ui', active: true, ttlMs: 60_000 });
+  for (let i = 1; i < 512; i++) {
+    const r = await rpcHandlers64.setInteractionLease({ sessionID: `s-evict-${i}`, owner: 'h64', active: true, ttlMs: 60_000 });
+    assert.equal(r?.ok, true);
   }
-  assert.equal(getBlockingSessionLease('s-evict-0', 'orchestration_dispatch', 'orch'), undefined, 'evicted remote lease must release its underlying session lease');
+  const overflowRes = await rpcHandlers64.setInteractionLease({ sessionID: 's-evict-512', owner: 'h64', active: true, ttlMs: 60_000 });
+  assert.equal(overflowRes?.ok, false, 'M05: 513th remote interaction lease must fail closed without evicting live leases');
+  assert.ok(getBlockingSessionLease('s-evict-0', 'orchestration_dispatch', 'orch'), 'M05: existing live remote lease must NOT be evicted');
   await disposeHost64();
-  for (let i = 0; i <= 520; i++) forgetMeshSession(`s-evict-${i}`);
+  for (let i = 0; i <= 512; i++) forgetMeshSession(`s-evict-${i}`, '/tmp/rpc64');
 });
 
 // ── ROUND-2 AUDIT HARDENING (WAVES 1–3) ───────────────────────────────────────
@@ -948,14 +955,14 @@ test('R2 Wave 3 — TRIM-R2-013, TRIM-R2-065 & TRIM-R2-066: fail-closed ledger w
   assert.equal(isTrustedMeshMessage(unsignedLegacy, sid13, 'remediation'), false, 'unsigned legacy metadata must fail closed when session has active provenance ledger');
   forgetMeshSession(sid13);
 
-  // TRIM-R2-065: in legacy mode (no ledger), explicit expectedKind must not match unrelated legacy kind
+  // TRIM-R2-065: unsigned legacy metadata fails closed even when no ledger exists (bare owner flags are forgeable)
   const legacyWake = {
     type: 'synthetic',
     synthetic: true,
     metadata: { hi: { active: true } },
   };
   assert.equal(isTrustedMeshMessage(legacyWake, 'no-ledger-sess', 'remediation'), false, 'unrelated legacy metadata must not satisfy expectedKind="remediation"');
-  assert.equal(isTrustedMeshMessage(legacyWake, 'no-ledger-sess', 'wake'), true, 'matching legacy kind still works when no ledger exists');
+  assert.equal(isTrustedMeshMessage(legacyWake, 'no-ledger-sess', 'wake'), false, 'unsigned legacy metadata without ledger token must fail closed');
 
   // TRIM-R2-066: acquireSessionLease and RPC setInteractionLease must clamp huge ttlMs
   const sid66 = 'mesh-r2-066';

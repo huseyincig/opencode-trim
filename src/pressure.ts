@@ -134,6 +134,11 @@ function measurePart(root: unknown, maxChars: number = 600_000): { chars: number
       return;
     }
     if (typeof v !== 'object') return;
+    if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) {
+      media = true;
+      if (++mediaCount <= 32) tokens += MEDIA_ITEM_TOKENS;
+      return;
+    }
     if (seen.has(v)) return;
     seen.add(v);
     if (Array.isArray(v)) {

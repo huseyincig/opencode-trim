@@ -107,6 +107,12 @@ export class ContextCache {
         this.flushRequests.add(sessionID);
         return true;
     }
+    hasPlannedDrops(sessionID, kind = 'context') {
+        if (typeof sessionID !== 'string' || !sessionID)
+            return false;
+        const entry = this.sessions.get(`${kind}:${sessionID}`);
+        return !!(entry && entry.plannedDrops.size > 0);
+    }
     /** Record latest provider cache.read tokens from session.step.ended for warm/cold detection. */
     observeCacheRead(sessionID, cacheRead) {
         if (typeof sessionID !== 'string' || !sessionID)
@@ -211,15 +217,19 @@ export class ContextCache {
             entry.sizeMark = chars;
         const persistence = this.#persistence;
         const plannedPreview = (entry.plannedPreview ??= new Map());
-        return { allowNewDrops, coldCache, warmCache, forceFlush, adaptiveTier, plannedDrops: entry.plannedDrops, plannedPreview, ...(entry.hydratedDrops ? { hydratedDrops: entry.hydratedDrops } : {}),
+        const plannedSpanSummaries = (entry.plannedSpanSummaries ??= new Map());
+        return { allowNewDrops, coldCache, warmCache, forceFlush, adaptiveTier, plannedDrops: entry.plannedDrops, plannedPreview, plannedSpanSummaries, ...(entry.hydratedDrops ? { hydratedDrops: entry.hydratedDrops } : {}),
             finish(ids, finishOpts) {
                 if (finishOpts?.deferred === true) {
                     if (crossedStartBand)
                         entry.startBandAdmitted = prevStartBand ?? false;
                     entry.sizeMark = prevSizeMark;
                 }
-                if (typeof finishOpts?.removedChars === 'number' && Number.isFinite(finishOpts.removedChars)) {
-                    entry.lastRemovedChars = Math.max(0, finishOpts.removedChars);
+                const liveRemoved = typeof finishOpts?.removedResultChars === 'number' && Number.isFinite(finishOpts.removedResultChars)
+                    ? finishOpts.removedResultChars
+                    : (typeof finishOpts?.removedChars === 'number' && Number.isFinite(finishOpts.removedChars) ? finishOpts.removedChars : undefined);
+                if (liveRemoved !== undefined) {
+                    entry.lastRemovedChars = Math.max(0, liveRemoved);
                 }
                 const newlyAdded = [];
                 for (const id of ids) {
@@ -230,10 +240,13 @@ export class ContextCache {
                 // In-place eviction keeps the Set handed out by begin() valid.
                 while (entry.plannedDrops.size > MAX_PLANNED)
                     entry.plannedDrops.delete(entry.plannedDrops.values().next().value);
-                // Frozen preview counts live only as long as their planned drop.
+                // Frozen preview counts and span summaries live only as long as their planned drop.
                 for (const id of plannedPreview.keys())
                     if (!entry.plannedDrops.has(id))
                         plannedPreview.delete(id);
+                for (const id of plannedSpanSummaries.keys())
+                    if (!entry.plannedDrops.has(id))
+                        plannedSpanSummaries.delete(id);
                 if (kind === 'context' && newlyAdded.length > 0 && typeof persistence?.save === 'function') {
                     try {
                         persistence.save(sid, newlyAdded);

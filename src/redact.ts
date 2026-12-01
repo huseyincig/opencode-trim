@@ -12,7 +12,7 @@ export const REDACTED = '[REDACTED]';
 const SECRET_PATTERNS: Array<[RegExp | null, string | null]> = [
   [/-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE|PGP [A-Z ]*BLOCK)-----[\s\S]*?(?:-----END [A-Z0-9 ]*-----|$)/g, REDACTED],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, `Bearer ${REDACTED}`],
-  [/\b(?:Basic)\s+[A-Za-z0-9+/=]{12,}/g, `Basic ${REDACTED}`],
+  [/\bBasic\s+[A-Za-z0-9+/=]{12,}/gi, `Basic ${REDACTED}`],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g, REDACTED],
   [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, REDACTED],
   [/\bsk-ant-[A-Za-z0-9_-]{8,}/g, REDACTED],
@@ -23,13 +23,13 @@ const SECRET_PATTERNS: Array<[RegExp | null, string | null]> = [
   [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, REDACTED],
   [/\bAIza[A-Za-z0-9_-]{30,}/g, REDACTED],
   [/\bnpm_[A-Za-z0-9]{30,}/g, REDACTED],
-  // scheme://user:password@host
-  [/\b([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+):[^\s@/]+@/gi, `$1:${REDACTED}@`],
+  // scheme://user:password@host (negative lookbehind + bounded RFC 3986 scheme prevents O(n^2) on hyphenated/dotted runs)
+  [/(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]+):[^\s@/]+@/gi, `$1:${REDACTED}@`],
   // Bounded structured scanner for secret-keyed values (nested objects/arrays, escaped quotes).
   [null, null],
-  // KEY=value / KEY: value / "key": "value" for secret-looking names
+  // KEY=value / KEY: value / "key": "value" for secret-looking names (negative lookbehind + bounded key prevents O(n^2) on long hyphenated/dotted runs)
   [
-    /(["']?\b[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|passwd|pwd|credential|private[_-]?key|auth|access[_-]?key|cookie|session|csrf|xsrf)[A-Za-z0-9_.-]*["']?\s*[:=：]\s*)(?!\[REDACTED\])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&]+)/gi,
+    /(["']?(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|secret|token|passw(?:or)?d|passwd|pwd|credential|private[_-]?key|auth|access[_-]?key|cookie|session|csrf|xsrf)[A-Za-z0-9_.-]{0,64}["']?\s*[:=：]\s*)(?!\[REDACTED\])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&]+)/gi,
     `$1${REDACTED}`,
   ],
   // PIN assignments and multilingual password/secret labels (CJK, Romance, Germanic)
@@ -45,12 +45,20 @@ const SECRET_PATTERNS: Array<[RegExp | null, string | null]> = [
   [/\b(export\s+[A-Z][A-Z0-9_]{2,}=)(?:"[^"\n]*"|'[^'\n]*'|\S+)/g, `$1${REDACTED}`],
 ];
 
+function lineIndentAt(s: string, pos: number): number {
+  let ls = pos;
+  while (ls > 0 && s[ls - 1] !== '\n') ls--;
+  let n = 0;
+  while (ls + n < s.length && (s[ls + n] === ' ' || s[ls + n] === '\t')) n++;
+  return n;
+}
+
 /**
  * Value starting at i: `end` is exclusive; `end === i` means no value. `closed:false` means the value
  * could not be delimited safely (unclosed, mismatched, too deep, or beyond the scan window): callers
  * must fail closed and redact through the end of the text. Never throws.
  */
-function valueEnd(s: string, i: number): { end: number; closed: boolean } {
+function valueEnd(s: string, i: number, keyName: string = '', keyStart: number = i): { end: number; closed: boolean } {
   const limit = Math.min(s.length, i + MAX_SCAN_CHARS);
   const c = s[i];
   if (c === undefined) return { end: i, closed: true };
@@ -74,12 +82,64 @@ function valueEnd(s: string, i: number): { end: number; closed: boolean } {
     return { end: s.length, closed: false };
   }
   if (c === '"' || c === "'") {
+    // TOML / Python triple-quoted multiline string ("""...""" or '''...''')
+    const triple = c + c + c;
+    if (s.startsWith(triple, i)) {
+      for (let j = i + 3; j < limit; j++) {
+        if (s[j] === '\\') j++;
+        else if (s.startsWith(triple, j)) return { end: j + 3, closed: true };
+      }
+      return { end: s.length, closed: false };
+    }
     for (let j = i + 1; j < limit; j++) {
       if (s[j] === '\\') j++;
       else if (s[j] === c) return { end: j + 1, closed: true };
       else if (s[j] === '\n') break;
     }
     return { end: s.length, closed: false };
+  }
+  // YAML block scalar (`|` / `>` with optional chomping/indent indicators)
+  if (c === '|' || c === '>') {
+    let eol = s.indexOf('\n', i);
+    const header = eol < 0 ? s.slice(i) : s.slice(i, eol);
+    if (/^[|>][+-]?\d*(?:[ \t]*#[^\r\n]*)?\r?$/.test(header)) {
+      if (eol < 0) return { end: s.length, closed: true };
+      const keyIndent = lineIndentAt(s, keyStart);
+      let j = eol + 1;
+      let lastEnd = eol;
+      while (j < limit) {
+        let nextNl = s.indexOf('\n', j);
+        if (nextNl < 0) nextNl = s.length;
+        const line = s.slice(j, nextNl);
+        if (/^[ \t]*\r?$/.test(line)) {
+          lastEnd = nextNl;
+          j = nextNl + 1;
+          continue;
+        }
+        let ind = 0;
+        while (ind < line.length && (line[ind] === ' ' || line[ind] === '\t')) ind++;
+        if (ind <= keyIndent) break;
+        lastEnd = nextNl;
+        j = nextNl + 1;
+      }
+      if (j >= limit && limit < s.length) return { end: s.length, closed: false };
+      return { end: lastEnd, closed: true };
+    }
+  }
+  const lowerKey = keyName.toLowerCase();
+  // HTTP Cookie / Set-Cookie header values span `;`-separated pairs until EOL or closing delimiter
+  if (/(?:^|[-_])cookie$/.test(lowerKey)) {
+    let j = i;
+    while (j < limit && !/[\r\n}\]"']/.test(s[j])) j++;
+    if (j >= limit && limit < s.length) return { end: s.length, closed: false };
+    return { end: j, closed: true };
+  }
+  // HTTP Authorization header with scheme + credential token (e.g. `Authorization: ApiKey <secret>`, `Token <secret>`)
+  if (/^authorization$/.test(lowerKey)) {
+    let j = i;
+    while (j < limit && !/[\r\n,}\]"']/.test(s[j])) j++;
+    if (j >= limit && limit < s.length) return { end: s.length, closed: false };
+    return { end: j, closed: true };
   }
   let j = i;
   while (j < limit && !/[\s,;&}\])]/.test(s[j])) j++;
@@ -89,7 +149,7 @@ function valueEnd(s: string, i: number): { end: number; closed: boolean } {
 
 function redactStructured(text: string): string {
   try {
-    const re = /(["']?)\b[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|passwd|pwd|credential|private[_-]?key|auth|access[_-]?key|cookie|session|csrf|xsrf)[A-Za-z0-9_.-]*\1\s*[:=：]\s*/gi;
+    const re = /(["']?)((?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|secret|token|passw(?:or)?d|passwd|pwd|credential|private[_-]?key|auth|access[_-]?key|cookie|session|csrf|xsrf)[A-Za-z0-9_.-]{0,64})\1\s*[:=：]\s*/gi;
     let out = '';
     let last = 0;
     let n = 0;
@@ -106,7 +166,8 @@ function redactStructured(text: string): string {
         if (next === undefined || /[\s,;&}\])]/.test(next)) continue;
         return out + text.slice(last, start) + REDACTED;
       }
-      const { end, closed } = valueEnd(text, start);
+      const keyName = m[2] ?? '';
+      const { end, closed } = valueEnd(text, start, keyName, m.index);
       if (!closed) return out + text.slice(last, start) + REDACTED;
       if (end <= start) { if (m[0].length === 0) re.lastIndex++; continue; }
       out += text.slice(last, start) + REDACTED;

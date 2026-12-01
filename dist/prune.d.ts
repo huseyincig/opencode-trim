@@ -29,6 +29,7 @@ export interface ReduceDirective {
 export interface PruneResult {
     pruned: number;
     removedChars: number;
+    removedResultChars?: number;
     replayedChars?: number;
     reason: 'pruned' | 'cache-deferred' | 'below-pressure' | 'no-safe-target' | 'disabled';
     plannedIds: string[];
@@ -95,7 +96,7 @@ export declare function isLiveDiskOutput(name: unknown, input?: any): boolean;
 export declare function protectedShell(cmd: unknown): boolean;
 /** Default number of lines a read returns when no limit/endLine is given. */
 export declare const READ_DEFAULT_LINES = 2000;
-/** True when any metadata holder on part/result/state/message is mesh-protected (with provenance check when ledger exists). */
+/** True when part, its nested holders (result/state/payload), or parent message carry strict ledger-verified mesh protection. */
 export declare function isTrimMeshProtected(part: any, msg: any, sessionID?: string): boolean;
 /** Called with an outgoing-only draft. plannedDrops contains stable per-session result keys. */
 export declare function pruneContext(event: any, options: any, settings?: any): PruneResult;

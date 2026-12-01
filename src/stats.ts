@@ -4,7 +4,7 @@ import { SNAPSHOT_VERSION } from './stats-rpc.ts';
 // no project path, command, query, text, model name or summary. Unknown values are null; measured zero is 0.
 const MAX_SESSION_ID = 512;
 const SOURCES = new Set(['event-model', 'model-catalog', 'config', 'unavailable']);
-const PRUNE_REASONS = new Set(['pruned', 'cache-deferred', 'below-pressure', 'no-safe-target', 'disabled']);
+const PRUNE_REASONS = new Set(['pruned', 'cache-deferred', 'below-pressure', 'no-safe-target', 'disabled', 'subagent-protected']);
 const COMPACTION_REASONS = new Set(['auto', 'manual']);
 
 const sidOf = (v: unknown): string | null => (typeof v === 'string' && v && v.length <= MAX_SESSION_ID ? v : null);
@@ -109,7 +109,8 @@ export function createTrimStats({
     let cachePolicy = null;
     if (o.pruning === false) cachePolicy = 'off';
     else if (s && p.calls > 0) {
-      cachePolicy = (s.cache.reason === 'cache-deferred' || s.cache.allowNewDrops === false) ? 'deferred'
+      cachePolicy = s.cache.reason === 'subagent-protected' ? 'stable'
+        : (s.cache.reason === 'cache-deferred' || s.cache.allowNewDrops === false) ? 'deferred'
         : s.cache.allowNewDrops === true ? 'bust' : 'stable';
     }
     const bothTokens = k && k.beforeTokens !== null && k.afterTokens !== null;

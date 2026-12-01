@@ -12,7 +12,7 @@ import { TRIM_STATS_RPC } from "./stats-rpc.js";
 import { createShellObserver } from "./shell-observer.js";
 import { ContextCache } from "./cache.js";
 import { discoverModelLimits, ensureModelLimit, estimateRequest, resetModelLookupAttempts, sumPrunedMsgChars } from "./pressure.js";
-import { registerMeshPeer, wasMeshBounded, forgetMeshSession, MESH_METADATA_KEY } from "./bridge.js";
+import { registerMeshPeer, stampMeshMetadata, wasMeshBounded, forgetMeshSession } from '../mesh/public.js';
 const SHELL_TOOLS = new Set(['shell', 'bash']);
 const LIST_TOOLS = new Set(['grep', 'glob', 'ls', 'list', 'find']);
 const EDIT_TOOLS = new Set(['edit', 'write', 'apply_patch']);
@@ -41,6 +41,8 @@ export function compactReadEnvelope(text, directory) {
     if (!m)
         return text;
     const absPath = normalizePath(m[1]);
+    if (!isAbsolute(absPath))
+        return text;
     const rel = relativePath(directory, absPath).replace(/\\/g, '/');
     if (!rel || rel.startsWith('..') || isAbsolute(rel))
         return text;
@@ -366,11 +368,11 @@ function assignResult(event, next) {
         return false;
     }
 }
-function isEventMeshBounded(event) {
+function isEventMeshBounded(event, sid) {
+    if (typeof sid !== 'string' || !sid)
+        return false;
     for (const h of [event?.result, event, event?.result?.output]) {
-        if (wasMeshBounded(h))
-            return true;
-        if (obj(h?.metadata) && wasMeshBounded({ metadata: h.metadata }))
+        if (obj(h) && wasMeshBounded(h, sid))
             return true;
     }
     return false;
@@ -476,7 +478,7 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
         }
         catch { /* observer only */ }
     };
-    if (!isRead && (isEventMeshBounded(event) || isEventMeshProtected(event, sid))) {
+    if (!isRead && (isEventMeshBounded(event, sid) || isEventMeshProtected(event, sid))) {
         report(false, 0);
         return false;
     }
@@ -558,6 +560,7 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
     let dedupeSafe = false;
     let dedupeKey = '';
     let usedDedupeStub = false;
+    let usedVirtStub = false;
     if (!isRead && ring && sid && event?.codemode !== true && (!shell || code === undefined || code === 0) && !primaryNoticePresent && primaryRaw !== null && primaryFinal !== null) {
         const strippedRaw = primaryRaw.includes('\x1b') ? stripAnsi(primaryRaw) : primaryRaw;
         const strippedFinal = primaryFinal === primaryRaw ? strippedRaw : (primaryFinal.includes('\x1b') ? stripAnsi(primaryFinal) : primaryFinal);
@@ -611,6 +614,7 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
                     firstNext = stub;
                     changed = true;
                     saved += extraSaved;
+                    usedVirtStub = true;
                 }
             }
         }
@@ -624,26 +628,28 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
     }
     const output = result.output;
     const baseMeta = obj(result.metadata) ? result.metadata : {};
+    const hasConcreteSid = typeof sid === 'string' && sid.length > 0 && sid !== 'global';
     const patch = {
         content: nextContent,
         ...(isRead
             ? (obj(result.metadata) ? { metadata: baseMeta } : {})
-            : {
-                metadata: {
-                    ...baseMeta,
-                    [MESH_METADATA_KEY]: {
-                        ...(obj(baseMeta[MESH_METADATA_KEY]) ? baseMeta[MESH_METADATA_KEY] : { v: 2, owner: 'opencode-trim', kind: 'tool-output' }),
+            : hasConcreteSid
+                ? {
+                    metadata: stampMeshMetadata(sid, {
+                        owner: 'opencode-trim',
+                        kind: 'tool-output',
                         boundedBy: 'opencode-trim',
-                    },
-                },
-            }),
+                        ...(typeof nextContent === 'string' ? { content: nextContent } : {}),
+                    }, baseMeta),
+                }
+                : (obj(result.metadata) ? { metadata: baseMeta } : {})),
     };
     if (firstOriginal !== null && obj(output) && typeof output.output === 'string' && output.output === firstOriginal) {
         patch.output = { ...output, output: firstNext };
     }
     const applied = assignResult(event, patch);
     if (applied && dedupeSafe && primaryFinal !== null) {
-        ring.record(sid, event.tool, dedupeKey, primaryFinal, usedDedupeStub);
+        ring.record(sid, event.tool, dedupeKey, primaryFinal, usedDedupeStub || usedVirtStub);
     }
     report(applied, applied ? saved : 0);
     return applied;
@@ -691,7 +697,7 @@ export async function setupTrim(ctx) {
     const dedupeRing = new ToolDedupeRing(opts.dedupeWindow, opts.minOutputChars);
     const workingState = new SessionWorkingState();
     const shellObserver = createShellObserver();
-    if (stats && opts.shell)
+    if (stats && opts.shell && opts.shellObserver)
         stats.setShellObserverProvider((sid) => shellObserver.snapshot(sid));
     const sessionPressure = new Map();
     const autoCompactState = new Map();
@@ -709,7 +715,7 @@ export async function setupTrim(ctx) {
         return false;
     };
     const isChildSession = async (sid, event, failClosed = true) => {
-        if (hasParentRef(event)) {
+        if (sid.startsWith('ses_aut_') || hasParentRef(event)) {
             sessionIsChild.delete(sid);
             if (sessionIsChild.size >= 256)
                 sessionIsChild.delete(sessionIsChild.keys().next().value);
@@ -754,7 +760,8 @@ export async function setupTrim(ctx) {
         if (input === undefined)
             return undefined;
         const read = obj(t.cache) && typeof t.cache.read === 'number' && Number.isFinite(t.cache.read) ? Math.max(0, t.cache.read) : 0;
-        const total = input + read;
+        const write = obj(t.cache) && typeof t.cache.write === 'number' && Number.isFinite(t.cache.write) ? Math.max(0, t.cache.write) : 0;
+        const total = input + read + write;
         return total > 0 ? total : undefined;
     };
     const rememberNative = (sid, id, tokens, modelKey, seeded = false) => {
@@ -882,6 +889,7 @@ export async function setupTrim(ctx) {
                     sessionPressure.delete(sessionPressure.keys().next().value);
                 sessionPressure.set(sid, pressure.ratio);
             }
+            let subagentReplayOnly = false;
             if (sid && kind === 'context' && opts.pruneSubagents !== 'always') {
                 const child = await isChildSession(sid, event, true);
                 if (disposed)
@@ -890,24 +898,29 @@ export async function setupTrim(ctx) {
                     const ratio = typeof pressure.ratio === 'number' && Number.isFinite(pressure.ratio) ? pressure.ratio : 0;
                     const allowEmergency = opts.pruneSubagents === 'emergency' && ratio >= opts.pressureCriticalRatio;
                     if (!allowEmergency) {
-                        observe((s) => {
-                            contextStats(event, pressure);
-                            s.recordPrune({ sessionID: sid, pruned: 0, removedChars: 0, reason: 'subagent-protected', allowNewDrops: false });
-                        });
-                        return;
+                        if (cache.hasPlannedDrops(sid, kind)) {
+                            subagentReplayOnly = true;
+                        }
+                        else {
+                            observe((s) => {
+                                contextStats(event, pressure);
+                                s.recordPrune({ sessionID: sid, pruned: 0, removedChars: 0, reason: 'subagent-protected', allowNewDrops: false });
+                            });
+                            return;
+                        }
                     }
                 }
             }
             const gate = cache.begin(event, opts, pressure, kind);
             const pendingDirectives = sid && kind === 'context' ? reduceQueue.get(sid) : undefined;
-            const forceApplyNow = !!pendingDirectives?.some((d) => d.applyNow === true);
-            const effectiveGate = forceApplyNow ? { ...gate, allowNewDrops: true } : gate;
+            const forceApplyNow = !subagentReplayOnly && !!pendingDirectives?.some((d) => d.applyNow === true);
+            const effectiveGate = subagentReplayOnly ? { ...gate, allowNewDrops: false } : (forceApplyNow ? { ...gate, allowNewDrops: true } : gate);
             const result = pruneContext(event, opts, { pressure, ...effectiveGate, directory: localDir, ...(sid ? { workingState: workingState.snapshot(sid) } : {}), ...(pendingDirectives?.length ? { reduceDirectives: pendingDirectives } : {}), ...(activeVault ? { vault: activeVault } : {}) });
             if (sid && result.consumedDirectives)
                 reduceQueue.delete(sid);
             if (sid && result.pruned > 0)
                 dedupeRing.reset(sid);
-            gate.finish(result.plannedIds, { deferred: result.warmCacheDeferred === true, removedChars: result.removedChars });
+            gate.finish(result.plannedIds, { deferred: result.warmCacheDeferred === true, removedChars: result.removedChars, removedResultChars: result.removedResultChars });
             const postNativeInfo = nat && nat.seeded && typeof result.replayedChars === 'number' && result.replayedChars > 0
                 ? { ...nativeInfo, baselineChars: result.replayedChars }
                 : nativeInfo;
@@ -1012,7 +1025,7 @@ export async function setupTrim(ctx) {
     registrations.push({
         dispose: registerMeshPeer({
             id: 'opencode-trim',
-            directory: localDir,
+            directory: ctx?.location?.directory,
             capabilities: ['context.prune'],
             onSessionForget: resetSessionState,
         }),
@@ -1063,7 +1076,7 @@ export async function setupTrim(ctx) {
                     if (disposed || foreignEvent(event))
                         return;
                     const sessionID = toolSessionOf(event);
-                    if (opts.shell && SHELL_TOOLS.has(event?.tool)) {
+                    if (opts.shell && opts.shellObserver && SHELL_TOOLS.has(event?.tool)) {
                         const errMsg = event?.status === 'error' ? (event?.error?.message ?? String(event?.error ?? '')) : undefined;
                         shellObserver.observeEnd({
                             location: localDir,
@@ -1225,7 +1238,7 @@ export async function setupTrim(ctx) {
             rpcReg = null;
         }
     }
-    if (stats || opts.pruning) {
+    if (stats || opts.pruning || opts.shell || opts.toolFiltering) {
         // One event pump: compaction lifecycle (stats + autoCompact guard) and step.ended (real provider token counts).
         try {
             if (typeof ctx?.event?.subscribe === 'function') {
@@ -1262,7 +1275,7 @@ export async function setupTrim(ctx) {
                             }
                             if (e?.type === 'session.deleted') {
                                 if (typeof sid === 'string' && sid) {
-                                    forgetMeshSession(sid);
+                                    forgetMeshSession(sid, ctx?.location?.directory);
                                     resetSessionState(sid);
                                 }
                                 continue;

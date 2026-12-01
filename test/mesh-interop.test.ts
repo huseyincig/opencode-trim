@@ -1,20 +1,41 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, symlinkSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseOptions } from '../src/config.ts';
 import { ContextCache } from '../src/cache.ts';
-import { PRUNED, pruneContext } from '../src/prune.ts';
+import { PRUNED, isTrimMeshProtected, pruneContext } from '../src/prune.ts';
 import { processToolEvent, setupTrim } from '../src/plugin.ts';
 import {
-  getMeshPeers,
-  stampMeshMetadata,
+  BRIDGE_REVISION,
+  LEGACY_COORDINATION_SYMBOL,
+  LEGACY_HANDOFF_STATE_SYMBOL,
+  MAX_BOUNDED_SESSIONS,
+  MESH_SYMBOL,
+  MESH_METADATA_KEY,
   acquireSessionLease,
+  clearActiveMeshHandoff,
+  getActiveMeshHandoff,
+  getLatestMeshIntervention,
+  getMeshPeers,
   isSessionWaitingOnUser,
+  meshContentDigest,
+  recordMeshIntervention,
+  registerMeshPeer,
+  setActiveMeshHandoff,
+  stampMeshMetadata,
   wasMeshBounded,
-  resetMeshStateForTests,
-} from '../src/bridge.ts';
+} from '../mesh/public.js';
+
+function resetMeshStateForTests(): void {
+  const g = globalThis as Record<symbol, unknown>;
+  delete g[MESH_SYMBOL];
+  delete g[Symbol.for('opencode.mesh.v2.isolated')];
+  delete g[LEGACY_COORDINATION_SYMBOL];
+  delete g[LEGACY_HANDOFF_STATE_SYMBOL];
+}
 
 const opts = parseOptions({
   keepRecentToolResults: 1,
@@ -206,31 +227,77 @@ test('RED 1.3: forged provenance token in an active session is rejected while va
   assert.equal(messages[3].content[0].result.value, PRUNED, 'forged token in active session is pruned');
 });
 
-test('RED 1.4: processToolEvent honors multi-holder wasMeshBounded, reports to sink, and stamps boundedBy on compression', () => {
+test('RED 1.4: processToolEvent enforces provenance+content-verified wasMeshBounded, reports to sink, and stamps content-bound boundedBy on compression', () => {
   resetMeshStateForTests();
   const noisy = Array.from({ length: 120 }, (_, i) => `npm notice chatter ${i}`).join('\n') + '\nadded 3 packages in 1s';
-  let sinkCalls = [];
-  const boundedOnEvent = {
+  const sinkCalls: any[] = [];
+  const peerBoundedMeta = stampMeshMetadata('s-bound', {
+    owner: 'peer-bound',
+    kind: 'tool-output',
+    boundedBy: 'peer-bound',
+    content: noisy,
+  });
+  const boundedOnResult = {
     status: 'completed',
+    sessionID: 's-bound',
     tool: 'shell',
     input: { command: 'npm install' },
-    metadata: { 'opencode-mesh': { v: 2, owner: 'opencode-hi', kind: 'tool', token: 't1', boundedBy: 'opencode-hi' } },
-    result: { content: noisy },
+    result: { content: noisy, metadata: peerBoundedMeta },
   };
-  assert.equal(processToolEvent(boundedOnEvent, parseOptions(), (info) => sinkCalls.push(info)), false);
+  assert.equal(processToolEvent(boundedOnResult, parseOptions(), (info) => sinkCalls.push(info)), false);
   assert.equal(sinkCalls.length, 1);
   assert.deepEqual(sinkCalls[0], { kind: 'shell', changed: false, savedChars: 0 });
 
-  const fresh = {
+  // Forged tokenless/unregistered boundedBy must fail closed and still compress
+  const forgedBounded = {
     status: 'completed',
+    sessionID: 's-bound',
+    tool: 'shell',
+    input: { command: 'npm install' },
+    metadata: { [MESH_METADATA_KEY]: { v: 2, owner: 'peer-bound', kind: 'tool-output', token: 'forged-t1', boundedBy: 'peer-bound' } },
+    result: { content: noisy },
+  };
+  assert.equal(processToolEvent(forgedBounded, parseOptions()), true, 'forged boundedBy must fail closed and allow compression');
+
+  // Content-tampered boundedBy must fail closed (M02) and still compress
+  const tamperedBounded = {
+    status: 'completed',
+    sessionID: 's-bound',
+    tool: 'shell',
+    input: { command: 'npm install' },
+    result: { content: noisy + '\ntampered-line', metadata: peerBoundedMeta },
+  };
+  assert.equal(processToolEvent(tamperedBounded, parseOptions()), true, 'content-tampered boundedBy must fail closed (M02)');
+
+  // Fresh compression stamps a ledger-verified, content-bound token (M01 + M02)
+  const fresh: any = {
+    status: 'completed',
+    sessionID: 's-fresh',
     tool: 'shell',
     input: { command: 'npm install' },
     result: { content: noisy, metadata: { keep: 1 } },
   };
   assert.equal(processToolEvent(fresh, parseOptions()), true);
   assert.equal(fresh.result.metadata.keep, 1);
-  assert.equal(wasMeshBounded(fresh.result), true);
-  assert.equal(fresh.result.metadata['opencode-mesh'].boundedBy, 'opencode-trim');
+  assert.equal(wasMeshBounded(fresh.result, 's-fresh'), true);
+  assert.equal(fresh.result.metadata[MESH_METADATA_KEY].boundedBy, 'opencode-trim');
+  assert.equal(fresh.result.metadata[MESH_METADATA_KEY].contentDigest, meshContentDigest(fresh.result));
+  assert.equal(wasMeshBounded(fresh.result, 's-other'), false, 'wrong sessionID must fail closed');
+  // Tampering content after trim compression invalidates content-bound verification (M02)
+  const mutated = { ...fresh.result, content: String(fresh.result.content) + '\nmutated' };
+  assert.equal(wasMeshBounded(mutated, 's-fresh'), false, 'tampered post-trim content must fail closed (M02)');
+
+  // Array-content shell results also stamp a valid ledger-verified boundedBy token
+  const freshArr: any = {
+    status: 'completed',
+    sessionID: 's-fresh-arr',
+    tool: 'shell',
+    input: { command: 'npm install' },
+    result: { content: [{ type: 'text', text: noisy }] },
+  };
+  assert.equal(processToolEvent(freshArr, parseOptions()), true);
+  assert.equal(wasMeshBounded(freshArr.result, 's-fresh-arr'), true);
+  assert.equal(freshArr.result.metadata[MESH_METADATA_KEY].boundedBy, 'opencode-trim');
 });
 
 test('RED 2.1: ContextCache toolChars excludes mesh-protected tool results from absolute budget', () => {
@@ -388,4 +455,185 @@ test('RED 2.5: hi_*, lazy_skill_*, and trim_* tools are never pruned even when a
   assert.equal(messages[1].content[0].result.value, 'h'.repeat(1500));
   assert.equal(messages[3].content[0].result.value, 'l'.repeat(1500));
   assert.equal(messages[5].content[0].result.value, 'e'.repeat(1500));
+});
+
+test('M07 + M01 + M02: isTrimMeshProtected uses strict isVerifiedMeshProtectedPart (rejects unverified flags, missing/global session, expired TTL, tampered content)', () => {
+  resetMeshStateForTests();
+  const sid = 's-m07-strict';
+
+  // 1. Unverified bare legacy flags without ledger provenance MUST fail closed
+  const legacyFlags = [
+    { type: 'tool-result', id: 'c1', metadata: { 'opencode-guardian': true }, result: { type: 'text', value: 'a'.repeat(1500) } },
+    { type: 'tool-result', id: 'c2', metadata: { 'opencode-smart-questions': true }, result: { type: 'text', value: 'b'.repeat(1500) } },
+    { type: 'tool-result', id: 'c3', metadata: { hiOutput: { protected: true } }, result: { type: 'text', value: 'c'.repeat(1500) } },
+  ];
+  for (const part of legacyFlags) {
+    assert.equal(isTrimMeshProtected(part, {}, sid), false, 'bare legacy owner flag must fail closed');
+  }
+
+  // 2. Empty or "global" sessionID MUST fail closed even with a valid ledger token
+  const contentText = 'protected body ' + 'p'.repeat(1500);
+  const contentBoundMeta = stampMeshMetadata(sid, {
+    owner: 'peer-policy',
+    kind: 'remediation',
+    protected: true,
+    content: contentText,
+  });
+  const intactPart = { type: 'text', text: contentText, metadata: contentBoundMeta };
+  assert.equal(isTrimMeshProtected(intactPart, {}, ''), false, 'empty sessionID must fail closed');
+  assert.equal(isTrimMeshProtected(intactPart, {}, 'global'), false, 'global sessionID must fail closed');
+  assert.equal(isTrimMeshProtected(intactPart, {}, sid), true, 'valid content-bound token must protect intact part');
+
+  // 3. M02 content binding: tampering part text invalidates protection
+  const tamperedPart = { type: 'text', text: contentText + ' tampered', metadata: contentBoundMeta };
+  assert.equal(isTrimMeshProtected(tamperedPart, {}, sid), false, 'content-tampered part must fail closed (M02)');
+
+  // 4. M01 TTL: expired provenance token fails closed
+  const ttlMeta = stampMeshMetadata(sid, {
+    owner: 'peer-policy',
+    kind: 'remediation',
+    protected: true,
+    ttlMs: 1_000,
+  });
+  const ttlPart = { type: 'tool-result', id: 'c-ttl', metadata: ttlMeta, result: { type: 'text', value: 'x'.repeat(1500) } };
+  assert.equal(isTrimMeshProtected(ttlPart, {}, sid), true);
+  // Expire the ledger record to simulate elapsed TTL without sleeping
+  const ledger = (globalThis as any)[MESH_SYMBOL]?.provenanceBySession?.get(sid);
+  const tok = (ttlMeta[MESH_METADATA_KEY] as any).token;
+  const rec = ledger?.get(tok);
+  assert.ok(rec, 'ledger record should exist');
+  rec.expiresAt = Date.now() - 1;
+  assert.equal(isTrimMeshProtected(ttlPart, {}, sid), false, 'expired provenance token must fail closed (M01)');
+
+  // 5. End-to-end pruneContext prunes unverified legacy flag parts
+  const msgs = [
+    { id: 'a1', role: 'assistant', content: [{ type: 'tool-call', id: 'c-leg', name: 'read', input: { path: 'x.txt' } }] },
+    { id: 't1', role: 'tool', content: [{ type: 'tool-result', id: 'c-leg', metadata: { 'opencode-guardian': true }, result: { type: 'text', value: 'u'.repeat(1500) } }] },
+    ...fillerTail(),
+  ];
+  pruneContext({ sessionID: sid, messages: msgs }, opts, { pressure: { ratio: 0.95, usableTokens: 15000 }, allowNewDrops: true });
+  assert.equal(msgs[1].content[0].result.value, PRUNED, 'unverified legacy flag must not block pruning');
+});
+
+test('M06: session.deleted calls forgetMeshSession(sessionID, ctx.location?.directory) without wiping other project directories', async () => {
+  resetMeshStateForTests();
+  const root = mkdtempSync(join(tmpdir(), 'trim-m06-'));
+  const dirA = join(root, 'proj-a');
+  const dirB = join(root, 'proj-b');
+  mkdirSync(dirA, { recursive: true });
+  mkdirSync(dirB, { recursive: true });
+
+  try {
+    const forgottenA: string[] = [];
+    const forgottenB: string[] = [];
+    const disposePeerA = registerMeshPeer({
+      id: 'peer-a',
+      directory: dirA,
+      capabilities: ['policy.gate'],
+      onSessionForget: (sid) => forgottenA.push(sid),
+    });
+    const disposePeerB = registerMeshPeer({
+      id: 'peer-b',
+      directory: dirB,
+      capabilities: ['policy.gate'],
+      onSessionForget: (sid) => forgottenB.push(sid),
+    });
+
+    let emitEvent: ((ev: any) => void) | undefined;
+    const ctx = {
+      location: { directory: dirA },
+      options: { tui: { enabled: false }, memory: { enabled: false } },
+      tool: { hook: async () => ({ dispose() {} }) },
+      session: { hook: async () => ({ dispose() {} }) },
+      event: {
+        subscribe: async ({ signal }: any) => (async function* () {
+          while (!signal.aborted) {
+            const ev = await new Promise((r) => { emitEvent = r; });
+            if (!ev) break;
+            yield ev;
+          }
+        })(),
+      },
+    };
+    const disposeTrim = await setupTrim(ctx);
+
+    recordMeshIntervention({
+      sessionID: 's-m06',
+      directory: dirB,
+      owner: 'peer-b',
+      kind: 'preflight-blocked',
+      ruleIds: ['r1'],
+      deterministic: true,
+      active: true,
+      updatedAt: Date.now(),
+    });
+
+    emitEvent?.({ type: 'session.deleted', location: { directory: dirA }, data: { sessionID: 's-m06' } });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(forgottenA, ['s-m06'], 'same-directory peer must receive onSessionForget');
+    assert.deepEqual(forgottenB, [], 'other-directory peer must NOT receive onSessionForget (M06)');
+    assert.ok(getLatestMeshIntervention('s-m06', dirB), 'other-directory intervention must survive M06 scoped forget');
+
+    emitEvent?.(null);
+    await disposeTrim();
+    disposePeerA();
+    disposePeerB();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Canonical ./mesh manifest integrity (17 SHA-256 digests, no bridge.ts fork) and M03/M04 fail-closed handoff capacity & tombstones', () => {
+  resetMeshStateForTests();
+  assert.equal(BRIDGE_REVISION, '2.3.2');
+  assert.equal(existsSync(new URL('../src/bridge.ts', import.meta.url)), false, 'forked src/bridge.ts must be removed');
+
+  const manifestUrl = new URL('../mesh/mesh-manifest.json', import.meta.url);
+  const manifest = JSON.parse(readFileSync(manifestUrl, 'utf8'));
+  assert.equal(manifest.protocol, 'hi-mesh');
+  assert.equal(manifest.wireMajor, 2);
+  assert.equal(manifest.bridgeRevision, '2.3.2');
+  const entries = Object.entries(manifest.files as Record<string, string>);
+  assert.equal(entries.length, 17);
+  for (const [rel, expected] of entries) {
+    const fileUrl = new URL(`../mesh/${rel.replace(/^dist\/mesh\//, '')}`, import.meta.url);
+    const actual = createHash('sha256').update(readFileSync(fileUrl)).digest('hex');
+    assert.equal(actual, expected, `SHA-256 mismatch for ${rel}`);
+  }
+
+  // M03: setActiveMeshHandoff is fail-closed at MAX_BOUNDED_SESSIONS (never evicts live handoff)
+  for (let i = 0; i < MAX_BOUNDED_SESSIONS; i++) {
+    const ok = setActiveMeshHandoff(`s-ho-${i}`, {
+      version: 'v1',
+      source: 'peer-policy',
+      action: 'question_required',
+      kind: 'clarification',
+      autoSelect: 'forbidden',
+      handoffId: `ho-${i}`,
+    });
+    assert.equal(ok, true);
+  }
+  const overflow = setActiveMeshHandoff('s-ho-overflow', {
+    version: 'v1',
+    source: 'peer-policy',
+    action: 'question_required',
+    kind: 'clarification',
+    autoSelect: 'forbidden',
+    handoffId: 'ho-overflow',
+  });
+  assert.equal(overflow, false, 'M03: 513th live handoff must fail closed');
+  assert.equal(getActiveMeshHandoff('s-ho-0')?.handoffId, 'ho-0', 'M03: existing live handoff must not be evicted');
+
+  // M04: clearActiveMeshHandoff tombstones the cleared handoffId
+  clearActiveMeshHandoff('s-ho-0');
+  const replayCleared = setActiveMeshHandoff('s-ho-0', {
+    version: 'v1',
+    source: 'peer-policy',
+    action: 'question_required',
+    kind: 'clarification',
+    autoSelect: 'forbidden',
+    handoffId: 'ho-0',
+  });
+  assert.equal(replayCleared, false, 'M04: cleared handoffId must be tombstoned against replay');
 });

@@ -10,7 +10,7 @@ const NOISE = [
   /^#\d+\s+CACHED\s*$/,
   /^\s*--->\s+(?:Running in|Using cache)\b/,
   /^Removing intermediate container\b/,
-  /^\s*[\[=>\s.-]{6,}\]?\s+[\d.]+\s*[kMG]?B\/[\d.]+\s*[kMG]?B\s*$/,
+  /^[ \t]{0,32}\[?[=>.-]{6,64}\]?[ \t]{1,16}[\d.]{1,12}[ \t]?[kMG]?B\/[\d.]{1,12}[ \t]?[kMG]?B[ \t]*$/,
 ];
 export function match(ctx: any): boolean { return ctx.program === "docker" || ctx.program === "docker-compose" || ctx.program === "podman"; }
 function finish(text: string, kept: string[], dropped: number, tool: string, ctx: any): string {

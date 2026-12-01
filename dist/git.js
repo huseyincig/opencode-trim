@@ -32,6 +32,10 @@ export function skipPrefixWords(words, start = 0) {
     let i = start;
     while (i < words.length) {
         const w = String(words[i]);
+        if (w === "(" || w === "{" || w === "!") {
+            i++;
+            continue;
+        }
         if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
             i++;
             continue;
@@ -161,7 +165,7 @@ export function inspectGit(command) {
     if (segments.length > MAX_SEGMENTS)
         result.overflow = true;
     for (const segment of segments.slice(0, MAX_SEGMENTS)) {
-        const all = shellWords(segment);
+        const all = shellWords(segment).map((w) => w.replace(/^[({]+/, "").replace(/[)}]+$/, "")).filter(Boolean);
         if (all.length > MAX_WORDS)
             result.overflow = true;
         const words = all.slice(0, MAX_WORDS);

@@ -54,6 +54,8 @@ function normDir(v) {
   return s || "/";
 }
 function isRpcUnavailable(err) {
+  const errType = typeof err?.type === "string" ? err.type.toLowerCase() : "";
+  if (errType === "rpc.unavailable" || errType.includes("unavailable")) return true;
   const msg = String(err?.message ?? err?.code ?? err ?? "").toLowerCase();
   return msg.includes("rpc.unavailable") || msg.includes("unavailable") || msg.includes("404") || msg.includes("not found");
 }
@@ -916,11 +918,11 @@ export default Plugin.define({
       let snap = capturedState.snapshot;
       if (targetSessionID) {
         try {
-          const fresh = await rpc.snapshot({
+          const fresh = await withTimeout(rpc.snapshot({
             sessionID: targetSessionID
           }, context.location ? {
             location: context.location
-          } : undefined);
+          } : undefined));
           if (fresh && (!fresh.sessionID || fresh.sessionID === targetSessionID)) snap = fresh;
         } catch {}
       }

@@ -98,6 +98,8 @@ export function tokenizeCommand(command: unknown): string[] {
   for (const piece of raw.slice(0, 64)) {
     const word = piece.replace(/^["']|["']$/g, "");
     if (!word) continue;
+    // Keep VAR=... env assignments intact so path values (WORKDIR=/app/ls) never become fake program tokens.
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) { out.push(word); continue; }
     // Normalize Windows executable paths only; leave other backslashes (escapes in args) intact.
     const winPath = /^(?:[A-Za-z]:\\|\\\\)/.test(word) || /\\[^\\/]*\.(?:exe|cmd|bat)$/i.test(word);
     out.push(((winPath ? word.replace(/\\/g, "/") : word).split("/").at(-1) ?? "").replace(/\.(?:exe|cmd)$/i, ""));
@@ -133,7 +135,7 @@ export function resolveProgram(tokens: readonly string[]): string {
     const word = String(tokens[i]).toLowerCase();
     if (word === "python" || word === "python3" || word === "py") {
       if (tokens[i + 1] === "-m" && tokens[i + 2]) return tokens[i + 2].toLowerCase();
-      continue;
+      return word;
     }
     if (word === "go" && tokens[i + 1] === "test") return "go";
     if (LAUNCHER_VALUE_OPTS[word]) {
@@ -476,10 +478,9 @@ function looksConfigOrTable(s: string): boolean {
     if (rows.length >= 8) break;
   }
   if (rows.length < 2) return false;
-  // YAML document start or directive.
-  if (/^(?:---(?:\s.*)?|%YAML\b.*)$/.test(rows[0])) return true;
-  // TOML / INI: a lone [section] header followed by key = value, or 3+ leading key = value rows.
+  // Skip leading comment rows before checking YAML document start / directive or TOML section header.
   const first = rows.findIndex(r => !/^\s*[#;]/.test(r));
+  if (first >= 0 && /^(?:---(?:\s.*)?|%YAML\b.*)$/.test(rows[first])) return true;
   if (first >= 0 && TOML_HEADER.test(rows[first]) && rows.slice(first + 1, first + 4).some(r => KEY_VALUE.test(r) || /^\s*[#;]/.test(r))) return true;
   if (rows.slice(0, 3).length === 3 && rows.slice(0, 3).every(r => KEY_VALUE.test(r) && !NOT_CONFIG.test(r))) return true;
   // YAML mapping/list: every inspected row is YAML-shaped with >= 3 distinct, non-diagnostic keys.
@@ -639,7 +640,7 @@ export function compressOutput({ command = "", text, exitCode, options, external
   // Avoid pathological CPU/memory use on multi-megabyte stdout floods.
   if (beforeChars > options.maxInputScanChars) return { text, changed: false, reason: "scan-limit" };
   if (isProtectedCommand(command)) return { text, changed: false, reason: "protected-command" };
-  const ansiStripped = (text.includes("\x1b") || text.includes("\x08")) ? normalizeTerminalText(text) : text;
+  const ansiStripped = (text.includes("\x1b") || text.includes("\x08") || text.includes("\r")) ? normalizeTerminalText(text) : text;
   if (looksStructured(ansiStripped) || ansiStripped.includes("\u0000") || /[\x01-\x07\x0b\x0c\x0e-\x1f\x7f]/.test(ansiStripped)) return { text, changed: false, reason: "structured" };
   const cacheKey = lruKey(command, exitCode, externalFailureNotice, options, text);
   if (cacheKey !== null) {

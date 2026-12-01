@@ -39,23 +39,22 @@ function atomsDisjoint(a, b, caseSensitive) {
     return false;
 }
 function isUnsafeGrepRegex(pattern, caseSensitive) {
-    // Reject backreferences, lookarounds, nested quantifiers, and quantified alternation/nested groups (ReDoS risk).
-    if (/\\[1-9]|\(\?[<!=]/.test(pattern) ||
-        /(?:\([^()\\]*(?:\\[\s\S][^()\\]*)*[+*?}|][^()\\]*\))\s*(?:[+*?]|{\d)/.test(pattern) ||
-        /\((?:[^()\\]|\\[\s\S])*\([^()]*\)(?:[^()\\]|\\[\s\S])*\)\s*(?:[+*?]|{\d)/.test(pattern)) {
+    // Reject backreferences and lookarounds unconditionally.
+    if (/\\[1-9]|\(\?[<!=]/.test(pattern))
         return true;
-    }
-    // Tokenize atoms outside character classes to catch adjacent overlapping quantifiers
-    // (e.g. `a+a+a+a+$`, `[a-z]+[a-z]+`, `a+b?a+`, `.*.*`) and excessive chained wildcards (`.*x.*y.*z!$`).
+    // Stack-based star-height (<= 1), alternation-under-quantifier, and adjacent overlapping quantifier analyzer.
+    // Catches arbitrary nesting depths (e.g. `(((a|a)))+$`, `(((a+)))+$`, `((a|a)(b?))+$`)
+    // and group-separated overlapping quantifier chains (e.g. `a+(a+)(a+)+$`).
     let prevQuantClass = null;
     let wildcardQuantifiers = 0;
     let optionalQuantifiers = 0;
-    let depth = 0;
+    const groupStack = [];
     let i = 0;
     while (i < pattern.length) {
         const ch = pattern[i];
         let atomClass = null;
         let isWildcardAtom = false;
+        let closedGroup = null;
         if (ch === '\\') {
             if (i + 1 >= pattern.length)
                 return true;
@@ -105,21 +104,37 @@ function isUnsafeGrepRegex(pattern, caseSensitive) {
             }
         }
         else if (ch === '(') {
-            depth++;
-            if (depth > 4)
+            if (groupStack.length >= 4)
                 return true;
+            groupStack.push({ hasQuant: false, hasAlt: false });
             i++;
             if (pattern[i] === '?' && pattern[i + 1] === ':')
                 i += 2;
-            prevQuantClass = null;
+            // Preserve prevQuantClass across `(` so `a+(a+)` cannot hide overlapping quantifiers behind group boundaries.
             continue;
         }
         else if (ch === ')') {
-            depth = Math.max(0, depth - 1);
+            if (groupStack.length === 0)
+                return true;
+            closedGroup = groupStack.pop();
+            if (groupStack.length > 0) {
+                const parent = groupStack[groupStack.length - 1];
+                if (closedGroup.hasQuant)
+                    parent.hasQuant = true;
+                if (closedGroup.hasAlt)
+                    parent.hasAlt = true;
+            }
             i++;
             atomClass = 'any';
         }
-        else if (ch === '|' || ch === '^' || ch === '$') {
+        else if (ch === '|') {
+            if (groupStack.length > 0)
+                groupStack[groupStack.length - 1].hasAlt = true;
+            prevQuantClass = null;
+            i++;
+            continue;
+        }
+        else if (ch === '^' || ch === '$') {
             prevQuantClass = null;
             i++;
             continue;
@@ -137,10 +152,12 @@ function isUnsafeGrepRegex(pattern, caseSensitive) {
         let quantified = false;
         let optionalOnly = false;
         let unboundedOrWide = false;
+        let hasRepetition = false;
         if (i < pattern.length) {
             const q = pattern[i];
             if (q === '+' || q === '*') {
                 quantified = true;
+                hasRepetition = true;
                 unboundedOrWide = true;
                 i++;
                 if (i < pattern.length && pattern[i] === '?')
@@ -148,6 +165,7 @@ function isUnsafeGrepRegex(pattern, caseSensitive) {
             }
             else if (q === '?') {
                 optionalOnly = true;
+                hasRepetition = true;
                 i++;
                 if (i < pattern.length && pattern[i] === '?')
                     i++;
@@ -161,6 +179,8 @@ function isUnsafeGrepRegex(pattern, caseSensitive) {
                     if (!Number.isFinite(min) || min > 100 || (Number.isFinite(max) && max > 100) || (Number.isFinite(max) && max < min)) {
                         return true;
                     }
+                    if (max > 1 || (hasComma && max !== min))
+                        hasRepetition = true;
                     if (hasComma && (max === Infinity || max > min)) {
                         if (min === 0 && max === 1) {
                             optionalOnly = true;
@@ -175,6 +195,13 @@ function isUnsafeGrepRegex(pattern, caseSensitive) {
                         i++;
                 }
             }
+        }
+        // Star-height > 1 or quantified alternation inside a group (at any nesting depth) -> reject.
+        if (closedGroup && hasRepetition && (closedGroup.hasQuant || closedGroup.hasAlt)) {
+            return true;
+        }
+        if (hasRepetition && groupStack.length > 0) {
+            groupStack[groupStack.length - 1].hasQuant = true;
         }
         if (optionalOnly) {
             optionalQuantifiers++;
@@ -192,11 +219,11 @@ function isUnsafeGrepRegex(pattern, caseSensitive) {
             }
             prevQuantClass = atomClass;
         }
-        else if (!optionalOnly) {
+        else if (!optionalOnly && !closedGroup) {
             prevQuantClass = null;
         }
     }
-    return false;
+    return groupStack.length > 0;
 }
 function compileSafeGrepRegex(pattern, caseSensitive) {
     if (typeof pattern !== 'string' || !pattern || pattern.length > 200 || isUnsafeGrepRegex(pattern, caseSensitive)) {
@@ -1012,16 +1039,19 @@ export function openMemoryStore({ dbPath, retentionDays = 90, maxResults, maxSni
                 const rawExcerpt = objRange
                     ? row.text.slice(objRange.start, objRange.end)
                     : row.text;
-                const clean = rawExcerpt
-                    .replace(/<\/?recent_work>/gi, '')
+                const sanitizeInline = (s, maxLen) => s
                     .replace(/[\x00-\x1f\x7f]/g, ' ')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
                     .replace(/\s+/g, ' ')
                     .trim()
-                    .slice(0, 220);
+                    .slice(0, maxLen);
+                const clean = sanitizeInline(rawExcerpt, 220);
                 if (!clean)
                     continue;
+                const safeSid = sanitizeInline(String(row.session_id ?? '?'), 96) || '?';
                 const date = new Date(row.created_at).toISOString().slice(0, 10);
-                const line = `- [${date}] session ${row.session_id ?? '?'}: ${clean}`;
+                const line = `- [${date}] session ${safeSid}: ${clean}`;
                 if (used + line.length + 1 > cap)
                     break;
                 lines.push(line);

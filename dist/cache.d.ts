@@ -9,16 +9,19 @@ export interface CacheGate {
     adaptiveTier?: 0 | 1 | 2;
     plannedDrops: Set<string>;
     plannedPreview?: Map<string, number>;
+    plannedSpanSummaries?: Map<string, string>;
     hydratedDrops?: Set<string>;
     finish: (ids: Iterable<string>, opts?: {
         deferred?: boolean;
         removedChars?: number;
+        removedResultChars?: number;
     }) => void;
 }
 export interface CacheSessionEntry {
     identity: string;
     plannedDrops: Set<string>;
     plannedPreview?: Map<string, number>;
+    plannedSpanSummaries?: Map<string, string>;
     hydratedDrops?: Set<string>;
     sizeMark?: number;
     lastRemovedChars?: number;
@@ -47,6 +50,7 @@ export declare class ContextCache {
     constructor();
     setPersistence(adapter: CachePersistence | null): void;
     requestFlush(sessionID: unknown): boolean;
+    hasPlannedDrops(sessionID: unknown, kind?: string): boolean;
     /** Record latest provider cache.read tokens from session.step.ended for warm/cold detection. */
     observeCacheRead(sessionID: unknown, cacheRead: unknown): void;
     begin(event: any, opts: any, pressure: any, kind?: string, now?: number): CacheGate;

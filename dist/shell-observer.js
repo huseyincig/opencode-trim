@@ -39,8 +39,16 @@ export function sanitizeCommandLabel(command) {
             if (!tok || tok === '--' || tok === '&&' || tok === '||' || tok === '|' || tok === ';')
                 break;
             if (tok.startsWith('-')) {
-                j += FLAG_WITH_VALUE.has(tok) ? 2 : 1;
-                continue;
+                if (FLAG_WITH_VALUE.has(tok)) {
+                    j += 2;
+                    continue;
+                }
+                if (tok.includes('=')) {
+                    j += 1;
+                    continue;
+                }
+                // Unknown flag may take a secret value (e.g. `--token <secret>`, `-H <header>`); stop extracting subcommands.
+                break;
             }
             // Never include paths, URLs, or key=value pairs in sanitized label
             if (tok.includes('/') || tok.includes('\\') || tok.includes('://') || tok.includes('='))

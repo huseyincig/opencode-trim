@@ -10,13 +10,15 @@ export interface CacheGate {
   adaptiveTier?: 0 | 1 | 2;
   plannedDrops: Set<string>;
   plannedPreview?: Map<string,number>;
+  plannedSpanSummaries?: Map<string,string>;
   hydratedDrops?: Set<string>;
-  finish: (ids: Iterable<string>, opts?: { deferred?: boolean; removedChars?: number }) => void;
+  finish: (ids: Iterable<string>, opts?: { deferred?: boolean; removedChars?: number; removedResultChars?: number }) => void;
 }
 export interface CacheSessionEntry {
   identity: string;
   plannedDrops: Set<string>;
   plannedPreview?: Map<string,number>;
+  plannedSpanSummaries?: Map<string,string>;
   hydratedDrops?: Set<string>;
   sizeMark?: number;
   lastRemovedChars?: number;
@@ -122,6 +124,11 @@ export class ContextCache {
     this.flushRequests.add(sessionID);
     return true;
   }
+  hasPlannedDrops(sessionID: unknown, kind: string = 'context'): boolean {
+    if(typeof sessionID!=='string'||!sessionID)return false;
+    const entry=this.sessions.get(`${kind}:${sessionID}`);
+    return !!(entry&&entry.plannedDrops.size>0);
+  }
   /** Record latest provider cache.read tokens from session.step.ended for warm/cold detection. */
   observeCacheRead(sessionID: unknown, cacheRead: unknown): void {
     if(typeof sessionID!=='string'||!sessionID)return;
@@ -210,14 +217,18 @@ export class ContextCache {
     if(allowNewDrops&&chars>budget*1.25)entry.sizeMark=chars;
     const persistence=this.#persistence;
     const plannedPreview=(entry.plannedPreview??=new Map<string,number>());
-    return {allowNewDrops,coldCache,warmCache,forceFlush,adaptiveTier,plannedDrops:entry.plannedDrops,plannedPreview,...(entry.hydratedDrops?{hydratedDrops:entry.hydratedDrops}:{}),
+    const plannedSpanSummaries=(entry.plannedSpanSummaries??=new Map<string,string>());
+    return {allowNewDrops,coldCache,warmCache,forceFlush,adaptiveTier,plannedDrops:entry.plannedDrops,plannedPreview,plannedSpanSummaries,...(entry.hydratedDrops?{hydratedDrops:entry.hydratedDrops}:{}),
       finish(ids, finishOpts){
         if(finishOpts?.deferred===true){
           if(crossedStartBand)entry.startBandAdmitted=prevStartBand??false;
           entry.sizeMark=prevSizeMark;
         }
-        if(typeof finishOpts?.removedChars==='number'&&Number.isFinite(finishOpts.removedChars)){
-          entry.lastRemovedChars=Math.max(0,finishOpts.removedChars);
+        const liveRemoved=typeof finishOpts?.removedResultChars==='number'&&Number.isFinite(finishOpts.removedResultChars)
+          ? finishOpts.removedResultChars
+          : (typeof finishOpts?.removedChars==='number'&&Number.isFinite(finishOpts.removedChars)?finishOpts.removedChars:undefined);
+        if(liveRemoved!==undefined){
+          entry.lastRemovedChars=Math.max(0,liveRemoved);
         }
         const newlyAdded: string[]=[];
         for(const id of ids){
@@ -227,8 +238,9 @@ export class ContextCache {
         // In-place eviction keeps the Set handed out by begin() valid.
         while(entry.plannedDrops.size>MAX_PLANNED)
           entry.plannedDrops.delete(entry.plannedDrops.values().next().value as string);
-        // Frozen preview counts live only as long as their planned drop.
+        // Frozen preview counts and span summaries live only as long as their planned drop.
         for(const id of plannedPreview.keys())if(!entry.plannedDrops.has(id))plannedPreview.delete(id);
+        for(const id of plannedSpanSummaries.keys())if(!entry.plannedDrops.has(id))plannedSpanSummaries.delete(id);
         if(kind==='context'&&newlyAdded.length>0&&typeof persistence?.save==='function'){
           try{persistence.save(sid,newlyAdded);}catch{/* best-effort persistence */}
         }

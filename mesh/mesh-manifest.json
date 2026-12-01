@@ -1,0 +1,25 @@
+{
+  "protocol": "hi-mesh",
+  "wireMajor": 2,
+  "bridgeRevision": "2.3.2",
+  "hostRange": "~2.4.0",
+  "files": {
+    "dist/mesh/constants.js": "b3b95e1c17c0f691d0d352562d35d794a3216d8a2d51db27449785f28bb92238",
+    "dist/mesh/handoff.js": "5a3377d51c2a511284b68c56a7499358f82bf75ba700936c074d997300bde48b",
+    "dist/mesh/internal.js": "59af91d28c18931316d6b7d316eff5460f2b75b11b4d1c92e7b73438e2a8dd1a",
+    "dist/mesh/intervention.js": "11269ec3be382ddd776a7639391612c46a0b6dc769578c9e55da51580576ec53",
+    "dist/mesh/lease.js": "e700f7f8721293c826975f7aae5e11443981970eb7b6b08c2a638190a72e2364",
+    "dist/mesh/metadata.js": "4646734cbcdd2979fcec7aeccd929b329af8f972d39d082a40edee51c99e2c49",
+    "dist/mesh/peer-services.js": "b916e7f68d7e8570ab966e382c52b6c03d76164ffa863150e2a4d2f754ab900f",
+    "dist/mesh/public.d.ts": "53a5e6cae4f532201097be222d8c3c489a19d9e4eaa54b33555b1520429504c3",
+    "dist/mesh/public.js": "18f2c29a67c1e548c9328f37f04f8539fd8f390f56e4e4bf41115f6616b6d72f",
+    "dist/mesh/registry.js": "7bc268f80c01be5b745edbf9a844ac70a5e3129d809d21d55b184daa4b215fa6",
+    "dist/mesh/rpc-definition.d.ts": "957cacfd39876eb1f9577bc08bcbf27207da2d3e49453870144a74cd7ef84f85",
+    "dist/mesh/rpc-definition.js": "fde1f2973e8e7de2bdc6dc1e5c138ac73edc57bd4877a348bac585216ac58695",
+    "dist/mesh/rpc.js": "9162559609d47e6947300a8475cf98d9e179612a41343f533f218e21371b4784",
+    "dist/mesh/session.js": "3cb1f3200cbaa744ce0607dc79a8c7de7e7718903c69326a8dd96618836c369f",
+    "dist/mesh/stamp.js": "a4e6ff715c4e633b6f0732390a706366f9c64a46d69680b5cfe7188420ce1567",
+    "dist/mesh/types.js": "8e609bb71c20b858c77f0e9f90bb1319db8477b13f9f965f1a1e18524bf50881",
+    "dist/mesh/verify.js": "c4d6da2c4e83b620f57887e78b2d6165e537e3c99dc026aba52f67f3c1b915f7"
+  }
+}

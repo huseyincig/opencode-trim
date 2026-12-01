@@ -576,7 +576,12 @@ export async function setupMemory(ctx, opts, hooks) {
                     event?.kind !== 'title' &&
                     event?.kind !== 'generate') {
                     let block = frozenRecentWork.get(sid);
-                    if (block === undefined) {
+                    if (block !== undefined) {
+                        // Promote active session to MRU so bursty child/automation sessions cannot evict a live root session.
+                        frozenRecentWork.delete(sid);
+                        frozenRecentWork.set(sid, block);
+                    }
+                    else {
                         // Exclude child sessions and unattended automation runs (ses_aut_*) from interactive <recent_work> injection.
                         let isChild = sid.startsWith('ses_aut_') || Boolean(event?.parentID || event?.parentId || event?.parent_id || event?.session?.parentID || event?.session?.parentId || event?.session?.parent_id);
                         if (!isChild && typeof ctx?.session?.get === 'function') {

@@ -80,7 +80,16 @@ test('tui disabled vs enabled: identical tool and context results', async () => 
   };
   const off = await run(false);
   const on = await run(true);
-  assert.deepEqual(on.e, off.e);
+  const stripToken = (ev: any) => {
+    const clone = structuredClone(ev);
+    const env = clone?.result?.metadata?.['opencode-mesh'];
+    if (env && typeof env.token === 'string') {
+      assert.match(env.token, /^[0-9a-f-]{36}$/i);
+      env.token = '<provenance-token>';
+    }
+    return clone;
+  };
+  assert.deepEqual(stripToken(on.e), stripToken(off.e));
   assert.deepEqual(on.messages, off.messages);
   assert.equal(on.messages[1].content[0].result.value, PRUNED);
 });

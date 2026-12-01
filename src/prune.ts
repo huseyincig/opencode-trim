@@ -9,7 +9,7 @@ import { types } from 'node:util';
 import { isProtectedCommand } from './filters.ts';
 import { splitSegments, shellWords, skipPrefixWords } from './families/util.ts';
 import { MAX_LINE, STACK as DIAG_STACK, SUMMARY as DIAG_SUMMARY, ANCHOR as DIAG_ANCHOR, CODE as DIAG_CODE, hasFailureText, parseExitCode } from './diagnostics.ts';
-import { isMeshProtectedPart, verifyMeshMetadata, MESH_SYMBOL, MESH_METADATA_KEY } from './bridge.ts';
+import { isVerifiedMeshProtectedPart } from '../mesh/public.js';
 import { getPrunedMsgChars, recordPrunedMsgChars } from './pressure.ts';
 import { redactSecrets } from './redact.ts';
 
@@ -53,6 +53,7 @@ export interface ReduceDirective {
 export interface PruneResult {
   pruned: number;
   removedChars: number;
+  removedResultChars?: number;
   replayedChars?: number;
   reason: 'pruned' | 'cache-deferred' | 'below-pressure' | 'no-safe-target' | 'disabled';
   plannedIds: string[];
@@ -430,8 +431,13 @@ function normalizeTargetPath(raw: unknown, baseDir?: string): string {
     return /^[A-Z]:\//.test(norm)?norm[0].toLowerCase()+norm.slice(1):norm;
   }
   if(trimmed.startsWith('/'))return posixPath.normalize(trimmed);
-  if(typeof baseDir==='string'&&baseDir&&isAbsolute(baseDir)){
-    return posixPath.resolve(baseDir.replace(/\\/g,'/'),trimmed.replace(/\\/g,'/'));
+  if(typeof baseDir==='string'&&baseDir){
+    const cleanBase=baseDir.replace(/\\/g,'/');
+    const cleanRaw=trimmed.replace(/\\/g,'/');
+    if(isAbsolute(baseDir))return posixPath.resolve(cleanBase,cleanRaw);
+    let joined=posixPath.normalize(posixPath.join(cleanBase,cleanRaw));
+    while(joined.startsWith('./'))joined=joined.slice(2);
+    return joined==='.'?'':joined;
   }
   let p=posixPath.normalize(trimmed.replace(/\\/g,'/'));
   while(p.startsWith('./'))p=p.slice(2);
@@ -522,12 +528,13 @@ export function extractShellWritePaths(command: unknown, baseDir?: string): stri
   const segments = splitSegments(command);
   if (!segments.length || segments.length > 8) return [];
   const found = new Set<string>();
-  const addTarget = (raw: string, dir?: string): void => {
+  const addTarget = (raw: string, dir: string | undefined | null): void => {
     if (found.size >= 32 || !isConcreteShellFileTarget(raw)) return;
-    const norm = normalizeTargetPath(raw, dir);
+    if (dir === null && !isAbsolute(raw) && !/^[a-z]:[\\/]/i.test(raw)) return;
+    const norm = normalizeTargetPath(raw, dir ?? undefined);
     if (norm && norm !== '/dev/null') found.add(norm);
   };
-  let curDir = baseDir;
+  let curDir: string | undefined | null = baseDir;
   for (const rawSeg of segments) {
     const seg = rawSeg.trim();
     if (!seg) continue;
@@ -536,12 +543,16 @@ export function extractShellWritePaths(command: unknown, baseDir?: string): stri
     let idx = skipPrefixWords(words);
     if (idx >= words.length) continue;
     let prog = gitBase(words[idx]);
-    // Track chained `cd <dir>` within the same shell invocation.
+    // Track chained `cd <dir>` within the same shell invocation; fail closed (curDir=null) on dynamic/bare cd.
     if (prog === 'cd') {
-      const dirArg = words[idx + 1];
-      if (dirArg && isConcreteShellFileTarget(dirArg)) {
-        const nextDir = normalizeTargetPath(dirArg, curDir);
-        if (nextDir) curDir = nextDir;
+      const dirArg = words[idx + 1]?.trim();
+      if (!dirArg || dirArg === '-' || dirArg.startsWith('~') || dirArg.startsWith('-') || dirArg.length > KEY_MAX || /[*?[\]$`<>|\r\n\x00]/.test(dirArg)) {
+        curDir = null;
+      } else if (curDir === null && !isAbsolute(dirArg) && !/^[a-z]:[\\/]/i.test(dirArg)) {
+        curDir = null;
+      } else {
+        const nextDir: string = dirArg === '.' ? (curDir ?? '.') : normalizeTargetPath(dirArg, curDir ?? undefined);
+        curDir = nextDir || null;
       }
       continue;
     }
@@ -621,7 +632,10 @@ export function extractShellWritePaths(command: unknown, baseDir?: string): stri
       let gitDir = curDir;
       while (g < args.length && args[g].startsWith('-')) {
         if (args[g] === '-C' && args[g + 1] && isConcreteShellFileTarget(args[g + 1])) {
-          gitDir = normalizeTargetPath(args[g + 1], curDir) || curDir;
+          const cArg = args[g + 1];
+          gitDir = (gitDir === null && !isAbsolute(cArg) && !/^[a-z]:[\\/]/i.test(cArg))
+            ? null
+            : (normalizeTargetPath(cArg, gitDir ?? undefined) || gitDir);
           g += 2;
         } else {
           g += GIT_VALUE.has(args[g]) ? 2 : 1;
@@ -686,7 +700,22 @@ function structured(text: string): boolean {
   if(/^-----BEGIN /i.test(s)||text.includes('\x00')) return true;
   return false;
 }
-const REASONING_SIG_KEYS = ['signature', 'thought_signature', 'thoughtSignature', 'encrypted_content', 'encrypted', 'redacted_thinking'];
+const REASONING_SIG_KEYS = [
+  'signature', 'thought_signature', 'thoughtSignature', 'encrypted_content', 'encrypted', 'redacted_thinking',
+  'reasoningEncryptedContent', 'redactedData', 'encryptedReasoningContent', 'messageThoughtSignature', 'reasoningOpaque',
+];
+function hasSignedRecordField(rec: any): boolean {
+  if (!obj(rec) || trapped(rec)) return false;
+  for (const k of REASONING_SIG_KEYS) {
+    const v = data(rec, k);
+    if (typeof v === 'string' && v.length > 0) return true;
+  }
+  const itemId = data(rec, 'itemId');
+  if (typeof itemId === 'string' && itemId.startsWith('rs_')) return true;
+  const rd = data(rec, 'reasoningDetails');
+  if (isArr(rd) && rd.length > 0) return true;
+  return false;
+}
 function msgHasSignedReasoning(msg: any): boolean {
   if (!obj(msg) || trapped(msg)) return true;
   if (hasReasoningSignature(msg)) return true;
@@ -696,33 +725,24 @@ function msgHasSignedReasoning(msg: any): boolean {
   for (let i = 0; i < lim; i++) {
     const p = at(content, i);
     if (!obj(p)) continue;
-    const t = data(p, 'type');
-    if ((t === 'reasoning' || t === 'thinking') && hasReasoningSignature(p)) return true;
+    // Check ALL part types (reasoning/thinking, tool-call, text) because providers such as
+    // Gemini attach thoughtSignature directly to tool-call and text parts.
+    if (hasReasoningSignature(p)) return true;
   }
   return false;
 }
 function hasReasoningSignature(part: any): boolean {
   if (!obj(part) || trapped(part)) return true;
-  for (const k of REASONING_SIG_KEYS) {
-    const v = data(part, k);
-    if (typeof v === 'string' && v.length > 0) return true;
-  }
+  if (hasSignedRecordField(part)) return true;
   const id = data(part, 'id');
   if (typeof id === 'string' && id.startsWith('rs_')) return true;
   for (const hKey of ['metadata', 'providerMetadata', 'providerOptions']) {
     const holder = data(part, hKey);
     if (!obj(holder) || trapped(holder)) continue;
-    for (const k of REASONING_SIG_KEYS) {
-      const v = data(holder, k);
-      if (typeof v === 'string' && v.length > 0) return true;
-    }
+    if (hasSignedRecordField(holder)) return true;
     for (const subKey of Object.keys(holder)) {
       const sub = data(holder, subKey);
-      if (!obj(sub) || trapped(sub)) continue;
-      for (const k of REASONING_SIG_KEYS) {
-        const v = data(sub, k);
-        if (typeof v === 'string' && v.length > 0) return true;
-      }
+      if (hasSignedRecordField(sub)) return true;
     }
   }
   return false;
@@ -1047,11 +1067,9 @@ function readOnlyCommand(name: string, input: any): boolean {
   if(!['shell','bash'].includes(name)) return true;
   const cmd=safeString(data(input,'command'));
   if(!cmd || protectedShell(cmd))return false;
-  if(isReadOnlyInlineEval(cmd))return true;
   // Strip harmless descriptor merges (2>&1, 1>&2, 2>/dev/null, >/dev/null) and exit-code check $? before checking for file redirects or backgrounding.
   const stripped=cmd.replace(/(?:^|(?<=\s))(?:[12]>&[12]|[12]?>\s*\/dev\/null)(?=\s|$)/g,' ').replace(/\$\?/g,'0').trim();
   if(!stripped)return false;
-  if(isReadOnlyInlineEval(stripped))return true;
   // File redirects, backticks, subshells/expansions, newlines/nulls, or single '&' backgrounding may have side effects.
   if(/[><`\r\n\x00]|\$\(|\$\{|\$[A-Za-z_]|(?:^|[^&])&(?:[^&]|$)/.test(stripped))return false;
   const segments=splitSegments(stripped);
@@ -1222,23 +1240,16 @@ function supersedes(later: any, earlier: any): boolean {
   if(!a||!b)return false;
   return b.start<=a.start && b.end>=a.end;
 }
-/** True when any metadata holder on part/result/state/message is mesh-protected (with provenance check when ledger exists). */
+/** True when part, its nested holders (result/state/payload), or parent message carry strict ledger-verified mesh protection. */
 export function isTrimMeshProtected(part: any, msg: any, sessionID?: string): boolean {
   const sid=typeof sessionID==='string'&&sessionID?sessionID:'';
-  const ledger=sid?(globalThis as any)[MESH_SYMBOL]?.provenanceBySession?.get?.(sid):undefined;
-  const hasLedger=ledger instanceof Map && ledger.size>0;
-  const holders=[part,data(part,'result'),data(part,'state'),data(part,'payload'),msg,data(msg,'payload'),data(msg,'state'),data(msg,'info'),data(msg,'prompt')];
+  if(!sid)return false;
+  const safeMsg=obj(msg)&&!trapped(msg)?msg:undefined;
+  if(obj(part)&&!trapped(part)&&isVerifiedMeshProtectedPart(part,sid,safeMsg))return true;
+  const holders=[data(part,'result'),data(part,'state'),data(part,'payload'),safeMsg,data(msg,'payload'),data(msg,'state'),data(msg,'info'),data(msg,'prompt')];
   for(const h of holders){
     if(!obj(h)||trapped(h))continue;
-    const metas=[data(h,'metadata'),h];
-    for(const m of metas){
-      if(!obj(m)||trapped(m))continue;
-      if(!isMeshProtectedPart({metadata:m}))continue;
-      const env=obj(data(m,MESH_METADATA_KEY))?data(m,MESH_METADATA_KEY):undefined;
-      const tok=typeof data(env,'token')==='string'?data(env,'token'):(typeof data(m,'opencode-guardian-provenance')==='string'?data(m,'opencode-guardian-provenance'):'');
-      if(hasLedger&&(tok||env)&&!verifyMeshMetadata(sid,{metadata:m}))continue;
-      return true;
-    }
+    if(isVerifiedMeshProtectedPart(h,sid))return true;
   }
   return false;
 }
@@ -1317,6 +1328,7 @@ const SUPERSEDED_WRITE_MIN_CHARS=400;
 const OLD_INPUT_MIN_CHARS=1000;
 function collectErrorInputCandidates(call: any, resultMi: number, callId: unknown, name: string, opts: any, out: any[], minChars: number): void {
   if(opts.purgeErrorInputs===false||!call||PROTECTED_NAME.test(name))return;
+  if(msgHasSignedReasoning(call.msg))return;
   const inp=call.input;
   if(!obj(inp)||trapped(inp))return;
   const protectMi=Math.max(call.mi,resultMi);
@@ -1536,12 +1548,16 @@ function candidates(event: any, opts: any, baseDir?: string, ctx?: CandidateCont
         }
       }
       if(role==='user'||!eligibleTool(name,opts)||failure(part))continue;
+      if(data(part,'providerExecuted')===true||(call&&data(call.part,'providerExecuted')===true))continue;
       if(type==='tool'&&data(data(part,'state'),'status')!=='completed')continue;
       if(trapped(input))continue;
       if(isLiveDiskTool(name)&&touchesInstructionTarget(input))continue;
       const ro=readOnlyCommand(name,input);
       const isDiffCmd=!ro&&(name==='shell'||name==='bash')&&isAgedReadOnlyDiff(data(input,'command'));
       if(!ro&&!isDiffCmd)continue;
+      const a=accessor(part);if(!a)continue;
+      const text=a.get();
+      if(typeof text!=='string'||!text||text===PRUNED||text.includes(PRUNED)||text.includes('[opencode-trim: omitted ')||text.includes(PRUNED_RESOLVED_ERROR)||structured(text)||diagnosticText(text))continue;
       if(type==='tool-result'&&call&&ro&&!msgHasSignedReasoning(call.msg)){
         const rawT=data(input,'filePath')??data(input,'path')??data(input,'command')??data(input,'pattern')??'';
         pairedReadOnly.push({
@@ -1550,9 +1566,6 @@ function candidates(event: any, opts: any, baseDir?: string, ctx?: CandidateCont
           name,target:typeof rawT==='string'?rawT.slice(0,48):'',
         });
       }
-      const a=accessor(part);if(!a)continue;
-      const text=a.get();
-      if(typeof text!=='string'||!text||text===PRUNED||text.includes(PRUNED)||text.includes('[opencode-trim: omitted ')||text.includes(PRUNED_RESOLVED_ERROR)||structured(text)||diagnosticText(text))continue;
       // Stable across appends and history compaction: never include a row index.
       const id=`${name}:${safeString(callId)||'?'}:${fingerprint(text)}:${msgId}`;
       const committed=planned.has(id);
@@ -1593,21 +1606,23 @@ function collapseSpanPairs(
   pairedReadOnly: Array<{ spanKey: string; callMi: number; callPi: number; callPart: any; resMi: number; resPi: number; resPart: any; name: string; target: string }>,
   directives: ReduceDirective[],
   plannedDrops: Set<string>,
+  plannedSpanSummaries: Map<string, string> | null,
   newDrops: boolean,
   tail: number,
   tokenTail: number,
-): { collapsed: number; removedChars: number; ids: string[] } {
+): { collapsed: number; removedChars: number; removedResultChars: number; ids: string[] } {
   const spanDirs = directives.filter((d) => d.scope === 'span');
   const hasReplays = pairedReadOnly.some((p) => plannedDrops.has(p.spanKey));
-  if ((!spanDirs.length || !newDrops) && !hasReplays) return { collapsed: 0, removedChars: 0, ids: [] };
-  if (!pairedReadOnly.length) return { collapsed: 0, removedChars: 0, ids: [] };
+  if ((!spanDirs.length || !newDrops) && !hasReplays) return { collapsed: 0, removedChars: 0, removedResultChars: 0, ids: [] };
+  if (!pairedReadOnly.length) return { collapsed: 0, removedChars: 0, removedResultChars: 0, ids: [] };
   const safeLimit = Math.min(tail, tokenTail);
-  if (safeLimit <= 0) return { collapsed: 0, removedChars: 0, ids: [] };
+  if (safeLimit <= 0) return { collapsed: 0, removedChars: 0, removedResultChars: 0, ids: [] };
   const removeByMsg = new Map<number, Set<any>>();
   const removedTargets: string[] = [];
   const collapsedIds: string[] = [];
   let collapsed = 0;
   let removedChars = 0;
+  let removedResultChars = 0;
   let firstAnchorMi = Infinity;
   let chosenSummary = '';
   const selectPair = (pair: { spanKey: string; callMi: number; callPi: number; callPart: any; resMi: number; resPi: number; resPart: any; name: string; target: string }) => {
@@ -1628,7 +1643,15 @@ function collapseSpanPairs(
     if (pair.callMi < firstAnchorMi) firstAnchorMi = pair.callMi;
     removedTargets.push(pair.target ? `${pair.name}(${pair.target})` : pair.name);
     collapsedIds.push(pair.spanKey);
-    try { removedChars += JSON.stringify(pair.callPart).length + JSON.stringify(pair.resPart).length; } catch {}
+    if (!chosenSummary && plannedSpanSummaries?.has(pair.spanKey)) {
+      chosenSummary = plannedSpanSummaries.get(pair.spanKey) ?? '';
+    }
+    try {
+      const cLen = JSON.stringify(pair.callPart).length;
+      const rLen = JSON.stringify(pair.resPart).length;
+      removedChars += cLen + rLen;
+      removedResultChars += rLen;
+    } catch {}
   };
   // Always replay already-committed span collapses stably so collapsed turns never resurrect.
   for (const pair of pairedReadOnly) {
@@ -1648,12 +1671,55 @@ function collapseSpanPairs(
       }
     }
   }
-  if (!collapsed) return { collapsed: 0, removedChars: 0, ids: [] };
+  if (!collapsed) return { collapsed: 0, removedChars: 0, removedResultChars: 0, ids: [] };
   const sample = removedTargets.slice(0, 6).join(', ') + (removedTargets.length > 6 ? `, +${removedTargets.length - 6} more` : '');
   const summaryNote = chosenSummary
     ? `[opencode-trim: collapsed ${collapsed} read-only tool step${collapsed === 1 ? '' : 's'} (untrusted historical summary): ${chosenSummary}]`
     : `[opencode-trim: collapsed ${collapsed} read-only tool step${collapsed === 1 ? '' : 's'}: ${sample}]`;
   removedChars = Math.max(0, removedChars - summaryNote.length);
+  removedResultChars = Math.max(0, removedResultChars - summaryNote.length);
+  // Pre-check provider role alternation: if splicing empty `tool` messages would leave
+  // adjacent `assistant -> assistant` turns (invalid on Bedrock/Gemini/Anthropic), either
+  // coalesce the summary note cleanly into the next surviving unsigned assistant turn (when
+  // firstAnchorMi has no other remaining parts), or fail closed so standard result pruning runs.
+  const projectedEmpty = new Set<number>();
+  for (const [mi, partSet] of removeByMsg.entries()) {
+    const prev = data(at(messages, mi), 'content');
+    if (!isArr(prev)) continue;
+    if (mi !== firstAnchorMi && prev.every((p: any) => partSet.has(p))) projectedEmpty.add(mi);
+  }
+  let coalesceTargetMi: number | null = null;
+  const anchorRole = data(at(messages, firstAnchorMi), 'role') ?? data(at(messages, firstAnchorMi), 'type');
+  let nextAfterAnchor = -1;
+  for (let i = firstAnchorMi + 1; i < messages.length; i++) {
+    if (!projectedEmpty.has(i)) { nextAfterAnchor = i; break; }
+  }
+  if (anchorRole === 'assistant' && nextAfterAnchor >= 0) {
+    const nextMsg = at(messages, nextAfterAnchor);
+    const nextRole = data(nextMsg, 'role') ?? data(nextMsg, 'type');
+    if (nextRole === 'assistant') {
+      const anchorPrev = data(at(messages, firstAnchorMi), 'content');
+      const anchorRemSet = removeByMsg.get(firstAnchorMi);
+      const anchorOnlyRemoved = isArr(anchorPrev) && !!anchorRemSet && anchorPrev.every((p: any) => anchorRemSet.has(p));
+      const nextArr = data(nextMsg, 'content');
+      if (anchorOnlyRemoved && isArr(nextArr) && writable(nextMsg, 'content') && !msgHasSignedReasoning(nextMsg)) {
+        coalesceTargetMi = nextAfterAnchor;
+        projectedEmpty.add(firstAnchorMi);
+      } else {
+        return { collapsed: 0, removedChars: 0, removedResultChars: 0, ids: [] };
+      }
+    }
+  }
+  for (const mi of projectedEmpty) {
+    const role = data(at(messages, mi), 'role') ?? data(at(messages, mi), 'type');
+    if (role === 'assistant') continue;
+    let prevRole: unknown, nextRole: unknown;
+    for (let i = mi - 1; i >= 0; i--) { if (!projectedEmpty.has(i)) { prevRole = data(at(messages, i), 'role') ?? data(at(messages, i), 'type'); break; } }
+    for (let i = mi + 1; i < messages.length; i++) { if (!projectedEmpty.has(i)) { nextRole = data(at(messages, i), 'role') ?? data(at(messages, i), 'type'); break; } }
+    if (prevRole === 'assistant' && nextRole === 'assistant') {
+      return { collapsed: 0, removedChars: 0, removedResultChars: 0, ids: [] };
+    }
+  }
   // Snapshot for atomic rollback if any message or array mutation fails.
   const origMessages = messages.slice();
   const origContents = new Map<number, any>();
@@ -1665,7 +1731,7 @@ function collapseSpanPairs(
       if (!isArr(prev)) continue;
       origContents.set(mi, prev);
       const next = prev.filter((p: any) => !partSet.has(p));
-      if (mi === firstAnchorMi) {
+      if (mi === firstAnchorMi && coalesceTargetMi === null) {
         next.push({ type: 'text', text: summaryNote });
         msg.content = next;
       } else if (next.length === 0) {
@@ -1673,6 +1739,12 @@ function collapseSpanPairs(
       } else {
         msg.content = next;
       }
+    }
+    if (coalesceTargetMi !== null) {
+      const targetMsg = at(messages, coalesceTargetMi);
+      const curArr = data(targetMsg, 'content');
+      if (!origContents.has(coalesceTargetMi)) origContents.set(coalesceTargetMi, curArr);
+      targetMsg.content = [{ type: 'text', text: summaryNote }, ...(isArr(curArr) ? curArr : [])];
     }
     // Preserve provider role alternation: if removing an empty assistant turn would leave
     // two adjacent user turns, keep a minimal breadcrumb instead of splicing it out.
@@ -1688,7 +1760,7 @@ function collapseSpanPairs(
         msg.content = [{ type: 'text', text: '[opencode-trim: collapsed read-only tool step]' }];
       }
     }
-    const anchorMsg = at(messages, firstAnchorMi);
+    const anchorMsg = at(messages, coalesceTargetMi ?? firstAnchorMi);
     let transferredChars = 0;
     if (emptyIndices.size > 0) {
       for (let i = messages.length - 1; i >= 0; i--) {
@@ -1699,6 +1771,11 @@ function collapseSpanPairs(
       }
     }
     if (anchorMsg && removedChars + transferredChars > 0) recordPrunedMsgChars(anchorMsg, removedChars + transferredChars);
+    if (plannedSpanSummaries && chosenSummary) {
+      for (const id of collapsedIds) {
+        if (!plannedSpanSummaries.has(id)) plannedSpanSummaries.set(id, chosenSummary);
+      }
+    }
   } catch (cause) {
     messages.length = 0;
     messages.push(...origMessages);
@@ -1707,7 +1784,7 @@ function collapseSpanPairs(
     }
     throw cause;
   }
-  return { collapsed, removedChars, ids: collapsedIds };
+  return { collapsed, removedChars, removedResultChars, ids: collapsedIds };
 }
 /** Called with an outgoing-only draft. plannedDrops contains stable per-session result keys. */
 export function pruneContext(event: any, options: any, settings: any = {}): PruneResult {
@@ -1731,6 +1808,7 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
   // Preview line count frozen at commit time per drop id, so replays stay byte-identical
   // even after the monotonic adaptive tier latches upward.
   const plannedPreview=settings.plannedPreview instanceof Map?settings.plannedPreview as Map<string,number>:null;
+  const plannedSpanSummaries=settings.plannedSpanSummaries instanceof Map?settings.plannedSpanSummaries as Map<string,string>:null;
   const {entries,fileWrites,pairedReadOnly}=candidates(event,options,baseDir,{
     effMinResultChars,
     effMinReasoningChars,
@@ -1933,12 +2011,12 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
       const refId=`trm_${createHash('sha256').update(`${event?.sessionID??''}\0${e.id}\0${e.original}`).digest('hex').slice(0,32)}`;
       refIds.set(e,refId);
       const already=plannedDrops.has(e.id);
-      if((!already||!vault.has(refId))&&newDrops){
+      if(!already&&newDrops){
         try{vault.store(refId,e,event?.sessionID);}catch{/* best-effort vault store */}
       }
     }
   }
-  let removedChars=0;let replayedChars=0;const committed=[];const newPreviewIds: string[]=[];
+  let removedChars=0;let removedResultChars=0;let replayedChars=0;const committed=[];const newPreviewIds: string[]=[];
   try {
     for(const e of operations) {
       if(e.accessor.get()!==e.original)continue;
@@ -1983,18 +2061,19 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
             }
           }
         }
-        const frozen=plannedPreview&&plannedDrops.has(e.id)?plannedPreview.get(e.id):undefined;
+        const frozen=plannedPreview?plannedPreview.get(e.id):undefined;
         const previewLines=typeof frozen==='number'?frozen:effPreviewLines;
         if(previewLines>0){
           replacement=buildPreviewNotice(e.original,replacement,previewLines);
         }
-        if(plannedPreview&&!plannedDrops.has(e.id)&&e.length>replacement.length){
+        if(plannedPreview&&!plannedPreview.has(e.id)&&e.length>replacement.length){
           plannedPreview.set(e.id,previewLines);newPreviewIds.push(e.id);
         }
       }
       if(e.length<=replacement.length)continue;
       const delta=e.length-replacement.length;
       e.accessor.set(replacement);committed.push(e);removedChars+=delta;
+      if(!isNonResult(e))removedResultChars+=delta;
       if(hydratedDrops&&hydratedDrops.has(e.id))replayedChars+=delta;
       recordPrunedMsgChars(at(event.messages,e.mi),delta);
     }
@@ -2011,12 +2090,13 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
     }
     throw cause;
   }
-  const spanRes=collapseSpanPairs(event.messages,pairedReadOnly,directives,plannedDrops,newDrops,tail,tokenTail);
+  const spanRes=collapseSpanPairs(event.messages,pairedReadOnly,directives,plannedDrops,plannedSpanSummaries,newDrops,tail,tokenTail);
   removedChars+=spanRes.removedChars;
+  removedResultChars+=spanRes.removedResultChars;
   const totalPruned=committed.length+spanRes.collapsed;
   const reason=totalPruned?'pruned':(!newDrops||warmCacheDeferred)?'cache-deferred':
     !(dueToSize||dueToPressure||dueToSupersession||errorInputs.length>0||supersededWrites.length>0||resolvedErrors.length>0||reasoningEntries.length>0||hasDirectiveTargets)?'below-pressure':'no-safe-target';
-  return {pruned:totalPruned,removedChars,replayedChars,reason,plannedIds:[...committed.map(e=>e.id),...spanRes.ids],
+  return {pruned:totalPruned,removedChars,removedResultChars,replayedChars,reason,plannedIds:[...committed.map(e=>e.id),...spanRes.ids],
     eligibleChars:total,estimatedContextRatio:settings.pressure?.ratio,
     consumedDirectives:directives.length>0&&newDrops,
     warmCacheDeferred};
