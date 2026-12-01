@@ -4,7 +4,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/opencode-trim?color=blue&logo=npm&logoColor=white)](https://www.npmjs.com/package/opencode-trim)
 [![OpenCode: V2 (>=2.3.0)](https://img.shields.io/badge/OpenCode-V2%20(%3E%3D2.3.0)-10b981?logo=terminal&logoColor=white)](https://opencode.ai)
 [![V2 host baseline](https://img.shields.io/badge/Host%20baseline-v2.4.3%20verified-10b981?logo=checkmarx&logoColor=white)](AUDIT.md)
-[![Tests: 672/672 Passing](https://img.shields.io/badge/Tests-672%2F672%20Passing-339933?logo=githubactions&logoColor=white)](AUDIT.md)
+[![Tests: 692/692 Passing](https://img.shields.io/badge/Tests-692%2F692%20Passing-339933?logo=githubactions&logoColor=white)](AUDIT.md)
 [![Node.js](https://img.shields.io/badge/node-%5E26.0.0-339933?logo=nodedotjs&logoColor=white)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -12,22 +12,22 @@
 
 A high-performance, deterministic, silent-by-default **OpenCode V2** (`@opencode/plugin` `>=2.3.0`) tool-output compression, prompt-cache-aware context pruning, recoverable pruning vault, and optional FTS5 compaction-memory plugin for AI coding agents.
 
-OpenCode Trim operates **100% standalone (`Solo`)** with zero runtime dependencies and automatically coordinates in any $2^N$ combination with **[OpenCode Guardian](https://github.com/huseyincig/opencode-guardian)**, **[OpenCode Smart Questions](https://github.com/huseyincig/opencode-smart-questions)**, **[OpenCode Hi](https://github.com/huseyincig/opencode-hi)**, and **[OpenCode Lazy Skill Engine](https://github.com/huseyincig/opencode-lazy-skill-engine)** via the canonical manifest-verified OpenCode V2 Plugin Mesh (`mesh/`, `BRIDGE_REVISION: 2.3.2`).
+OpenCode Trim operates **100% standalone (`Solo`)** with zero runtime dependencies and automatically coordinates with sibling OpenCode V2 plugins via the canonical manifest-verified OpenCode V2 Plugin Mesh (`mesh/`, `BRIDGE_REVISION: 2.3.2`).
 
 ---
 
 ## 📊 Verification & Live Acceptance
 
-> OpenCode Trim **v0.13.6** was verified on **1 December 2026** against **OpenCode V2 (`v2.4.3`, `>=2.3.0`)** on Node **26.13.1** and Bun **1.4.5**.
+> OpenCode Trim **v0.13.10** was verified on **1 December 2026** against **OpenCode V2 (`v2.4.3`, `>=2.3.0`)** on Node **26.13.1** and Bun **1.4.5**.
 
-- **Current Automated Verification:** **672 / 672** unit, unified semantic diagnostics manifest (`src/diagnostics.ts`), terminal CR/ANSI/backspace/OSC-8 normalization & conservative template folding (`normalizeTerminalText`, `foldTemplateRuns`), 30 command-family compressors, live-only tool-char accounting (`removedResultChars`) & pressure-aware `effectiveToolCharBudget` scaling, subagent/worker context pruning isolation (`pruneSubagents: "emergency" | "never" | "always"` with monotonic emergency replay & `ses_aut_*` automation guard), working-set repeated-read hotspot prioritization, shell-mutated stale-read invalidation (`extractShellWritePaths`), ReDoS-safe secret redaction & grep AST guard, multi-location isolation, canonical manifest-verified Plugin Mesh (`mesh/`, `BRIDGE_REVISION: 2.3.2`, strict `isVerifiedMeshProtectedPart` + M01/M02/M06), list-path prefix compaction, cold-cache break-even gating + critical-band (`94%–99.9%`) warm-cache micro-drop batching, write-invalidated stale-read pruning, `supersedeWrites` & opt-in non-prompt `tool-call` payload pruning, atomic `trim_reduce` span collapse (role-alternation coalescing, summary persistence & rollback) & `/trim flush`, persistent `prune_decisions` across restarts, monotonic high-water pressure-adaptive thresholds & zero-oscillation replay, media- & binary-safe token/char estimation (`pressure.ts`, `tui-model.ts`, `memory.ts`), aged read-only diff & resolved verification-error pruning (including `mypy`/`pyright`/`basedpyright`/`oxlint`), zero-LLM local semantic relevance ranking, raw-before-compression selective ingestion virtualization (`virtualizeOutputChars`) with SQLite `completeness` & recall accounting, opt-in read-only native `ShellObserver` (`shellObserver: false`) + quiet TUI projection, full V2 provider signature protection (`reasoningEncryptedContent`, `itemId`, `redactedData`, `thoughtSignature`, `reasoningOpaque`), live-disk vault exclusion (`liveDiskNotice`), strict `trim_expand` `^trm_[0-9a-f]{32}$` ref-contract schema & `invalid_ref_format` vs `missing_or_expired` diagnostics, FNV-1a `stableMessageKey` replay, post-compaction verification, top-3 tool bloat & overhead diagnostics, SQLite FTS5 memory (`recent`/`scope: "all"` + opt-in LRU frozen `<recent_work>` with tag-breakout neutralization & `ses_aut_*` exclusion), vault-wide `trim_expand` search, real provider token accounting (`input + cache.read + cache.write` from `session.step.ended`), `session.deleted`/`fork` lifecycle, non-blocking startup prewarm, root-only 2-stage auto-compaction fallback, OpenCode `v2.4.3` Code Mode, and low-overhead dynamic 3-mode TUI + `/trim` slash command tests passing (`npm run check` — strict `tsc --noEmit`, `dist/` build, 123-file syntax + 17-file mesh SHA-256 check, 40 test suites).
+- **Current Automated Verification:** **692 / 692** tests passing across 41 suites (`npm run check` — strict `tsc --noEmit`, `dist/` + TUI emit, 123-file syntax + 17-file canonical mesh SHA-256 verification), covering: unified semantic diagnostics manifest (`src/diagnostics.ts`), terminal CR/ANSI/backspace/OSC-8 normalization & conservative template folding (`normalizeTerminalText`, `foldTemplateRuns`), 30 command-family compressors, live-only tool-char accounting (`removedResultChars`) & pressure-aware `effectiveToolCharBudget` scaling, session EWMA `charsPerToken` density calibration for both pressure/post-prune token estimation (`estimateRequest`) and sidebar/`/trim` token equivalents, dynamic model-cost break-even pricing from OpenCode V2 `Model.Info.cost` tiers (`resolveModelCacheEconomics`) + observed `ContextCache` TTL adaptation, measured prompt-cache `hitRate` telemetry, opt-in aged delegation-brief pruning (`pruneDelegationBriefs: false`, preserving the last 2 calls per tool), subagent/worker context pruning isolation (`pruneSubagents: "emergency" | "never" | "always"` with monotonic emergency replay & `ses_aut_*` automation guard), working-set repeated-read hotspot prioritization, shell-mutated stale-read invalidation (`extractShellWritePaths`), ReDoS-safe secret redaction & grep AST guard, multi-location isolation, canonical manifest-verified Plugin Mesh (`mesh/`, `BRIDGE_REVISION: 2.3.2`, strict `isVerifiedMeshProtectedPart` + M01/M02/M06), list-path prefix compaction, write-invalidated stale-read pruning, `supersedeWrites` & opt-in non-prompt `tool-call` payload pruning, atomic `trim_reduce` span collapse & `/trim flush`, restart-safe persisted `session_stats` & `prune_decisions`, auxiliary context-kind (`title`/`generate`/`compaction`) isolation, raw `SystemPart.text` measurement, uncapped `limitTokens` reporting, monotonic high-water pressure-adaptive thresholds, media- & binary-safe token estimation, aged read-only diff & resolved verification-error pruning, raw-before-compression virtualization (`virtualizeOutputChars`) with SQLite `completeness` metadata, opt-in read-only native `ShellObserver` (`shellObserver: false`), full V2 provider signature protection, live-disk vault exclusion (`liveDiskNotice`), strict `trim_expand` `^trm_[0-9a-f]{32}$` ref contract, SQLite FTS5 memory (`trim_history_search` + opt-in frozen `<recent_work>`), real provider token accounting (`input + cache.read + cache.write`), root-only 2-stage `autoCompact` fallback, OpenCode `v2.4.3` Code Mode, and dynamic 3-mode TUI + `/trim` slash command verification.
 - **Deterministic Compression & Pruning Benchmark (`npm run bench`):**
   - **Command Families (30 total, 24-family benchmark corpus):** `1,801,616 B` input → `2,527 B` output (`≈99.86%` reduction on the adversarial progress/noise corpus, `allChanged: true`, per-family worst median **0.18 ms** with RAM LRU memoization).
   - **Context Pruning:** `392 / 400` eligible historical tool results pruned (`765,074` characters / `≈255,025` estimated tokens reclaimed, median `≈19 ms`).
 - **Packed Tarball & Dual-Runtime Verification:** `npm pack` `.tgz` artifact verified in isolated Node **26.13.1** and Bun **1.4.5** sandboxes across `.`, `./tui`, `./rpc`, `./core`, `./prune`, and `./pressure` entrypoints.
-- **Live OpenCode V2 Host Acceptance:** Verified plugin load, `tool.execute.after` shell compression, `session.context` pruning, real-provider compression/pruning (`opencode-go/deepseek-v4.1-flash` and `opencode-go/beam-free`), SQLite FTS5 compaction archiving & `trim_history_search`, multi-location fail-closed isolation, read-only 8-session live V2 replay, and TUI sidebar rendering across 80–200 column widths.
+- **Live OpenCode V2 Host Acceptance:** Verified plugin load, `tool.execute.after` shell compression, `session.context` pruning, real-provider compression/pruning, SQLite FTS5 compaction archiving & `trim_history_search`, multi-location fail-closed isolation, read-only live V2 session replay, and TUI sidebar rendering across 80–200 column widths.
 
-Read the comprehensive [Audit & Production Acceptance Report](AUDIT.md) for reproduction commands, host evidence, and documented boundaries, and see the [0.13.6 release notes](CHANGELOG.md) for the latest changes.
+Read the comprehensive [Audit & Production Acceptance Report](AUDIT.md) for reproduction commands, host evidence, and documented boundaries, and see the [0.13.10 release notes](CHANGELOG.md) for the latest changes.
 
 ---
 
@@ -39,17 +39,17 @@ Read the comprehensive [Audit & Production Acceptance Report](AUDIT.md) for repr
 - **Prompt-Cache-Aware Context Pruning:** Retains per-session pruning decisions in memory and replays them byte-identically across turns so provider prompt caches are never churned on stable history. Admits new drops only on natural identity changes, force-band pressure (`>= 85%`), compaction-input passes, or absolute tool-char budget growth.
 - **Evidence-Based Supersession:** Replaces earlier read-only tool outputs when superseded by an identical command/query or a wider `read` line range (`later.start <= earlier.start && later.end >= earlier.end`).
 - **Instruction, Secret & Write Protection:** Never prunes user/assistant prose, system prompts, write/edit/patch/task/question/todo/permission/security/memory/MCP tools, failed or nonzero-exit tool runs, or instruction/secret files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `PROTOCOL.md`, `SKILL.md`, `.env*`, `.pem`, `.key`, `.npmrc`, `.netrc`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `secrets.json`).
-- **Compact Guardian-Grade TUI Sidebar (`./tui`):** Opt-in (`tui.enabled: true`), borderless `sidebar.content` widget featuring `▶` / `▼` disclosure, two-column `StatRow` metrics, host-native context usage (`input + cache.read` over catalog limit), persisted compaction-history fallback after server restarts, and RPC-first probing with bounded hidden retries.
+- **Compact, Borderless TUI Sidebar (`./tui`):** Opt-in (`tui.enabled: true`), borderless `sidebar.content` widget featuring `▶` / `▼` disclosure, flush-left 3-color `sys`/`chat`/`tools` composition bar, two-column `StatRow` metrics, host-native context usage (`input + cache.read + cache.write` over active cap & full model limit), real measured prompt-cache hit rate, calibrated token savings (`Saved`), persisted `session_stats` & compaction-history fallback across restarts, and RPC-first probing with bounded hidden retries.
 - **Optional SQLite FTS5 Compaction Memory (`memory.enabled: true`):** Default-off Phase 1 & 1.1 archive using Node 26 built-in `node:sqlite` + FTS5. Observes native compaction summaries, scrubs secrets fail-closed (`[REDACTED]`), enforces composite `UNIQUE(project, event_id)` isolation, and exposes section-aware `trim_history_search` (`codemode: false`).
 - **Canonical V2 Plugin Mesh (`mesh/`, `BRIDGE_REVISION: 2.3.2`):** Manifest-verified (`mesh/mesh-manifest.json`, 17 SHA-256 digests) zero-dependency N-way interoperability with sibling OpenCode V2 plugins: enforces strict session-bound `isVerifiedMeshProtectedPart` (with provenance TTL & content-digest binding), checks provenance+content-verified `wasMeshBounded(holder, sessionID)`, stamps content-bound `boundedBy: "opencode-trim"` via `stampMeshMetadata`, and cleans up directory-scoped session state via `forgetMeshSession(sessionID, ctx.location?.directory)` on `session.deleted`.
-- **Smart Context Cap, 2-Stage Auto-Compact Fallback, Token Calibration & Bounded Secret-Redacted Vault (`trim_expand`):** Supports `contextWindowCap` (`"250k"` out-of-the-box default) for 1M+ models, 2-stage automatic compaction fallback (`autoCompact: true` — prunes first, then triggers `ctx.session.compact({ sessionID, delivery: "queue" })` with in-flight/cooldown loop protection if post-prune context still reaches `maxTokens`), post-prune provider-reported token calibration, start-band (`65%`) prompt-cache admission unlocking, cold-cache opportunity window (`cacheTtlMs: 300000`) + warm-cache break-even gating (`cacheMinSavingsChars: 6000`), write-invalidated stale-read pruning, signed reasoning/thinking block protection (`signature`, `thought_signature`, `encrypted_content`), historical JSON/XML/HTML pruning, compaction-boundary cache reset, structural cleaners (`scrubBlobs`, `filterDebugLogs`, `collapseStackTraces`, `collapseTablePadding`, `collapseRepetitionLoops`) with bounded RAM LRU memoization, `pruneHistoricalReasoning`, `pruneUnrelatedDiagnostics`, `purgeErrorInputs`, `ToolDedupeRing` (`dedupeWindow: 8`), `prunePreviewLines: 2`, and a bounded, secret-redacted SQLite `vault` (`trim_expand` with ref discovery, line-range & bounded regex `grep` slicing).
+- **Smart Context Cap, 2-Stage Auto-Compact Fallback, EWMA Token Calibration, Model-Cost Cache Economics & Bounded Vault (`trim_expand`):** Supports `contextWindowCap` (`"250k"` out-of-the-box default) for 1M+ models, 2-stage automatic compaction fallback (`autoCompact: true` — prunes first, then triggers `ctx.session.compact({ sessionID, delivery: "queue" })` with in-flight/cooldown loop protection if post-prune context still reaches `maxTokens`), per-session EWMA `charsPerToken` calibration feeding both pressure/post-prune token accounting (`estimateRequest`) and sidebar/`/trim` token equivalents, dynamic break-even `writeOverheadRatio` derived from OpenCode V2 `Model.Info.cost` tiers + observed `ContextCache` TTL adaptation (`cacheTtlMs: 300000`, `cacheMinSavingsChars: 6000`), start-band (`65%`) prompt-cache admission unlocking, write- and mutating-shell-invalidated stale-read pruning, signed reasoning/thinking block protection, historical JSON/XML/HTML pruning, opt-in aged delegation-brief pruning (`pruneDelegationBriefs: false`), compaction-boundary cache reset, structural cleaners with bounded RAM LRU memoization, `pruneHistoricalReasoning`, `pruneUnrelatedDiagnostics`, `purgeErrorInputs`, `ToolDedupeRing` (`dedupeWindow: 8`), `prunePreviewLines: 2`, and a bounded, secret-redacted SQLite `vault` (`trim_expand` with ref discovery, line-range & bounded regex `grep` slicing).
 - **Strict TypeScript & Zero Runtime Dependencies:** Pure strict TypeScript (`src/*.ts`, `src/tui.tsx`) compiled to `dist/*.js` + `.d.ts` targeting Node.js 26 Active LTS (`^26.0.0`) with zero external runtime dependencies.
 
 ---
 
 ## 📦 Installation
 
-The current version is **0.13.6** (OpenCode **V2 `>=2.3.0`**, verified on **`v2.4.3`**, Node.js **`^26.0.0`**).
+The current version is **0.13.10** (OpenCode **V2 `>=2.3.0`**, verified on **`v2.4.3`**, Node.js **`^26.0.0`**).
 
 OpenCode Trim supports **Global**, **Project-Local**, **`.opencode/plugins/` Local Wrapper / Symlink**, **Local Development (`file://`)**, and **Remote TUI Client (`cli.json`)** installation modes.
 
@@ -76,7 +76,7 @@ Or pin an exact version and configure optional features (such as the TUI sidebar
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     [
-      "opencode-trim@0.13.6",
+      "opencode-trim@0.13.10",
       {
         "maxTokens": "250k",
         "tui": {
@@ -297,33 +297,33 @@ Because OpenCode V2 auto-discovers `./tui` from `package.json`, the sidebar uses
 ### 🔽 Open / Normal View (Default)
 
 ```text
-▼ [ trim ] v0.13.6 · ● healthy
+▼ [ trim ] v0.13.10 · ● healthy
 
-  ██████████████████████████████████
-  sys 10%      chat 24%     tools 66%
-  Context             106k/250k · 42%
-  Compactions       1 compact · 12m ago
+██████████████████████████████████████
+sys 10%       chat 24%       tools 66%
+Context               106k/250k · 42%
+Compactions         1 compact · 12m ago
 ```
 
-- **Header:** Clickable 3-mode pill header (`▼ [ trim ]` / `▶ [ trim ]`) cycling **Normal → Detail → Minimal**, showing current version (`v0.13.6`), live health status (`● healthy` / `● caution` / `● critical`), and status marker (`!` when stale, `?` before first snapshot).
-- **Centered 100%-Filled 3-Color Composition Bar:** Always fills 100% of the bar width centered inside the sidebar with `sys` (purple), `chat` (cyan), and `tools` (green) estimated character shares, with bold aligned `sys X%` / `chat Y%` / `tools Z%` percentages directly underneath (`sys + chat + tools = 100%`).
-- **Dynamic Two-Column `StatRow` Metrics & `/trim` Command:** `Context` adapts automatically to the user's active configuration (`maxTokens` / `pruneAt` cap when active, or full model window otherwise, evaluated against configured `pressureStartRatio` / `pressureForceRatio`). Run **`/trim`** in the prompt for a full savings breakdown (including top-3 tool consumers, system/schema overhead diagnostics, and post-compaction effectiveness check), or `/trim minimal | normal | detail | toggle | flush` to switch sidebar modes or queue a flush.
+- **Header:** Clickable 3-mode pill header (`▼ [ trim ]` / `▶ [ trim ]`) cycling **Normal → Detail → Minimal**, showing current version (`v0.13.10`), live health status (`● healthy` / `● caution` / `● critical`), and status marker (`!` when stale, `?` before first snapshot).
+- **Flush-Left 100%-Filled 3-Color Composition Bar:** Always fills 100% of the sidebar bar width flush-left with `sys` (purple), `chat` (cyan), and `tools` (green) estimated character shares, with aligned `sys X%` / `chat Y%` / `tools Z%` percentages directly underneath (`sys + chat + tools = 100%`).
+- **Dynamic Two-Column `StatRow` Metrics & `/trim` Command:** `Context` adapts automatically to the user's active configuration (`maxTokens` / `pruneAt` cap when active, or full model window otherwise, evaluated against configured `pressureStartRatio` / `pressureForceRatio`). Run **`/trim`** in the prompt for a full savings breakdown (calibrated `chars/tok` density, real prompt-cache hit rate, top-3 tool consumers, system/schema overhead diagnostics, and post-compaction effectiveness check), or `/trim minimal | normal | detail | toggle | flush` to switch sidebar modes or queue a flush.
 
 ### 🔼 Expanded / Detail View & Minimal Collapsed View
 
 Clicking the `trim` header cycles to the two-column detail breakdown and then to the 1-line minimal bar:
 
 ```text
-▼ [ trim ] v0.13.6 · ● healthy
+▼ [ trim ] v0.13.10 · ● healthy
 
-  ██████████████████████████████████
-  sys 10%      chat 24%     tools 66%
-  Context       106k/250k · 42% (1M)
-  Session                        14d
-  Compactions       1 manual compact
-  Saved                   -18M chars
-  Cache                       stable
-  Memory             3 sum · 12 vault
+██████████████████████████████████████
+sys 10%       chat 24%       tools 66%
+Context         106k/250k · 42% (1M)
+Session                          14d
+Compactions       1 manual · -240k tok
+Saved          -131k chars · ~44k tok
+Cache                 stable · 96% hit
+Memory               3 sum · 12 vault
 ```
 
 ```text
@@ -465,6 +465,7 @@ All options are validated strictly at startup (unknown keys or out-of-range numb
 | `purgeErrorInputs` | `true` | `boolean` | Blank oversized input arguments on stale failed tool calls outside the protected tail while keeping error outputs intact. |
 | `supersedeWrites` | `true` | `boolean` | Prune oversized write/edit/patch input payloads once a later completed read or write touches the same canonical file path (preserving `filePath`). |
 | `pruneOldToolInputs` | `false` | `boolean` | Opt-in: compact aged oversized (`>= 1000` chars) non-protected, non-write, non-prompt `tool-call` data payload inputs outside the protected tail (delegation/prompt/message/description fields and protected tools are never rewritten). |
+| `pruneDelegationBriefs` | `false` | `boolean` | Opt-in: under pressure (`dueToPressure`/`force`/`critical`/directives), archive aged oversized (`>= 1600` chars) completed delegation/task input briefs (`prompt`, `description`, `instructions`, `brief`, `task`) to the secret-redacted `tool_vault` with a ~240-char redacted preview + `trim_expand` ref while keeping the last 2 completed calls per tool intact as clean few-shot examples. |
 | `pruneAgedDiffs` | `true` | `boolean` | Under force/critical pressure, allow pure read-only `git diff`/`git show`/`git blame` outputs older than `2 * protectRecentMessages` (excluding instruction/secret paths) to be pruned & vaulted. |
 | `pruneResolvedErrors` | `true` | `boolean` | Prune older failed verification shell outputs (`test`/`lint`/`check`/`typecheck`/`build`) once a strictly later identical command succeeds cleanly (excludes timeouts/kills). |
 | `adaptivePruning` | `true` | `boolean` | Under force/critical pressure, adaptively lower min-result/reasoning thresholds (`250`/`160` chars) and preview lines (`1`/`0`) to prevent small-output accumulation. |
@@ -473,8 +474,8 @@ All options are validated strictly at startup (unknown keys or out-of-range numb
 | `pruneUnrelatedDiagnostics` | `true` | `boolean` | Filter `metadata.diagnostics` on completed `edit`, `write`, and `apply_patch` calls so only diagnostics for the edited file(s) are retained. |
 | `prunePreviewLines` | `2` | `0..20` | Preserve `N` head and `N` tail preview lines around the pruning notice when the combined preview is significantly smaller than the original (`0` = notice only). |
 | `dedupeWindow` | `8` | `0..32` | Same-session verified content-hash deduplication window for consecutive identical non-`read` tool outputs (`0` = disabled; skipped in Code Mode). |
-| `cacheTtlMs` | `300000` | `0..3600000` | Idle prompt-cache TTL in ms (5 min default): opens zero-penalty cold-cache pruning when idle `>= cacheTtlMs` (`0` = disabled). |
-| `cacheMinSavingsChars` | `6000` | `0..200000` | Minimum net-new character savings floor required before breaking a verified warm prompt cache (also enforced in critical `94%–99.9%` band; bypassed immediately at `>= 100%` emergency). |
+| `cacheTtlMs` | `300000` | `0..3600000` | Base idle prompt-cache TTL in ms (5 min default): opens zero-penalty cold-cache pruning when idle `>= effectiveTtlMs` and self-adapts from observed `session.step.ended` `cache.read` misses/hits (`0` = disabled). |
+| `cacheMinSavingsChars` | `6000` | `0..200000` | Minimum net-new character savings floor required before breaking a verified warm prompt cache (combined with dynamic model-cost break-even derived from OpenCode V2 `Model.Info.cost` tiers; also enforced in critical `94%–99.9%` band and bypassed at `>= 100%` emergency). |
 | `filterRules` | `[]` | Up to 24 rules | Custom per-program `{ program, dropPrefixes, dropExact }` line filters. |
 | `memory.enabled` | `false` | `boolean` | Enable the SQLite FTS5 compaction-summary archive (`trim_history_search`) and recoverable pruned-output vault (`trim_expand`). |
 | `memory.dbPath` | `$XDG_DATA_HOME/opencode-trim/memory.db` | Absolute path or `":memory:"` | SQLite database file path (`0600` file, `0700` newly created directory). |
@@ -492,8 +493,8 @@ All options are validated strictly at startup (unknown keys or out-of-range numb
 Run the full verification suite locally:
 
 ```bash
-npm run check     # Strict tsc --noEmit, dist/ build, syntax & mesh manifest check + 672 tests
-npm test          # Node.js test runner (672 tests across 40 suites)
+npm run check     # Strict tsc --noEmit, dist/ build, syntax & mesh manifest check + 692 tests
+npm test          # Node.js test runner (692 tests across 41 suites)
 npm run bench     # Deterministic 24-family corpus compression & 800-message pruning benchmark
 npm run pack:dry  # Verify packed npm tarball contents
 ```
@@ -503,13 +504,13 @@ npm run pack:dry  # Verify packed npm tarball contents
 ## 🏗️ Project Layout
 
 - `index.ts`: OpenCode V2 Promise server plugin entrypoint (`id: "opencode-trim"`, `setup: setupTrim`).
-- `src/plugin.ts`: V2 hook orchestrator (`tool.execute.after`, opt-in `tool.execute.before`, `session.context`, `session.compaction`, `opencode-trim-stats` RPC, mesh peer lifecycle).
+- `src/plugin.ts`: V2 hook orchestrator (`tool.execute.after`, opt-in `tool.execute.before`, `session.context`, `session.compaction`, EWMA `charsPerToken` calibration, `opencode-trim-stats` RPC, mesh peer lifecycle).
 - `src/compress.ts`: Shell output compression pipeline, terminal CR/ANSI/backspace normalizer (`normalizeTerminalText`), conservative template folder (`foldTemplateRuns`), structured/binary guards, program resolver, and manifest-backed diagnostic preservation verifier.
 - `src/families/*`: 30 deterministic command-family compressors and shared `util.ts` helpers.
 - `src/shell-observer.ts`: Opt-in, timer-free read-only native shell lifecycle observer and secret-free command label sanitizer.
-- `src/prune.ts`: Call-ID FIFO context pruner, range-aware `read` supersession, critical-band warm-cache micro-drop batching, instruction/secret guards, and `isTrimMeshProtected`.
-- `src/cache.ts`: Prompt-cache-aware per-session drop replay (`ContextCache`) and absolute tool-char budget gate.
-- `src/pressure.ts`: Model catalog limit discovery and conservative UTF-8 byte/3 token estimator.
+- `src/prune.ts`: Call-ID FIFO context pruner, range-aware `read` supersession, dynamic model-cost warm-cache break-even gating, critical-band micro-drop batching, opt-in `pruneDelegationBriefs`, instruction/secret guards, and `isTrimMeshProtected`.
+- `src/cache.ts`: Prompt-cache-aware per-session drop replay (`ContextCache`), observed cache-TTL adaptation, and absolute tool-char budget gate.
+- `src/pressure.ts`: Model catalog limit & `Model.Info.cost` discovery (`resolveModelCacheEconomics`), EWMA-calibrated token estimation & post-prune reclaimed-token accounting.
 - `src/diagnostics.ts`, `src/filters.ts`, `src/git.ts`, `src/runners.ts`: Unified semantic diagnostics manifest (`DiagnosticManifest`), declarative line filters, quote-aware Git patch inspector, and test-runner progress compactor.
 - `src/memory.ts`, `src/memory-store.ts`, `src/memory-sections.ts`: Optional Node 26 `node:sqlite` FTS5 compaction-summary archive, fail-closed secret redactor, raw-capture vault with honest `completeness` metadata, section parser, and `trim_history_search` / `trim_expand` tools.
 - `src/tui.tsx`, `src/tui-model.ts`, `src/tui-format.ts`, `src/stats.ts`, `src/stats-rpc.ts`: Optional OpenTUI/Solid sidebar widget, pure view-model, and location-scoped stats RPC.

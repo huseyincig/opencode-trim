@@ -26,6 +26,10 @@ export interface CacheSessionEntry {
   adaptiveTier?: 0 | 1 | 2;
   lastRequestAt?: number;
   lastCacheRead?: number;
+  lastIdleGapMs?: number;
+  lastBustTurn?: boolean;
+  observedMissTtlMs?: number;
+  observedHitTtlMs?: number;
 }
 
 function hash(input: string): string {
@@ -129,13 +133,29 @@ export class ContextCache {
     const entry=this.sessions.get(`${kind}:${sessionID}`);
     return !!(entry&&entry.plannedDrops.size>0);
   }
-  /** Record latest provider cache.read tokens from session.step.ended for warm/cold detection. */
+  /** Record latest provider cache.read tokens from session.step.ended for warm/cold detection and observed TTL adaptation. */
   observeCacheRead(sessionID: unknown, cacheRead: unknown): void {
     if(typeof sessionID!=='string'||!sessionID)return;
     if(typeof cacheRead!=='number'||!Number.isFinite(cacheRead)||cacheRead<0)return;
     this.observedCacheReads.delete(sessionID);
     if(this.observedCacheReads.size>=128)this.observedCacheReads.delete(this.observedCacheReads.keys().next().value as string);
     this.observedCacheReads.set(sessionID,cacheRead);
+    const entry=this.sessions.get(`context:${sessionID}`);
+    if(entry&&!entry.lastBustTurn&&typeof entry.lastIdleGapMs==='number'&&entry.lastIdleGapMs>=15_000){
+      if(cacheRead===0){
+        const bound=Math.min(3_600_000,Math.max(30_000,entry.lastIdleGapMs));
+        entry.observedMissTtlMs=entry.observedMissTtlMs!==undefined?Math.min(entry.observedMissTtlMs,bound):bound;
+        if(entry.observedHitTtlMs!==undefined&&entry.observedHitTtlMs>=entry.observedMissTtlMs){
+          entry.observedHitTtlMs=undefined;
+        }
+      }else if(cacheRead>0){
+        const grown=Math.min(3_600_000,Math.round(entry.lastIdleGapMs*1.1));
+        entry.observedHitTtlMs=entry.observedHitTtlMs!==undefined?Math.max(entry.observedHitTtlMs,grown):grown;
+        if(entry.observedMissTtlMs!==undefined&&entry.observedMissTtlMs<=entry.lastIdleGapMs){
+          entry.observedMissTtlMs=undefined;
+        }
+      }
+    }
   }
   begin(event: any, opts: any, pressure: any, kind: string = 'context', now: number = Date.now()): CacheGate {
     const sid=event?.sessionID;
@@ -147,11 +167,17 @@ export class ContextCache {
     const inStartBand=typeof pressure?.ratio==='number'&&pressure.ratio>=opts.pressureStartRatio;
     let crossedStartBand=false;
     const prevAt=entry?.lastRequestAt;
-    const ttlMs=typeof opts?.cacheTtlMs==='number'&&Number.isFinite(opts.cacheTtlMs)&&opts.cacheTtlMs>0?opts.cacheTtlMs:0;
+    const baseTtlMs=typeof opts?.cacheTtlMs==='number'&&Number.isFinite(opts.cacheTtlMs)&&opts.cacheTtlMs>0?opts.cacheTtlMs:0;
+    let ttlMs=baseTtlMs;
+    if(ttlMs>0&&entry){
+      if(entry.observedMissTtlMs!==undefined)ttlMs=Math.min(ttlMs,entry.observedMissTtlMs);
+      else if(entry.observedHitTtlMs!==undefined&&entry.observedHitTtlMs>ttlMs)ttlMs=Math.min(3_600_000,entry.observedHitTtlMs);
+    }
+    const idleGapMs=prevAt!==undefined?Math.max(0,now-prevAt):undefined;
     const observedRead=kind==='context'?this.observedCacheReads.get(sid):undefined;
     if(kind==='context'&&observedRead!==undefined)this.observedCacheReads.delete(sid);
     const forceFlush=kind==='context'&&this.flushRequests.delete(sid);
-    const idleCold=kind==='context'&&ttlMs>0&&prevAt!==undefined&&(now-prevAt)>=ttlMs;
+    const idleCold=kind==='context'&&ttlMs>0&&idleGapMs!==undefined&&idleGapMs>=ttlMs;
     const missCold=kind==='context'&&observedRead===0&&prevAt!==undefined;
     const coldCache=idleCold||missCold||forceFlush;
     const warmCache=kind==='context'&&!coldCache&&!changed&&observedRead!==undefined&&observedRead>0;
@@ -172,7 +198,7 @@ export class ContextCache {
           }
         }catch{/* best-effort hydration */}
       }
-      entry={identity,plannedDrops:hydrated,hydratedDrops:hydrated.size>0?new Set(hydrated):undefined,startBandAdmitted:inStartBand,adaptiveTier,lastRequestAt:now,lastCacheRead:observedRead};
+      entry={identity,plannedDrops:hydrated,hydratedDrops:hydrated.size>0?new Set(hydrated):undefined,startBandAdmitted:inStartBand,adaptiveTier,lastRequestAt:now,lastCacheRead:observedRead,lastIdleGapMs:undefined,lastBustTurn:true};
     }else if(changed){
       // A model/tool/system change is a natural provider-cache rebuild: it may
       // admit new decisions, but previously committed drops must keep replaying.
@@ -184,8 +210,14 @@ export class ContextCache {
       entry.adaptiveTier=adaptiveTier;
       entry.lastRequestAt=now;
       entry.lastCacheRead=observedRead;
+      entry.lastIdleGapMs=undefined;
+      entry.lastBustTurn=true;
+      entry.observedMissTtlMs=undefined;
+      entry.observedHitTtlMs=undefined;
     }else{
       entry.lastRequestAt=now;
+      entry.lastIdleGapMs=idleGapMs;
+      entry.lastBustTurn=forceFlush;
       entry.adaptiveTier=adaptiveTier;
       if(observedRead!==undefined)entry.lastCacheRead=observedRead;
       if(!inStartBand){
@@ -235,6 +267,7 @@ export class ContextCache {
           if(!entry.plannedDrops.has(id))newlyAdded.push(id);
           entry.plannedDrops.add(id);
         }
+        if(newlyAdded.length>0)entry.lastBustTurn=true;
         // In-place eviction keeps the Set handed out by begin() valid.
         while(entry.plannedDrops.size>MAX_PLANNED)
           entry.plannedDrops.delete(entry.plannedDrops.values().next().value as string);

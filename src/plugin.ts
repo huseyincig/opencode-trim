@@ -661,7 +661,19 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
   const lastModelBySession=new Map<string, string>();
   const lastOverheadBySession=new Map<string, number>();
   const pendingAppliedChars=new Map<string, number>();
+  const sessionCharsPerToken=new Map<string, number>();
   const nativeSeeded=new Set<string>();
+  const updateSessionCpt=(sid: string | undefined, p: any, allow: boolean): void => {
+    if(!allow||!sid||!p||p.mediaPresent)return;
+    if(typeof p.reportedTokens!=='number'||!Number.isFinite(p.reportedTokens)||p.reportedTokens<500)return;
+    if(typeof p.estimatedChars!=='number'||!Number.isFinite(p.estimatedChars)||p.estimatedChars<3000)return;
+    const sample=Math.min(6,Math.max(1.5,p.estimatedChars/p.reportedTokens));
+    const prev=sessionCharsPerToken.get(sid);
+    const next=prev===undefined?sample:prev*0.75+sample*0.25;
+    sessionCharsPerToken.delete(sid);
+    if(sessionCharsPerToken.size>=128)sessionCharsPerToken.delete(sessionCharsPerToken.keys().next().value as string);
+    sessionCharsPerToken.set(sid,next);
+  };
   const modelKeyOf=(m: any): string => (obj(m)&&typeof m.providerID==='string'&&typeof m.id==='string'?`${m.providerID}/${m.id}`:'');
   const nativeTokensOf=(t: any): number | undefined=>{
     if(!obj(t))return undefined;
@@ -714,8 +726,8 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }catch{return true;}
   };
   const isAuxContextKind=(event: any): boolean => event?.kind==='title'||event?.kind==='generate'||event?.kind==='compaction';
-  const contextStats=(event: any, pressure: any)=>observe((s: any)=>{
-    const cpt=!pressure.mediaPresent&&typeof pressure.reportedTokens==='number'&&pressure.reportedTokens>=500&&typeof pressure.estimatedChars==='number'&&pressure.estimatedChars>=3000
+  const contextStats=(event: any, pressure: any, allowCptSample: boolean = true)=>observe((s: any)=>{
+    const cpt=allowCptSample&&!pressure.mediaPresent&&typeof pressure.reportedTokens==='number'&&pressure.reportedTokens>=500&&typeof pressure.estimatedChars==='number'&&pressure.estimatedChars>=3000
       ? Math.min(6,Math.max(1.5,pressure.estimatedChars/pressure.reportedTokens))
       : undefined;
     s.recordContext({
@@ -751,7 +763,10 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       if(disposed)return;
       const rawNat=sid?nativeBySession.get(sid):undefined;
       const nat=rawNat&&(!rawNat.modelKey||!curModelKey||rawNat.modelKey===curModelKey)?rawNat:undefined;
-      const nativeInfo=nat?{tokens:new Map([[nat.id,nat.tokens]]),baselineChars:nat.baselineChars,...(nat.overheadTokens!==undefined?{baselineOverheadTokens:nat.overheadTokens}:{})}:undefined;
+      const sessionCpt=sid?sessionCharsPerToken.get(sid):undefined;
+      const nativeInfo=nat
+        ? {tokens:new Map([[nat.id,nat.tokens]]),baselineChars:nat.baselineChars,...(nat.overheadTokens!==undefined?{baselineOverheadTokens:nat.overheadTokens}:{}),...(sessionCpt!==undefined?{charsPerToken:sessionCpt}:{})}
+        : (sessionCpt!==undefined?{charsPerToken:sessionCpt}:undefined);
       const pressure=estimateRequest(event,modelLimits,opts,nativeInfo);
       if(sid&&kind==='context'){
         if(curModelKey){
@@ -802,10 +817,15 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
         ? {...nativeInfo!,baselineChars:result.replayedChars}
         : nativeInfo;
       const postPressure=(kind==='context'&&result.pruned>0)?estimateRequest(event,modelLimits,opts,postNativeInfo):pressure;
+      const postAppliedChars=kind==='context'?sumPrunedMsgChars(event?.messages):0;
+      let hasNewDrops=false;
       if(sid&&kind==='context'){
+        const prevBaseline=nat?.baselineChars??0;
+        hasNewDrops=postAppliedChars>prevBaseline&&(nat?true:result.pruned>0);
+        updateSessionCpt(sid,postPressure,!hasNewDrops);
         pendingAppliedChars.delete(sid);
         if(pendingAppliedChars.size>=128)pendingAppliedChars.delete(pendingAppliedChars.keys().next().value as string);
-        pendingAppliedChars.set(sid,sumPrunedMsgChars(event?.messages));
+        pendingAppliedChars.set(sid,postAppliedChars);
       }
       if(sid&&typeof postPressure.ratio==='number'){
         sessionPressure.delete(sid);
@@ -860,7 +880,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       observe((s: any)=>{
         // A native compaction request is not the live model context; only record live context metrics on primary context turns.
         if(kind==='context'){
-          contextStats(event,postPressure);
+          contextStats(event,postPressure,!hasNewDrops);
           s.recordPrune({sessionID:sessionOf(event),pruned:result.pruned,removedChars:result.removedChars,
             reason:result.reason,allowNewDrops:gate.allowNewDrops});
         }
@@ -872,7 +892,11 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       if(disposed||foreignEvent(event)||isAuxContextKind(event))return;
       await ensureModelLimit(ctx,modelLimits,event?.model,modelLookups);
       if(disposed)return;
-      contextStats(event,estimateRequest(event,modelLimits,opts));
+      const sid=sessionOf(event);
+      const sessionCpt=sid?sessionCharsPerToken.get(sid):undefined;
+      const p=estimateRequest(event,modelLimits,opts,sessionCpt!==undefined?{charsPerToken:sessionCpt}:undefined);
+      updateSessionCpt(sid,p,true);
+      contextStats(event,p);
     }catch{/* stats are best effort */}
   };
   const resetSessionState=(sid: unknown)=>{
@@ -885,7 +909,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     autoCompactState.delete(sid);
     sessionIsChild.delete(sid);
     reduceQueue.delete(sid);
-    nativeBySession.delete(sid);lastModelBySession.delete(sid);lastOverheadBySession.delete(sid);pendingAppliedChars.delete(sid);nativeSeeded.delete(sid);
+    nativeBySession.delete(sid);lastModelBySession.delete(sid);lastOverheadBySession.delete(sid);pendingAppliedChars.delete(sid);sessionCharsPerToken.delete(sid);nativeSeeded.delete(sid);
     observe((s: any)=>s.forgetSession?.(sid));
     try{forgetMemorySession?.(sid);}catch{/* ignore */}
   };
@@ -1187,6 +1211,6 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     if(memoryStop)await Promise.resolve().then(memoryStop).catch(()=>{});
     await Promise.allSettled(registrations.reverse().map(reg=>Promise.resolve().then(()=>reg.dispose())));
     await dispose();
-    cache.setPersistence(null);cache.clear();dedupeRing.clear();workingState.clear();sessionPressure.clear();autoCompactState.clear();sessionIsChild.clear();reduceQueue.clear();nativeBySession.clear();lastModelBySession.clear();lastOverheadBySession.clear();pendingAppliedChars.clear();nativeSeeded.clear();modelLimits.clear();resetModelLookupAttempts(modelLookups);activeVault=null;
+    cache.setPersistence(null);cache.clear();dedupeRing.clear();workingState.clear();sessionPressure.clear();autoCompactState.clear();sessionIsChild.clear();reduceQueue.clear();nativeBySession.clear();lastModelBySession.clear();lastOverheadBySession.clear();pendingAppliedChars.clear();sessionCharsPerToken.clear();nativeSeeded.clear();modelLimits.clear();resetModelLookupAttempts(modelLookups);activeVault=null;
   };
 }

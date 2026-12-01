@@ -1,8 +1,20 @@
 
+export interface ModelCostTier {
+  tierSize?: number;
+  input: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
 export interface ModelLimitEntry {
   context?: number;
   input?: number;
   output?: number;
+  cost?: ModelCostTier[];
+}
+export interface ModelCacheEconomics {
+  writeOverheadRatio: number;
+  cacheReadRatio: number;
+  source: 'event-model' | 'model-catalog' | 'default';
 }
 export interface ResolvedModelLimit {
   context: number | undefined;
@@ -39,6 +51,7 @@ export interface PressureEstimate {
   /** Token count the ratio is based on: real provider tokens when available, else the byte estimate. */
   effectiveTokens: number;
   overheadTokens?: number;
+  cacheWriteOverheadRatio?: number;
   breakdown?: ContextBreakdown;
   diagnostics?: ContextDiagnostics;
 }
@@ -54,6 +67,68 @@ export function recordPrunedMsgChars(msg: unknown, deltaChars: number): void {
 }
 export function getPrunedMsgChars(msg: unknown): number {
   return obj(msg) ? (PRUNED_MSG_CHARS.get(msg) ?? 0) : 0;
+}
+function asNonNegNum(n: unknown): number | undefined {
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1_000_000 ? n : undefined;
+}
+function parseCostTiers(raw: unknown): ModelCostTier[] | undefined {
+  const list = Array.isArray(raw) ? raw : obj(raw) ? [raw] : null;
+  if (!list || list.length === 0) return undefined;
+  const out: ModelCostTier[] = [];
+  for (const item of list.slice(0, 16)) {
+    if (!obj(item)) continue;
+    const input = asNonNegNum(item.input);
+    if (input === undefined || input <= 0) continue;
+    const cache = obj(item.cache) ? item.cache : undefined;
+    const cacheRead = asNonNegNum(cache?.read ?? item.cacheRead ?? item.cache_read);
+    const cacheWrite = asNonNegNum(cache?.write ?? item.cacheWrite ?? item.cache_write);
+    const tierSize = obj(item.tier) && item.tier.type === 'context' ? asPositiveInt(item.tier.size) : undefined;
+    out.push({
+      ...(tierSize !== undefined ? { tierSize } : {}),
+      input,
+      ...(cacheRead !== undefined ? { cacheRead } : {}),
+      ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+/**
+ * Derive warm-cache break-even writeOverheadRatio dynamically from OpenCode V2 Model.Info.cost tiers.
+ * Zero hardcoded provider/brand names: anchored so standard 1.25x-write / 0.10x-read models yield 0.25,
+ * zero-discount models yield 0, and 2.0x extended-write tiers yield ~0.41.
+ */
+export function resolveModelCacheEconomics(
+  event: any,
+  modelLimits: Map<string, ModelLimitEntry> = new Map(),
+  effectiveTokens?: number,
+): ModelCacheEconomics {
+  const direct = parseCostTiers(event?.model?.cost);
+  const id = event?.model?.id;
+  const provider = event?.model?.providerID;
+  const fromCatalog = typeof id === 'string' && typeof provider === 'string'
+    ? modelLimits.get(`${provider}/${id}`)?.cost
+    : undefined;
+  const tiers = direct ?? (Array.isArray(fromCatalog) && fromCatalog.length > 0 ? fromCatalog : undefined);
+  const source: ModelCacheEconomics['source'] = direct ? 'event-model' : tiers ? 'model-catalog' : 'default';
+  if (!tiers) return { writeOverheadRatio: 0.25, cacheReadRatio: 0.1, source: 'default' };
+  const tokens = typeof effectiveTokens === 'number' && Number.isFinite(effectiveTokens) && effectiveTokens > 0 ? effectiveTokens : 0;
+  let chosen: ModelCostTier | undefined;
+  let baseTier: ModelCostTier | undefined;
+  for (const t of tiers) {
+    if (t.tierSize === undefined) {
+      if (!baseTier) baseTier = t;
+    } else if (tokens >= t.tierSize) {
+      if (!chosen || (chosen.tierSize ?? 0) < t.tierSize) chosen = t;
+    }
+  }
+  const active = chosen ?? baseTier ?? tiers[0];
+  const inp = active.input;
+  const readRate = active.cacheRead !== undefined ? Math.min(inp, active.cacheRead) : inp;
+  const writeRate = active.cacheWrite !== undefined && active.cacheWrite > 0 ? active.cacheWrite : inp;
+  const rebuildDelta = Math.max(0, writeRate - readRate) / inp;
+  const scaled = Math.min(1.0, Math.max(0, Math.round((rebuildDelta * (0.25 / 1.15)) * 1000) / 1000));
+  const cacheReadRatio = Math.min(1.0, Math.max(0, Math.round((readRate / inp) * 1000) / 1000));
+  return { writeOverheadRatio: scaled, cacheReadRatio, source };
 }
 function asPositiveInt(n: unknown): number | undefined { return typeof n === 'number' && Number.isSafeInteger(n)&&n>0&&n<=10_000_000 ? n:undefined; }
 export function resolveModelLimit(event: any, modelLimits: Map<string, ModelLimitEntry> = new Map(), options: any = {}): ResolvedModelLimit {
@@ -86,8 +161,11 @@ export function resolveModelLimit(event: any, modelLimits: Map<string, ModelLimi
   return out;
 }
 /** Bytes are treated conservatively for mostly UTF-8 text, without expensive tokenizer dependencies. */
-export function estimateTokens(text: unknown): number {
+export function estimateTokens(text: unknown, charsPerToken?: number): number {
   if(typeof text!=='string') return 0;
+  if(typeof charsPerToken==='number' && Number.isFinite(charsPerToken) && charsPerToken>=1.5 && charsPerToken<=6.0) {
+    return Math.ceil(text.length/charsPerToken)+4;
+  }
   const bytes=Buffer.byteLength(text,'utf8');
   return Math.ceil(bytes/3)+4;
 }
@@ -108,7 +186,7 @@ const MEDIA_ITEM_TOKENS = 1200;
  * estimatedChars, toolChars, or bytes/3 token counts; instead marks mediaPresent
  * and charges a realistic bounded flat token estimate per media attachment.
  */
-function measurePart(root: unknown, maxChars: number = 600_000): { chars: number; tokens: number; media: boolean } {
+function measurePart(root: unknown, maxChars: number = 600_000, charsPerToken?: number): { chars: number; tokens: number; media: boolean } {
   let chars = 0;
   let tokens = 0;
   let media = false;
@@ -126,7 +204,7 @@ function measurePart(root: unknown, maxChars: number = 600_000): { chars: number
       if (chars >= maxChars) return;
       const slice = v.length > maxChars - chars ? v.slice(0, maxChars - chars) : v;
       chars += slice.length;
-      tokens += estimateTokens(slice);
+      tokens += estimateTokens(slice, charsPerToken);
       return;
     }
     if (typeof v === 'number' || typeof v === 'boolean') {
@@ -205,8 +283,8 @@ function extractMsgReportedTokens(msg: any): number | undefined {
   return undefined;
 }
 /** Only estimates model-visible text; media tokens are not predictable from these hooks. */
-/** Real provider token counts keyed by assistant message id (e.g. from session.step.ended), plus drops and overhead baseline already reflected in them. */
-export interface NativeTokenInfo { tokens: Map<string, number>; baselineChars?: number; baselineOverheadTokens?: number }
+/** Real provider token counts keyed by assistant message id (e.g. from session.step.ended), plus drops, overhead baseline, and session-calibrated density. */
+export interface NativeTokenInfo { tokens?: Map<string, number>; baselineChars?: number; baselineOverheadTokens?: number; charsPerToken?: number }
 export function sumPrunedMsgChars(messages: unknown): number {
   if(!Array.isArray(messages)) return 0;
   let total=0;
@@ -215,6 +293,9 @@ export function sumPrunedMsgChars(messages: unknown): number {
 }
 export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitEntry>, options: any, native?: NativeTokenInfo): PressureEstimate {
   const model=resolveModelLimit(event,modelLimits,options);
+  const calibratedCpt=typeof native?.charsPerToken==='number' && Number.isFinite(native.charsPerToken) && native.charsPerToken>=1.5 && native.charsPerToken<=6.0
+    ? native.charsPerToken
+    : undefined;
   let estimatedTokens=0;
   let estimatedChars=0; // visible text chars counted by the same walk as estimatedTokens
   let overheadTokens=0;
@@ -238,7 +319,7 @@ export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitE
         : limitedStringify(part);
     estimatedChars+=text.length;
     systemChars+=text.length;
-    const tok=estimateTokens(text);
+    const tok=estimateTokens(text,calibratedCpt);
     estimatedTokens+=tok;
     overheadTokens+=tok;
   }
@@ -260,7 +341,7 @@ export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitE
       const rtext=msg.reasoning_content.slice(0,600_000);
       estimatedChars+=rtext.length;
       chatChars+=rtext.length;
-      msgTokens+=estimateTokens(rtext);
+      msgTokens+=estimateTokens(rtext,calibratedCpt);
     }
     const content=msg?.content;
     if(typeof content==='string') {
@@ -269,11 +350,11 @@ export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitE
       if(isToolMsg){ toolChars+=text.length; addToolChars(msg?.tool??msg?.name??role,text.length); }
       else if(isSysMsg) systemChars+=text.length;
       else chatChars+=text.length;
-      msgTokens+=estimateTokens(text);
+      msgTokens+=estimateTokens(text,calibratedCpt);
     } else if(Array.isArray(content)) {
       for(const part of content) {
         if(!obj(part)) continue;
-        const measured=measurePart(part);
+        const measured=measurePart(part,600_000,calibratedCpt);
         if(measured.media) mediaPresent=true;
         estimatedChars+=measured.chars;
         if(isToolMsg||isToolPart(part)){ toolChars+=measured.chars; addToolChars(part.toolName??part.name??part.tool??msg?.toolName??msg?.tool??role,measured.chars); }
@@ -285,14 +366,14 @@ export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitE
     estimatedTokens+=msgTokens;
     let reported=extractMsgReportedTokens(msg);
     let fromNative=false;
-    if(reported===undefined&&native&&typeof msg?.id==='string'){
+    if(reported===undefined&&native?.tokens&&typeof msg?.id==='string'){
       const v=native.tokens.get(msg.id);
       if(typeof v==='number'&&Number.isFinite(v)&&v>0){reported=v;fromNative=true;}
     }
     if(reported!==undefined){
       // Real counts already include drops applied in the request they measured; only newer drops are subtracted.
       const newlyPruned=fromNative?Math.max(0,prunedCharsSoFar-(native?.baselineChars??0)):prunedCharsSoFar;
-      const reclaimedTokens=Math.floor(newlyPruned/3);
+      const reclaimedTokens=Math.floor(newlyPruned/(calibratedCpt??3));
       lastReportedBase=Math.max(0,reported-reclaimedTokens);
       lastFromNative=fromNative;
       trailingAfterReported=0;
@@ -309,7 +390,7 @@ export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitE
     toolSchemaChars+=len;
     estimatedChars+=len;
     systemChars+=len;
-    const tok=estimateTokens(name)+estimateTokens(text);
+    const tok=estimateTokens(name,calibratedCpt)+estimateTokens(text,calibratedCpt);
     estimatedTokens+=tok;
     overheadTokens+=tok;
   }
@@ -330,10 +411,13 @@ export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitE
   const reserve=Math.max(0,rawReserve-uncappedHeadroom);
   const usable=context && context>reserve ? context-reserve:undefined;
   const ratio=usable ? effectiveTokens/usable:undefined;
+  const econ=resolveModelCacheEconomics(event,modelLimits,effectiveTokens);
   const out: PressureEstimate = {estimatedTokens,estimatedChars,modelContext:context,
     ...(model.uncappedContext!==undefined?{uncappedModelContext:model.uncappedContext}:{}),
     modelSource:model.source,usableTokens:usable,
-    ratio,estimated:true,mediaPresent,effectiveTokens,overheadTokens,breakdown:{systemChars,chatChars,toolChars},
+    ratio,estimated:true,mediaPresent,effectiveTokens,overheadTokens,
+    ...(econ.source!=='default'?{cacheWriteOverheadRatio:econ.writeOverheadRatio}:{}),
+    breakdown:{systemChars,chatChars,toolChars},
     diagnostics:{toolSchemaChars,toolCount,topTools}};
   if(reportedTokens!==undefined) out.reportedTokens=reportedTokens;
   return out;
@@ -347,7 +431,9 @@ export async function discoverModelLimits(ctx: any): Promise<Map<string, ModelLi
     const items=Array.isArray(response)?response:Array.isArray(response?.data)?response.data:[];
     for(const model of items.slice(0,2000)) {
       if(typeof model?.providerID==='string'&&typeof model.id==='string'&&model.limit) {
-        result.set(`${model.providerID}/${model.id}`,model.limit);
+        const cost=parseCostTiers(model.cost);
+        const entry: ModelLimitEntry = cost ? {...model.limit,cost} : model.limit;
+        result.set(`${model.providerID}/${model.id}`,entry);
       }
     }
   } catch { /* No model list: do not fabricate a context window. */ }

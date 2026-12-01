@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.10 — 2026-12-01
+
+- **EWMA-Calibrated Context Pressure & Post-Prune Token Accuracy (`src/pressure.ts`, `src/plugin.ts`)**:
+  - Wired per-session EWMA `charsPerToken` calibration (`[1.5, 6.0]`, `alpha = 0.25`, preserved across compactions and active even when `tui.enabled: false`) directly into `estimateRequest()` and `estimateTokens()` — replacing hardcoded `/ 3` for both `reclaimedTokens` post-prune accounting and unpruned/trailing text estimation.
+  - Updated session EWMA calibration strictly on provider-confirmed turns (skipping newly pruned turns to avoid circular estimation drift), eliminating false `autoCompact` triggers on dense code/JSON sessions where `/ 3` previously under-credited reclaimed tokens and preventing inflated prose estimates from overriding embedded token counts.
+- **Dynamic Model-Cost Cache Break-Even & Observed Cache TTL (`src/pressure.ts`, `src/prune.ts`, `src/cache.ts`)**:
+  - Extended `discoverModelLimits()` to parse OpenCode V2 `Model.Info.cost` tiers (`input`, `cache.read`, `cache.write`, context `tier.size`) and added `resolveModelCacheEconomics()` to derive `writeOverheadRatio` dynamically with zero hardcoded provider names (flat/no-discount models `→ 0`, 50%-discount/0-write-surcharge `→ ~0.11`, 1.25x-write/0.10x-read baseline `→ 0.25`, 2.0x-write extended tiers `→ ~0.41`), propagating `cacheWriteOverheadRatio` directly into `evaluateCacheBreakEven()`.
+  - Added self-adapting observed TTL bounds in `ContextCache.observeCacheRead()` so verified shorter cache expirations (`cache.read === 0` without a prior bust) open cold-cache windows proactively while verified longer warm hits (`cache.read > 0` past `cacheTtlMs`) avoid premature cold assumptions (explicit `cacheTtlMs: 0` remains disabled).
+- **Documentation & Verification Alignment (`README.md`, `AUDIT.md`, `CHANGELOG.md`)**:
+  - Synchronized `README.md` and `AUDIT.md` version badges, test counts, TUI views, `pruneDelegationBriefs` documentation, and cache/pressure architecture notes to `v0.13.10`.
+- **Verification:** **`692 / 692`** tests passing across 41 suites (`npm run check` — strict `tsc --noEmit`, `dist/` + TUI emit, 123-file syntax + 17-file canonical mesh SHA-256 verification, +4 new calibration & cache-economics regression tests, `npm run bench`, `npm run pack:dry`, zero circular imports, and hygiene check).
+
 ## 0.13.9 — 2026-12-01
 
 - **Self-Calibrating Token Density & Real Prompt-Cache Hit Rate (`src/plugin.ts`, `src/stats.ts`, `src/tui-model.ts`)**:

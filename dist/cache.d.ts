@@ -29,6 +29,10 @@ export interface CacheSessionEntry {
     adaptiveTier?: 0 | 1 | 2;
     lastRequestAt?: number;
     lastCacheRead?: number;
+    lastIdleGapMs?: number;
+    lastBustTurn?: boolean;
+    observedMissTtlMs?: number;
+    observedHitTtlMs?: number;
 }
 export declare function requestIdentity(event: any): string;
 /**
@@ -51,7 +55,7 @@ export declare class ContextCache {
     setPersistence(adapter: CachePersistence | null): void;
     requestFlush(sessionID: unknown): boolean;
     hasPlannedDrops(sessionID: unknown, kind?: string): boolean;
-    /** Record latest provider cache.read tokens from session.step.ended for warm/cold detection. */
+    /** Record latest provider cache.read tokens from session.step.ended for warm/cold detection and observed TTL adaptation. */
     observeCacheRead(sessionID: unknown, cacheRead: unknown): void;
     begin(event: any, opts: any, pressure: any, kind?: string, now?: number): CacheGate;
     resetSession(sessionID: unknown): void;

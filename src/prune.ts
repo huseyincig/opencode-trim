@@ -2035,6 +2035,7 @@ export function pruneContext(event: any, options: any, settings: any = {}): Prun
             isColdCache:false,
             isCritical:false,
             minSavingsChars:minFloor,
+            ...(typeof settings.pressure?.cacheWriteOverheadRatio==='number'?{writeOverheadRatio:settings.pressure.cacheWriteOverheadRatio}:{}),
           }).allow;
       if(!allow){
         const replays=operations.filter(e=>plannedDrops.has(e.id));
