@@ -229,3 +229,86 @@ test('memory section: counters per session, provider values, off state', () => {
   const m = on.snapshot('s').memory;
   assert.deepEqual([m.active, m.error, m.searches], [false, 'setup-failed', null]);
 });
+
+test('compaction banks pruning totals monotonically and accumulates totalReducedTokens across compactions', () => {
+  const { stats } = mk();
+  // Window 1: prune 5 drops (12,000 chars), then compact 400k -> 75k (-325k tok)
+  stats.recordContext({ sessionID: 's', ...ctxOf({ estimatedTokens: 400_000, estimatedChars: 1_200_000 }) });
+  stats.recordPrune({ sessionID: 's', pruned: 5, removedChars: 12_000, reason: 'pruned', allowNewDrops: true });
+  stats.recordCompactionEvent({ sessionID: 's', type: 'started' });
+  stats.recordCompactionEvent({ sessionID: 's', type: 'ended', reason: 'manual' });
+  stats.recordContext({ sessionID: 's', ...ctxOf({ estimatedTokens: 75_000, estimatedChars: 225_000 }) });
+
+  let snap = stats.snapshot('s');
+  assert.equal(snap.pruning.drops, 0, 'active drops reset after compaction');
+  assert.equal(snap.pruning.removedChars, 0, 'active removedChars reset after compaction');
+  assert.equal(snap.pruning.totalDrops, 5, 'cumulative totalDrops preserved across compaction');
+  assert.equal(snap.pruning.totalRemovedChars, 12_000, 'cumulative totalRemovedChars preserved across compaction');
+  assert.equal(snap.compaction.totalReducedTokens, 325_000);
+
+  // Window 2: prune 3 drops (18,000 chars), then compact 350k -> 70k (-280k tok)
+  stats.recordContext({ sessionID: 's', ...ctxOf({ estimatedTokens: 350_000, estimatedChars: 1_050_000 }) });
+  stats.recordPrune({ sessionID: 's', pruned: 3, removedChars: 18_000, reason: 'pruned', allowNewDrops: true });
+  snap = stats.snapshot('s');
+  assert.equal(snap.pruning.drops, 3);
+  assert.equal(snap.pruning.totalDrops, 8);
+  assert.equal(snap.pruning.totalRemovedChars, 30_000);
+
+  stats.recordCompactionEvent({ sessionID: 's', type: 'started' });
+  stats.recordCompactionEvent({ sessionID: 's', type: 'ended', reason: 'manual' });
+  stats.recordContext({ sessionID: 's', ...ctxOf({ estimatedTokens: 70_000, estimatedChars: 210_000 }) });
+
+  snap = stats.snapshot('s');
+  assert.equal(snap.pruning.drops, 0);
+  assert.equal(snap.pruning.removedChars, 0);
+  assert.equal(snap.pruning.totalDrops, 8);
+  assert.equal(snap.pruning.totalRemovedChars, 30_000);
+  assert.equal(snap.compaction.totalReducedTokens, 605_000);
+});
+
+test('stats persistence callbacks fire only on actual deltas and memoryProvider forwards session savings', () => {
+  const events: any[] = [];
+  const stats = createTrimStats({ options: parseOptions({ memory: { enabled: true, dbPath: ':memory:' } }), emit: () => {} });
+  stats.setPersistence({
+    addToolSaved: (sid: string, kind: string, chars: number) => events.push(['tool', sid, kind, chars]),
+    updatePruneActive: (sid: string, chars: number, drops: number) => events.push(['prune', sid, chars, drops]),
+    bankCompactionPrune: (sid: string) => events.push(['bank', sid]),
+  });
+  stats.recordTool({ sessionID: 's', kind: 'shell', changed: false, savedChars: 0 });
+  stats.recordTool({ sessionID: 's', kind: 'shell', changed: true, savedChars: 1500 });
+  stats.recordTool({ sessionID: 's', kind: 'filtering', changed: true, savedChars: 400 });
+  stats.recordPrune({ sessionID: 's', pruned: 4, removedChars: 9000, reason: 'pruned', allowNewDrops: true });
+  // Identical replay turn must NOT trigger redundant persistence write
+  stats.recordPrune({ sessionID: 's', pruned: 4, removedChars: 9000, reason: 'pruned', allowNewDrops: false });
+  stats.recordCompactionEvent({ sessionID: 's', type: 'ended', reason: 'manual' });
+
+  assert.deepEqual(events, [
+    ['tool', 's', 'shell', 1500],
+    ['tool', 's', 'filtering', 400],
+    ['prune', 's', 9000, 4],
+    ['bank', 's'],
+  ]);
+
+  stats.setMemoryState({ active: true });
+  stats.setMemoryProvider(() => ({
+    summaries: 4,
+    lastSummaryAt: 77,
+    dbBytes: 2048,
+    sessionCompactions: 4,
+    sessionManualCompactions: 4,
+    sessionAutoCompactions: 0,
+    sessionCompactionReducedTokens: 1_254_570,
+    sessionSavedChars: 185_000,
+    sessionShellSavedChars: 50_000,
+    sessionFilterSavedChars: 15_000,
+    sessionPruneSavedChars: 120_000,
+    sessionPruneDrops: 42,
+  }));
+  const mem = stats.snapshot('s').memory;
+  assert.equal(mem.sessionCompactionReducedTokens, 1_254_570);
+  assert.equal(mem.sessionSavedChars, 185_000);
+  assert.equal(mem.sessionShellSavedChars, 50_000);
+  assert.equal(mem.sessionFilterSavedChars, 15_000);
+  assert.equal(mem.sessionPruneSavedChars, 120_000);
+  assert.equal(mem.sessionPruneDrops, 42);
+});

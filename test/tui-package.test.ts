@@ -8,7 +8,7 @@ const tsx = readFileSync(new URL("src/tui.tsx", root), "utf8")
 const peers = ["@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"]
 
 test("package exposes ./tui and keeps existing exports", () => {
-  assert.equal(pkg.version, "0.13.6")
+  assert.equal(pkg.version, "0.13.7")
   assert.deepEqual(pkg.exports["./tui"], { types: "./dist/tui.d.ts", default: "./dist/tui.js" })
   assert.deepEqual(pkg.exports["./rpc"], { types: "./dist/stats-rpc.d.ts", default: "./dist/stats-rpc.js" })
   for (const k of [".", "./core", "./prune", "./pressure"]) {
@@ -156,4 +156,12 @@ test("tui performance: zero JSON.stringify in messageBreakdown, server breakdown
   assert.equal((tsx.match(/messageBreakdown\(list\)/g) ?? []).length, 1)
   assert.match(tsx, /messageListKey\(list\)/)
   assert.match(tsx, /IDLE_TICK_MS/)
+})
+
+test("visual layout: expanded body and composition bar align flush-left and track cache.write in list key", () => {
+  assert.match(tsx, /const EXPANDED_BAR_WIDTH = (?:3[89]|[4-9]\d)/)
+  assert.match(tsx, /justifyContent="flex-start"/)
+  assert.match(tsx, /overflow="hidden"/)
+  assert.doesNotMatch(tsx, /flexDirection="column"\s+paddingLeft=\{1\}\s+paddingRight=\{1\}/)
+  assert.match(tsx, /tokens\?\.cache\?\.write/)
 })

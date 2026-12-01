@@ -33,7 +33,7 @@ function withTimeout(promise, ms = RPC_TIMEOUT_MS) {
   });
 }
 const COLLAPSED_BAR_WIDTH = 14;
-const EXPANDED_BAR_WIDTH = 34;
+const EXPANDED_BAR_WIDTH = 38;
 const REFRESH_EVENTS = ["session.compaction.started", "session.compaction.ended", "session.compaction.failed", "session.step.ended", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"];
 const RELOAD_EVENTS = ["plugin.updated", "model.updated", "provider.updated"];
 function messageListKey(list) {
@@ -45,8 +45,9 @@ function messageListKey(list) {
   const status = typeof last?.status === "string" ? last.status : "";
   const inp = typeof last?.tokens?.input === "number" ? last.tokens.input : -1;
   const cr = typeof last?.tokens?.cache?.read === "number" ? last.tokens.cache.read : -1;
-  const parts = Array.isArray(last?.parts) ? last.parts.length : Array.isArray(last?.content) ? last.content.length : -1;
-  return `${len}:${id}:${status}:${inp}:${cr}:${parts}`;
+  const cw = typeof last?.tokens?.cache?.write === "number" ? last.tokens.cache.write : -1;
+  const parts = Array.isArray(last?.parts) && last.parts.length > 0 ? last.parts.length : Array.isArray(last?.content) && last.content.length > 0 ? last.content.length : Array.isArray(last?.parts) || Array.isArray(last?.content) ? 0 : -1;
+  return `${len}:${id}:${status}:${inp}:${cr}:${cw}:${parts}`;
 }
 function normDir(v) {
   if (typeof v !== "string" || !v) return undefined;
@@ -689,14 +690,15 @@ export default Plugin.define({
                 _$insertNode(_el$18, _el$20);
                 _$setProp(_el$18, "width", "100%");
                 _$setProp(_el$18, "flexDirection", "column");
-                _$setProp(_el$18, "paddingLeft", 1);
-                _$setProp(_el$18, "paddingRight", 1);
+                _$setProp(_el$18, "paddingLeft", 0);
+                _$setProp(_el$18, "paddingRight", 0);
                 _$setProp(_el$18, "gap", 0);
                 _$setProp(_el$19, "width", "100%");
                 _$setProp(_el$19, "flexDirection", "row");
-                _$setProp(_el$19, "justifyContent", "center");
+                _$setProp(_el$19, "justifyContent", "flex-start");
                 _$setProp(_el$19, "alignItems", "center");
                 _$setProp(_el$19, "flexShrink", 0);
+                _$setProp(_el$19, "overflow", "hidden");
                 _$setProp(_el$19, "marginTop", 1);
                 _$insert(_el$19, _$createComponent(SegmentedBar, {
                   get segments() {

@@ -47,7 +47,8 @@ function nativeTokensFromContext(c: any): number | undefined {
     const input = typeof t.input === 'number' && Number.isFinite(t.input) && t.input >= 0 ? t.input : undefined;
     if (input === undefined) continue;
     const read = obj(t.cache) && typeof t.cache.read === 'number' && Number.isFinite(t.cache.read) ? Math.max(0, t.cache.read) : 0;
-    const total = Math.trunc(input + read);
+    const write = obj(t.cache) && typeof t.cache.write === 'number' && Number.isFinite(t.cache.write) ? Math.max(0, t.cache.write) : 0;
+    const total = Math.trunc(input + read + write);
     if (total > 0) return total;
   }
   return undefined;
@@ -67,8 +68,11 @@ const DATA_URI_RE = /^data:[^;,\s]{1,80};base64,/i;
 function normalizeMessages(list: any[]): any[] {
   const out = [];
   for (const m of list.slice(0, MAX_MESSAGES)) {
-    if (!obj(m) || m.content !== undefined && m.content !== null) { out.push(m); continue; }
-    if (typeof m.text === 'string') out.push({ ...m, content: m.text });
+    const emptyArr = Array.isArray(m?.content) && m.content.length === 0;
+    if (!obj(m) || (m.content !== undefined && m.content !== null && !emptyArr)) { out.push(m); continue; }
+    if (Array.isArray(m.parts) && m.parts.length > 0) out.push({ ...m, content: m.parts });
+    else if (typeof m.text === 'string' && m.text.length > 0) out.push({ ...m, content: m.text });
+    else if (typeof m.text === 'string') out.push({ ...m, content: m.text });
     else if (Array.isArray(m.parts)) out.push({ ...m, content: m.parts });
     else out.push(m);
   }
@@ -246,7 +250,18 @@ export async function setupMemory(ctx: any, opts: any, hooks?: any): Promise<() 
         store.clearPruneDecisions(project, sessionID);
       },
     };
-    callHook(hooks?.onReady, { project, store, dbPath, vault, pruneDecisions, forgetSession });
+    const sessionStats = {
+      addToolSaved(sessionID: string, kind: 'shell' | 'filtering', chars: number): void {
+        store.addSessionToolSaved(project, sessionID, kind, chars);
+      },
+      updatePruneActive(sessionID: string, chars: number, drops: number): void {
+        store.updateSessionPruneActive(project, sessionID, chars, drops);
+      },
+      bankCompactionPrune(sessionID: string): void {
+        store.bankSessionCompactionPrune(project, sessionID);
+      },
+    };
+    callHook(hooks?.onReady, { project, store, dbPath, vault, pruneDecisions, sessionStats, forgetSession });
     const isAgentAllowed = (holder: any): boolean => {
       const agent = agentOf(holder);
       if (deny.size && (!agent || deny.has(agent))) return false;

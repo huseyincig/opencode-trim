@@ -46,7 +46,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number = RPC_TIMEOUT_MS): Promi
   })
 }
 const COLLAPSED_BAR_WIDTH = 14
-const EXPANDED_BAR_WIDTH = 34
+const EXPANDED_BAR_WIDTH = 38
 const REFRESH_EVENTS = [
   "session.compaction.started",
   "session.compaction.ended",
@@ -67,8 +67,13 @@ function messageListKey(list: unknown): string {
   const status = typeof last?.status === "string" ? last.status : ""
   const inp = typeof last?.tokens?.input === "number" ? last.tokens.input : -1
   const cr = typeof last?.tokens?.cache?.read === "number" ? last.tokens.cache.read : -1
-  const parts = Array.isArray(last?.parts) ? last.parts.length : Array.isArray(last?.content) ? last.content.length : -1
-  return `${len}:${id}:${status}:${inp}:${cr}:${parts}`
+  const cw = typeof last?.tokens?.cache?.write === "number" ? last.tokens.cache.write : -1
+  const parts = Array.isArray(last?.parts) && last.parts.length > 0
+    ? last.parts.length
+    : Array.isArray(last?.content) && last.content.length > 0
+      ? last.content.length
+      : Array.isArray(last?.parts) || Array.isArray(last?.content) ? 0 : -1
+  return `${len}:${id}:${status}:${inp}:${cr}:${cw}:${parts}`
 }
 
 function normDir(v: unknown): string | undefined {
@@ -562,8 +567,8 @@ export default Plugin.define({
                   <text fg={tone("warning")} flexShrink={0} wrapMode="none">{" " + header().marker}</text>
                 </Show>
               </box>
-              <box width="100%" flexDirection="column" paddingLeft={1} paddingRight={1} gap={0}>
-                <box width="100%" flexDirection="row" justifyContent="center" alignItems="center" flexShrink={0} marginTop={1}>
+              <box width="100%" flexDirection="column" paddingLeft={0} paddingRight={0} gap={0}>
+                <box width="100%" flexDirection="row" justifyContent="flex-start" alignItems="center" flexShrink={0} overflow="hidden" marginTop={1}>
                   <SegmentedBar
                     segments={expandedSegments()}
                     sysColor={sysColor()}

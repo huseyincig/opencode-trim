@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.7 — 2026-12-01
+
+- **Accurate Restart- & Compaction-Safe Sidebar / `/trim` Accounting (`src/stats.ts`, `src/memory-store.ts`, `src/memory.ts`, `src/plugin.ts`, `src/tui-model.ts`)**:
+  - **Compaction Banking & Reclaimed Token Tracking (`src/stats.ts`, `src/memory-store.ts`):** `recordCompactionEvent('ended')` now banks active `pruning.drops` / `removedChars` into monotonic session totals (`totalDrops`, `totalRemovedChars`) before resetting the active post-compaction window, and `compaction.totalReducedTokens` + `sessionCompactionsStmt` aggregate verified `context_before_tokens - context_after_tokens` savings across all compactions in the session without requiring any schema change on `history`.
+  - **Persisted Privacy-Safe `session_stats` Table (`src/memory-store.ts`, `src/memory.ts`, `src/plugin.ts`):** Added an idempotent `session_stats` SQLite table (integer counters only; zero paths, commands, queries, or text; created across all `initSchema()` branches and pruned by `retentionDays`) persisting additive shell/filter savings, replay-safe monotonic active prune counts, and compaction-banked prune totals across server restarts (`Ctrl+R`) with zero extra writes on unchanged replay turns.
+  - **Monotonic `Saved` Merge & Reclaimed Compaction Tokens in Sidebar and `/trim` (`src/tui-model.ts`):** Eliminated the `else if` shadowing bug where a tiny post-restart live save (`-400 chars`) hid larger persisted session/vault savings; `Saved` now merges live, DB `session_stats`, and DB session vault totals monotonically and displays estimated token equivalents alongside chars (`-131k chars · ~44k tok`), while `Compactions` surfaces verified reclaimed compaction tokens (`4 manual · -1.3M tok`).
+- **Real OpenCode V2 Live-Session Shape Fixes (`src/tui-model.ts`, `src/memory.ts`, `src/tui.tsx`)**:
+  - Fixed `messageBreakdown()` (`src/tui-model.ts`) and `normalizeMessages()` (`src/memory.ts`) for real V2 host messages where `assistant` records carry `content: []` alongside non-empty `parts: [...]` and `user`/`synthetic` records carry `text` alongside `parts: []` (which previously caused `messageBreakdown()` to return `null` on post-restart host fallback); added `"metadata"` to `MEASURE_SKIP_KEYS` so internal metadata is excluded from `toolChars`; aligned `messageListKey()` to prefer non-empty `parts`/`content`.
+  - Included `tokens.cache.write` in `nativeContextTokens()` (`src/tui-model.ts`), `nativeTokensFromContext()` (`src/memory.ts`), and `messageListKey()` (`src/tui.tsx`) so cold-cache and post-compaction writes report accurate native context usage.
+- **Flush-Left Expanded Sidebar Composition Bar (`src/tui.tsx`)**:
+  - Aligned the expanded sidebar body (`paddingLeft={0} paddingRight={0}`) and segmented composition bar (`justifyContent="flex-start"`, `overflow="hidden"`, `EXPANDED_BAR_WIDTH = 38`) flush with column 0 alongside the header toggle and stat rows.
+- **Verification:** **`680 / 680`** tests passing across 40 suites (`npm run check` — strict `tsc --noEmit`, `dist/` + TUI emit, 123-file syntax + 17-file canonical mesh SHA-256 verification, +8 new regression tests, `npm run bench`, `npm run pack:dry`, and read-only disposable-copy live V2 session replay).
+
 ## 0.13.6 — 2026-12-01
 
 - **Canonical Manifest-Verified Plugin Mesh Migration (`mesh/`, `src/prune.ts`, `src/plugin.ts`, `scripts/check.ts`)**:

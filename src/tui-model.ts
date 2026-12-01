@@ -80,11 +80,22 @@ export function normalizeSnapshot(raw: any): any {
         : [],
     },
     filtering: { known: b(f.known) === true, runs: n(f.runs), changed: n(f.changed), savedChars: n(f.savedChars) },
-    pruning: { known: b(p.known) === true, calls: n(p.calls), drops: n(p.drops), removedChars: n(p.removedChars), lastReason: safeText(p.lastReason), lastAt: n(p.lastAt), allowNewDrops: b(p.allowNewDrops) },
+    pruning: {
+      known: b(p.known) === true,
+      calls: n(p.calls),
+      drops: n(p.drops),
+      removedChars: n(p.removedChars),
+      totalDrops: n(p.totalDrops),
+      totalRemovedChars: n(p.totalRemovedChars),
+      lastReason: safeText(p.lastReason),
+      lastAt: n(p.lastAt),
+      allowNewDrops: b(p.allowNewDrops),
+    },
     cache: { policy: safeText(ca.policy, 12), allowNewDrops: b(ca.allowNewDrops), at: n(ca.at) },
     compaction: {
       known: b(co.known) === true, running: b(co.running), autoEvents: n(co.autoEvents), manualEvents: n(co.manualEvents), failedEvents: n(co.failedEvents),
       lastAt: n(co.lastAt), lastReason: safeText(co.lastReason, 10), beforeTokens: n(co.beforeTokens), afterTokens: n(co.afterTokens), reducedTokens: n(co.reducedTokens),
+      totalReducedTokens: n(co.totalReducedTokens),
       beforeChars: n(co.beforeChars), afterChars: n(co.afterChars), reducedChars: n(co.reducedChars), reducedRatio: n(co.reducedRatio),
       afterRatio: n(co.afterRatio), verification: safeText(co.verification, 16),
     },
@@ -95,8 +106,14 @@ export function normalizeSnapshot(raw: any): any {
       lastSummaryAt: n(m.lastSummaryAt), dbBytes: n(m.dbBytes),
       vaultRefs: n(m.vaultRefs), vaultChars: n(m.vaultChars),
       sessionCompactions: n(m.sessionCompactions), sessionAutoCompactions: n(m.sessionAutoCompactions), sessionManualCompactions: n(m.sessionManualCompactions),
+      sessionCompactionReducedTokens: n(m.sessionCompactionReducedTokens),
       sessionLastCompactionAt: n(m.sessionLastCompactionAt), sessionLastCompactionReason: m.sessionLastCompactionReason === "auto" || m.sessionLastCompactionReason === "manual" ? m.sessionLastCompactionReason : null,
       sessionFirstAt: n(m.sessionFirstAt), sessionVaultRefs: n(m.sessionVaultRefs), sessionVaultChars: n(m.sessionVaultChars),
+      sessionSavedChars: n(m.sessionSavedChars),
+      sessionShellSavedChars: n(m.sessionShellSavedChars),
+      sessionFilterSavedChars: n(m.sessionFilterSavedChars),
+      sessionPruneSavedChars: n(m.sessionPruneSavedChars),
+      sessionPruneDrops: n(m.sessionPruneDrops),
     },
   }
 }
@@ -134,8 +151,9 @@ export function nativeContextTokens(messages: unknown): number | null {
     if (!isObj(m) || m.type !== "assistant" || !isObj(m.tokens)) continue
     const input = n(m.tokens.input)
     if (input === null) continue
-    const cache = isObj(m.tokens.cache) ? n(m.tokens.cache.read) : null
-    return Math.max(0, input + (cache ?? 0))
+    const cacheRead = isObj(m.tokens.cache) ? Math.max(0, n(m.tokens.cache.read) ?? 0) : 0
+    const cacheWrite = isObj(m.tokens.cache) ? Math.max(0, n(m.tokens.cache.write) ?? 0) : 0
+    return Math.max(0, input + cacheRead + cacheWrite)
   }
   return null
 }
@@ -184,13 +202,14 @@ function contextMetrics(snap: any, native: number | null = null, nativeLimit: nu
 }
 
 function totalSaved(snap: any): number | null {
-  const parts: Array<[boolean, number | null]> = [[snap.shell.known, snap.shell.savedChars], [snap.filtering.known, snap.filtering.savedChars], [snap.pruning.known, snap.pruning.removedChars]]
+  const pruneSaved = snap.pruning.totalRemovedChars ?? snap.pruning.removedChars
+  const parts: Array<[boolean, number | null]> = [[snap.shell.known, snap.shell.savedChars], [snap.filtering.known, snap.filtering.savedChars], [snap.pruning.known, pruneSaved]]
   let sum = 0, any = false
   for (const [k, v] of parts) if (k && v !== null) { sum += v; any = true }
   return any ? sum : null
 }
 
-export const TRIM_VERSION = "0.13.6"
+export const TRIM_VERSION = "0.13.7"
 
 export const SECTION_TITLES: Record<string, string> = { context: "Context", optimization: "Optimization", compaction: "Compaction", memory: "Memory" }
 
@@ -416,7 +435,7 @@ export function nextViewMode(mode: TrimViewMode): TrimViewMode {
 
 // Host-side fallback breakdown from loaded session messages (after the last completed compaction).
 const MEASURE_SKIP_KEYS = new Set([
-  "type", "role", "status", "id", "sessionID", "messageID", "callID", "time", "tokens", "signature", "toolCallId", "toolName", "uri", "base64", "blob", "bytes",
+  "type", "role", "status", "id", "sessionID", "messageID", "callID", "time", "tokens", "signature", "toolCallId", "toolName", "uri", "base64", "blob", "bytes", "metadata",
 ])
 const MEASURE_MEDIA_TYPES = new Set(["media", "image", "file"])
 const MEASURE_DATA_URI = /^data:[^;,\s]{1,80};base64,/i
@@ -474,7 +493,11 @@ export function messageBreakdown(messages: unknown): SidebarBreakdown | null {
       toolChars += measure(m.text ?? m.content ?? m.output ?? m.parts)
       continue
     }
-    const content = Array.isArray(m.content) ? m.content : Array.isArray(m.parts) ? m.parts : null
+    const content = Array.isArray(m.content) && m.content.length > 0
+      ? m.content
+      : Array.isArray(m.parts) && m.parts.length > 0
+        ? m.parts
+        : null
     if (content) {
       for (let j = 0; j < content.length && budget > 0; j++) {
         const part = content[j]
@@ -718,18 +741,26 @@ export function buildSidebarModel(raw: any, now: number = Date.now(), options: a
     source: best.source,
   }
 
-  // Session-scoped savings: live session savedChars/drops, or persisted DB session vault chars after restart.
+  // Session-scoped savings: merge live session totals, persisted DB session_stats, and DB session vault chars monotonically
+  // so small post-restart/post-compaction deltas never shadow cumulative session savings.
   const liveSaved = snap ? totalSaved(snap) : null
-  const liveDrops = snap?.pruning?.known ? (snap.pruning.drops ?? 0) : 0
+  const liveDrops = snap?.pruning?.known ? (snap.pruning.totalDrops ?? snap.pruning.drops ?? 0) : 0
+  const dbSessSavedChars = mem?.sessionSavedChars ?? 0
+  const dbSessPruneDrops = mem?.sessionPruneDrops ?? 0
   const dbSessVaultRefs = mem?.sessionVaultRefs ?? 0
   const dbSessVaultChars = mem?.sessionVaultChars ?? 0
+  const effectiveSavedChars = Math.max(liveSaved ?? 0, dbSessSavedChars, dbSessVaultChars)
+  const effectiveDrops = Math.max(liveDrops, dbSessPruneDrops)
+  const liveCompReduced = Math.max(
+    k?.totalReducedTokens ?? 0,
+    k?.reducedTokens !== null && k?.reducedTokens !== undefined && k.reducedTokens > 0 ? k.reducedTokens : 0,
+  )
+  const compReducedTokens = Math.max(liveCompReduced, mem?.sessionCompactionReducedTokens ?? 0)
   let savedText = "saved 0"
-  if (liveSaved !== null && liveSaved > 0) {
-    savedText = `saved -${fmtChars(liveSaved)} chars`
-  } else if (liveDrops > 0) {
-    savedText = `saved ${fmtCount(liveDrops)} drops`
-  } else if (dbSessVaultChars > 0) {
-    savedText = `saved -${fmtChars(dbSessVaultChars)} chars`
+  if (effectiveSavedChars > 0) {
+    savedText = `saved -${fmtChars(effectiveSavedChars)} chars`
+  } else if (effectiveDrops > 0) {
+    savedText = `saved ${fmtCount(effectiveDrops)} drops`
   } else if (dbSessVaultRefs > 0) {
     savedText = `saved ${fmtCount(dbSessVaultRefs)} vault`
   }
@@ -811,26 +842,33 @@ export function buildSidebarModel(raw: any, now: number = Date.now(), options: a
     },
   ]
 
-  const savedValue = liveSaved !== null && liveSaved > 0
-    ? `-${fmtChars(liveSaved)} chars`
-    : liveDrops > 0
-      ? `${fmtCount(liveDrops)} drops`
-      : dbSessVaultChars > 0
-        ? `-${fmtChars(dbSessVaultChars)} chars`
-        : dbSessVaultRefs > 0
-          ? `${fmtCount(dbSessVaultRefs)} vault`
-          : "0"
+  const savedParts = effectiveSavedChars > 0
+    ? (effectiveSavedChars >= 3000
+        ? [`-${fmtChars(effectiveSavedChars)} chars`, `~${fmtCount(Math.round(effectiveSavedChars / 3))} tok`]
+        : [`-${fmtChars(effectiveSavedChars)} chars`])
+    : effectiveDrops > 0
+      ? [`${fmtCount(effectiveDrops)} drops`]
+      : dbSessVaultRefs > 0
+        ? [`${fmtCount(dbSessVaultRefs)} vault`]
+        : ["0"]
+  const savedValue = savedParts.join(" | ")
+  const compRowLabel = compReducedTokens > 0 && !comp.running ? compSummary.replace(/ compact$/, "") : compSummary
+  const compRowParts = [
+    compRowLabel,
+    ...(compReducedTokens > 0 && !comp.running ? [`-${fmtCount(compReducedTokens)} tok`] : []),
+    ...(comp.failed > 0 ? [`${fmtCount(comp.failed)} failed`] : []),
+  ]
   const detailRows: SidebarStatRow[] = [
     { key: "context", label: "Context", parts: contextFullParts, value: contextFullParts.join(" | "), tone: known ? "base" : "muted" },
     { key: "session", label: "Session", parts: [sessionAge ?? "--"], value: sessionAge ?? "--", tone: sessionAge ? "base" : "muted" },
     {
       key: "compactions",
       label: "Compactions",
-      parts: [compSummary, ...(comp.failed > 0 ? [`${fmtCount(comp.failed)} failed`] : [])],
-      value: [compSummary, ...(comp.failed > 0 ? [`${fmtCount(comp.failed)} failed`] : [])].join(" | "),
+      parts: compRowParts,
+      value: compRowParts.join(" | "),
       tone: comp.running ? "warning" : comp.failed > 0 && comp.count === 0 ? "error" : comp.count > 0 ? "base" : "muted",
     },
-    { key: "saved", label: "Saved", parts: [savedValue], value: savedValue, tone: savedValue === "0" ? "muted" : "success" },
+    { key: "saved", label: "Saved", parts: savedParts, value: savedValue, tone: savedValue === "0" ? "muted" : "success" },
   ]
   if (effectivePolicy) {
     detailRows.push({ key: "cache", label: "Cache", parts: [effectivePolicy], value: effectivePolicy, tone: cacheTone })
@@ -938,15 +976,28 @@ export function buildGainReport(raw: any, now: number = Date.now(), options: any
         lines.push(`Compaction check: WARNING grew (${pair})`)
       }
     }
-    const sh = snap.shell.known ? `${fmtCount(snap.shell.runs ?? 0)} runs (-${fmtChars(snap.shell.savedChars ?? 0)} chars)` : "off"
-    const fi = snap.filtering.known ? `${fmtCount(snap.filtering.runs ?? 0)} runs (-${fmtChars(snap.filtering.savedChars ?? 0)} chars)` : "off"
-    const pr = snap.pruning.known ? `${fmtCount(snap.pruning.drops ?? 0)} drops (-${fmtChars(snap.pruning.removedChars ?? 0)} chars)` : "off"
-    const total = totalSaved(snap) ?? 0
+    const shSaved = Math.max(snap.shell.savedChars ?? 0, snap.memory.sessionShellSavedChars ?? 0)
+    const fiSaved = Math.max(snap.filtering.savedChars ?? 0, snap.memory.sessionFilterSavedChars ?? 0)
+    const prSaved = Math.max(snap.pruning.totalRemovedChars ?? snap.pruning.removedChars ?? 0, snap.memory.sessionPruneSavedChars ?? 0)
+    const prDrops = Math.max(snap.pruning.totalDrops ?? snap.pruning.drops ?? 0, snap.memory.sessionPruneDrops ?? 0)
+    const sh = snap.shell.known ? `${fmtCount(snap.shell.runs ?? 0)} runs (-${fmtChars(shSaved)} chars)` : "off"
+    const fi = snap.filtering.known ? `${fmtCount(snap.filtering.runs ?? 0)} runs (-${fmtChars(fiSaved)} chars)` : "off"
+    const pr = snap.pruning.known ? `${fmtCount(prDrops)} drops (-${fmtChars(prSaved)} chars)` : "off"
+    const total = Math.max(totalSaved(snap) ?? 0, snap.memory.sessionSavedChars ?? 0, snap.memory.sessionVaultChars ?? 0)
     const estTok = Math.round(total / 3)
     lines.push(`Savings: -${fmtChars(total)} chars (~${fmtCount(estTok)} tokens)`)
     lines.push(`  shell: ${sh}`)
     lines.push(`  filter: ${fi}`)
     lines.push(`  prune: ${pr}`)
+    const compReduced = Math.max(
+      snap.compaction.totalReducedTokens ?? 0,
+      snap.compaction.reducedTokens !== null && snap.compaction.reducedTokens > 0 ? snap.compaction.reducedTokens : 0,
+      snap.memory.sessionCompactionReducedTokens ?? 0,
+    )
+    if (compReduced > 0) {
+      const compRow = model.detailRows.find((r) => r.key === "compactions")
+      lines.push(`Compactions: ${compRow ? compRow.parts[0] : "session"} (-${fmtCount(compReduced)} tokens reclaimed)`)
+    }
     const activeShell = snap.shell.active ?? 0
     if (activeShell > 0) {
       const fmtSec = (ms: number): string => ms >= 60_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.max(0, Math.round(ms / 1000))}s`

@@ -623,3 +623,34 @@ for (const [label, withGet, expectInjected] of [
     await stop();
   });
 }
+
+test('compaction context estimation handles real V2 messages with empty content: [] + non-empty parts and cache.write tokens', async () => {
+  const h = harness({ memory: { enabled: true }, dbPath: ':memory:' });
+  h.ctx.session.context = async () => [
+    { type: 'compaction', status: 'completed' },
+    {
+      type: 'assistant',
+      content: [],
+      parts: [{ type: 'text', text: 'x'.repeat(9000) }],
+      tokens: { input: 100, cache: { read: 0, write: 150_000 } },
+    },
+  ];
+  let store;
+  const stop = await setupMemory(h.ctx, parseOptions(h.ctx.options), { onReady: ({ store: s }) => { store = s; } });
+  h.push({ type: 'session.compaction.started', sessionID: 's-v2', location: { directory: '/proj/a' } });
+  await tick();
+  h.push(ended({ id: 'ev-v2', sessionID: 's-v2', reason: 'manual', text: '## Objective\nv2 cache write test\n' }));
+  await tick(); await tick();
+  // Now simulate next context hook with empty content: [] + parts: [...] and NO native tokens (fallback estimator)
+  const afterEv = {
+    sessionID: 's-v2',
+    location: { directory: '/proj/a' },
+    system: [],
+    messages: [{ type: 'assistant', content: [], parts: [{ type: 'text', text: 'y'.repeat(6000) }] }],
+  };
+  for (const fn of h.ctxHooks) await fn(afterEv);
+  const stats = store.sidebarStats('/proj/a', 's-v2');
+  // before = 150,100 (includes cache.write!), after ~= 2,000 -> reduced > 140,000
+  assert.ok(stats.sessionCompactionReducedTokens > 140_000, `expected >140k reduced tokens, got ${stats.sessionCompactionReducedTokens}`);
+  await stop();
+});

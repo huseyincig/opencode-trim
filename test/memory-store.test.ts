@@ -777,3 +777,57 @@ test('getVault enforces strict trm_<32 hex> ref format before SQLite', () => {
   s.close();
   t.done();
 });
+
+test('sidebarStats aggregates compaction reduced tokens and persists monotonic session_stats across reopen and pre-upgrade DBs', () => {
+  const t = tmp();
+  mkdirSync(join(t.dir, 'sub'), { recursive: true });
+  // Create a pre-upgrade DB (existing history + vault tables, NO session_stats table yet)
+  const pre = new DatabaseSync(t.path);
+  pre.exec(`
+    CREATE TABLE history (
+      id INTEGER PRIMARY KEY, event_id TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT,
+      model TEXT, reason TEXT, created_at INTEGER NOT NULL, text TEXT NOT NULL,
+      tokens_json TEXT, context_before_tokens INTEGER, context_after_tokens INTEGER,
+      UNIQUE(project, event_id)
+    );
+    INSERT INTO history (event_id, project, session_id, reason, created_at, text, context_before_tokens, context_after_tokens)
+    VALUES
+      ('e1', '/proj', 'ses-1', 'manual', 1000000, 'summary one', 409913, 74177),
+      ('e2', '/proj', 'ses-1', 'manual', 2000000, 'summary two', 400369, 81735),
+      ('e3', '/proj', 'ses-1', 'manual', 3000000, 'summary grown', 50000, 60000),
+      ('e4', '/other', 'ses-1', 'manual', 3500000, 'other project', 900000, 10000);
+  `);
+  pre.close();
+
+  const s1 = openMemoryStore({ dbPath: t.path, project: '/proj', retentionDays: 36500 });
+  const initial = s1.sidebarStats('/proj', 'ses-1', 4_000_000);
+  assert.equal(initial.sessionCompactions, 3);
+  assert.equal(initial.sessionCompactionReducedTokens, (409913 - 74177) + (400369 - 81735));
+  assert.equal(initial.sessionSavedChars, 0);
+
+  // Record shell, filtering, and active pruning; verify replay idempotency and compaction banking
+  s1.addSessionToolSaved('/proj', 'ses-1', 'shell', 50_000, 4_000_000);
+  s1.addSessionToolSaved('/proj', 'ses-1', 'filtering', 12_000, 4_000_000);
+  s1.updateSessionPruneActive('/proj', 'ses-1', 30_000, 8, 4_000_000);
+  s1.updateSessionPruneActive('/proj', 'ses-1', 30_000, 8, 4_000_000); // replay must not double-count
+  s1.bankSessionCompactionPrune('/proj', 'ses-1', 4_000_000);
+  s1.updateSessionPruneActive('/proj', 'ses-1', 10_000, 3, 4_000_000);
+  s1.close();
+
+  // Reopen (simulating Ctrl+R server restart) and add a tiny 400-char save
+  const s2 = openMemoryStore({ dbPath: t.path, project: '/proj', retentionDays: 36500 });
+  s2.addSessionToolSaved('/proj', 'ses-1', 'filtering', 400, 4_100_000);
+  const afterRestart = s2.sidebarStats('/proj', 'ses-1', 4_200_000);
+  assert.equal(afterRestart.sessionShellSavedChars, 50_000);
+  assert.equal(afterRestart.sessionFilterSavedChars, 12_400);
+  assert.equal(afterRestart.sessionPruneSavedChars, 40_000);
+  assert.equal(afterRestart.sessionPruneDrops, 11);
+  assert.equal(afterRestart.sessionSavedChars, 102_400);
+
+  // Project isolation: /other must not see /proj stats
+  const other = s2.sidebarStats('/other', 'ses-1', 4_200_000);
+  assert.equal(other.sessionSavedChars, 0);
+  assert.equal(other.sessionCompactionReducedTokens, 890_000);
+  s2.close();
+  t.done();
+});

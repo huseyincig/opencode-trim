@@ -1123,11 +1123,12 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     // Memory is optional; a failure must not disable Trim itself.
     try{
       memoryStop=await setupMemory(ctx,opts,{
-        onReady:({project,store,dbPath,vault,pruneDecisions,forgetSession}: any)=>{
+        onReady:({project,store,dbPath,vault,pruneDecisions,sessionStats,forgetSession}: any)=>{
           activeVault=vault??null;
           forgetMemorySession=typeof forgetSession==='function'?forgetSession:null;
           cache.setPersistence(pruneDecisions??null);
           if(stats){
+            stats.setPersistence(sessionStats??null);
             stats.setMemoryProvider((sid?: string)=>({
               ...(typeof store.sidebarStats==='function'?store.sidebarStats(project,sid):store.stats(project)),
               dbBytes:memoryDbBytes(dbPath),
@@ -1141,7 +1142,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
           activeVault=null;
           forgetMemorySession=null;
           cache.setPersistence(null);
-          if(stats){stats.setMemoryProvider(null);stats.setMemoryState({active:false});}
+          if(stats){stats.setPersistence(null);stats.setMemoryProvider(null);stats.setMemoryState({active:false});}
         },
         onCompactionEnded:(sid: string)=>{
           cache.resetSession(sid);

@@ -17,12 +17,13 @@ function newState(at: number): any {
     since: at, revision: 0,
     shell: { runs: 0, changed: 0, savedChars: 0 },
     filtering: { runs: 0, changed: 0, savedChars: 0 },
-    pruning: { calls: 0, drops: 0, removedChars: 0, lastReason: null, lastAt: null, allowNewDrops: null },
+    pruning: { calls: 0, drops: 0, removedChars: 0, archivedDrops: 0, archivedRemovedChars: 0, lastReason: null, lastAt: null, allowNewDrops: null },
     cache: { allowNewDrops: null, reason: null, at: null },
     context: null,
     compaction: {
       seen: false, running: false, autoEvents: 0, manualEvents: 0, failedEvents: 0, lastAt: null, lastReason: null,
       beforeTokens: null, beforeChars: null, afterTokens: null, afterChars: null, afterRatio: null, verification: null, awaitingAfter: false,
+      totalReducedTokens: 0,
     },
     memory: { searches: 0, searchResults: 0, recalls: 0, recallHits: 0, recallMisses: 0, recallChars: 0 },
   };
@@ -40,6 +41,7 @@ export function createTrimStats({
   let disposed = false;
   let memoryProvider: any = null;
   let shellObserverProvider: any = null;
+  let persistence: any = null;
   let memoryState: { active: boolean; error: string | null } = { active: false, error: null };
 
   const clock = () => { try { const t = now(); return Number.isFinite(t) ? t : Date.now(); } catch { return Date.now(); } };
@@ -136,11 +138,17 @@ export function createTrimStats({
           if ('sessionCompactions' in m) memory.sessionCompactions = intOf(m.sessionCompactions);
           if ('sessionAutoCompactions' in m) memory.sessionAutoCompactions = intOf(m.sessionAutoCompactions);
           if ('sessionManualCompactions' in m) memory.sessionManualCompactions = intOf(m.sessionManualCompactions);
+          if ('sessionCompactionReducedTokens' in m) memory.sessionCompactionReducedTokens = intOf(m.sessionCompactionReducedTokens);
           if ('sessionLastCompactionAt' in m) memory.sessionLastCompactionAt = numOf(m.sessionLastCompactionAt);
           if ('sessionLastCompactionReason' in m) memory.sessionLastCompactionReason = reasonOf(m.sessionLastCompactionReason, COMPACTION_REASONS);
           if ('sessionFirstAt' in m) memory.sessionFirstAt = numOf(m.sessionFirstAt);
           if ('sessionVaultRefs' in m) memory.sessionVaultRefs = intOf(m.sessionVaultRefs);
           if ('sessionVaultChars' in m) memory.sessionVaultChars = intOf(m.sessionVaultChars);
+          if ('sessionSavedChars' in m) memory.sessionSavedChars = intOf(m.sessionSavedChars);
+          if ('sessionShellSavedChars' in m) memory.sessionShellSavedChars = intOf(m.sessionShellSavedChars);
+          if ('sessionFilterSavedChars' in m) memory.sessionFilterSavedChars = intOf(m.sessionFilterSavedChars);
+          if ('sessionPruneSavedChars' in m) memory.sessionPruneSavedChars = intOf(m.sessionPruneSavedChars);
+          if ('sessionPruneDrops' in m) memory.sessionPruneDrops = intOf(m.sessionPruneDrops);
         }
       } catch { /* provider failure leaves nulls */ }
     }
@@ -193,8 +201,18 @@ export function createTrimStats({
       })(),
       filtering: feature(s?.filtering ?? { runs: 0, changed: 0, savedChars: 0 }, !!o.toolFiltering),
       pruning: o.pruning
-        ? { known: true, calls: p?.calls ?? 0, drops: p?.drops ?? 0, removedChars: p?.removedChars ?? 0, lastReason: p?.lastReason ?? null, lastAt: p?.lastAt ?? null, allowNewDrops: p?.allowNewDrops ?? null }
-        : { known: false, calls: null, drops: null, removedChars: null, lastReason: null, lastAt: null, allowNewDrops: null },
+        ? {
+            known: true,
+            calls: p?.calls ?? 0,
+            drops: p?.drops ?? 0,
+            removedChars: p?.removedChars ?? 0,
+            totalDrops: (p?.archivedDrops ?? 0) + (p?.drops ?? 0),
+            totalRemovedChars: (p?.archivedRemovedChars ?? 0) + (p?.removedChars ?? 0),
+            lastReason: p?.lastReason ?? null,
+            lastAt: p?.lastAt ?? null,
+            allowNewDrops: p?.allowNewDrops ?? null,
+          }
+        : { known: false, calls: null, drops: null, removedChars: null, totalDrops: null, totalRemovedChars: null, lastReason: null, lastAt: null, allowNewDrops: null },
       cache: { policy: cachePolicy, allowNewDrops: s?.cache.allowNewDrops ?? null, at: s?.cache.at ?? null },
       compaction: {
         known: !!k?.seen, running: !!k?.running,
@@ -205,6 +223,7 @@ export function createTrimStats({
         beforeChars: k?.beforeChars ?? null, afterChars: k?.afterChars ?? null,
         reducedChars: bothChars ? k.beforeChars - k.afterChars : null,
         reducedRatio: bothChars && k.beforeChars > 0 ? (k.beforeChars - k.afterChars) / k.beforeChars : null,
+        ...(k?.seen && k.totalReducedTokens > 0 ? { totalReducedTokens: k.totalReducedTokens } : {}),
         ...(k?.afterRatio !== null && k?.afterRatio !== undefined ? { afterRatio: k.afterRatio } : {}),
         ...(k?.verification !== null && k?.verification !== undefined ? { verification: k.verification } : {}),
       },
@@ -220,11 +239,16 @@ export function createTrimStats({
     /** kind: 'shell' | 'filtering'; one eligible tool run. */
     recordTool({ sessionID, kind, changed: didChange, savedChars }: any = {}) {
       if (kind !== 'shell' && kind !== 'filtering') return false;
-      return mutate(sessionID, (s: any) => {
+      const delta = didChange === true ? (intOf(savedChars) ?? 0) : 0;
+      const ok = mutate(sessionID, (s: any) => {
         const c = s[kind];
         c.runs += 1;
-        if (didChange === true) { c.changed += 1; c.savedChars += intOf(savedChars) ?? 0; }
+        if (didChange === true) { c.changed += 1; c.savedChars += delta; }
       });
+      if (ok && delta > 0) {
+        try { persistence?.addToolSaved?.(sidOf(sessionID), kind, delta); } catch { /* best effort */ }
+      }
+      return ok;
     },
     recordContext({ sessionID, estimatedTokens, estimatedChars, usableTokens, limitTokens, ratio, source, media, breakdown, diagnostics }: any = {}) {
       return mutate(sessionID, (s: any) => {
@@ -261,6 +285,9 @@ export function createTrimStats({
           k.afterTokens = s.context.estimatedTokens;
           k.afterChars = s.context.estimatedChars;
           k.afterRatio = s.context.ratio;
+          if (k.beforeTokens !== null && k.afterTokens !== null && k.beforeTokens > k.afterTokens) {
+            k.totalReducedTokens += k.beforeTokens - k.afterTokens;
+          }
           const forceBand = numOf((options as any)?.pressureForceRatio) ?? 0.85;
           if (k.beforeTokens !== null && k.afterTokens !== null && k.afterTokens >= k.beforeTokens) {
             k.verification = 'grew';
@@ -277,25 +304,35 @@ export function createTrimStats({
       });
     },
     recordPrune({ sessionID, pruned, removedChars, reason, allowNewDrops }: any = {}) {
-      return mutate(sessionID, (s: any) => {
+      let increased = false;
+      let nextDrops = 0;
+      let nextChars = 0;
+      const ok = mutate(sessionID, (s: any) => {
         const at = clock();
         const p = s.pruning;
         p.calls += 1;
         // Track active net drops/removedChars for the current live context rather than
         // re-adding identical replayed drops on every turn (which inflated counts to millions
         // and jumped wildly across server restarts).
-        p.drops = intOf(pruned) ?? 0;
-        p.removedChars = intOf(removedChars) ?? 0;
+        nextDrops = intOf(pruned) ?? 0;
+        nextChars = intOf(removedChars) ?? 0;
+        if (nextChars > p.removedChars || nextDrops > p.drops) increased = true;
+        p.drops = nextDrops;
+        p.removedChars = nextChars;
         p.lastReason = reasonOf(reason, PRUNE_REASONS);
         p.lastAt = at;
         p.allowNewDrops = typeof allowNewDrops === 'boolean' ? allowNewDrops : null;
         s.cache = { allowNewDrops: p.allowNewDrops, reason: p.lastReason, at };
       });
+      if (ok && increased) {
+        try { persistence?.updatePruneActive?.(sidOf(sessionID), nextChars, nextDrops); } catch { /* best effort */ }
+      }
+      return ok;
     },
     /** type: 'started' | 'ended' | 'failed'; reason 'auto' | 'manual' (others counted nowhere but still mark lastAt). */
     recordCompactionEvent({ sessionID, type, reason }: any = {}) {
       if (type !== 'started' && type !== 'ended' && type !== 'failed') return false;
-      return mutate(sessionID, (s: any) => {
+      const ok = mutate(sessionID, (s: any) => {
         const k = s.compaction;
         const at = clock();
         k.seen = true;
@@ -318,10 +355,16 @@ export function createTrimStats({
         else if (r === 'manual') k.manualEvents += 1;
         k.lastReason = r;
         k.awaitingAfter = true;
-        // Compaction starts a fresh post-compaction context window: reset active prune counters.
+        // Bank active pruning savings into cumulative session totals before starting a fresh post-compaction window.
+        s.pruning.archivedDrops += s.pruning.drops;
+        s.pruning.archivedRemovedChars += s.pruning.removedChars;
         s.pruning.drops = 0;
         s.pruning.removedChars = 0;
       });
+      if (ok && type === 'ended') {
+        try { persistence?.bankCompactionPrune?.(sidOf(sessionID)); } catch { /* best effort */ }
+      }
+      return ok;
     },
     recordMemorySearch({ sessionID, results }: any = {}) {
       return mutate(sessionID, (s: any) => {
@@ -339,6 +382,7 @@ export function createTrimStats({
     },
     setMemoryProvider(fn: any) { memoryProvider = typeof fn === 'function' ? fn : null; },
     setShellObserverProvider(fn: any) { shellObserverProvider = typeof fn === 'function' ? fn : null; },
+    setPersistence(p: any) { persistence = p && typeof p === 'object' ? p : null; },
     setMemoryState({ active, error }: any = {}) {
       memoryState = { active: active === true, error: typeof error === 'string' && error ? error.slice(0, 64) : null };
       if (disposed || typeof emit !== 'function') return;

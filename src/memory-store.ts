@@ -486,7 +486,20 @@ const DERIVED_SQL = `
     created_at INTEGER NOT NULL,
     PRIMARY KEY (project, session_id, drop_id)
   );
-  CREATE INDEX IF NOT EXISTS prune_decisions_session ON prune_decisions(project, session_id, created_at);`;
+  CREATE INDEX IF NOT EXISTS prune_decisions_session ON prune_decisions(project, session_id, created_at);
+  CREATE TABLE IF NOT EXISTS session_stats (
+    project TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    shell_saved_chars INTEGER NOT NULL DEFAULT 0,
+    filter_saved_chars INTEGER NOT NULL DEFAULT 0,
+    prune_archived_chars INTEGER NOT NULL DEFAULT 0,
+    prune_active_chars INTEGER NOT NULL DEFAULT 0,
+    prune_archived_drops INTEGER NOT NULL DEFAULT 0,
+    prune_active_drops INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project, session_id)
+  );
+  CREATE INDEX IF NOT EXISTS session_stats_project_updated ON session_stats(project, updated_at);`;
 
 /** True when `history` still carries the legacy global UNIQUE(event_id) constraint. */
 function hasGlobalEventIdUnique(db: DatabaseSync): boolean {
@@ -621,6 +634,7 @@ export function openMemoryStore({
   let sessionVaultStatsStmt: any, pruneStmt: any, vaultDeleteExpiredRefStmt: any, vaultInsertStmt: any, vaultHasStmt: any;
   let vaultGetStmt: any, vaultListStmt: any, vaultSearchCountStmt: any, vaultSearchPageStmt: any, vaultCountStmt: any, vaultEvictStmt: any, vaultPruneStmt: any;
   let dropsLoadStmt: any, dropsInsertStmt: any, dropsCountStmt: any, dropsEvictStmt: any, dropsClearStmt: any, dropsPruneStmt: any;
+  let sessionStatsGetStmt: any, sessionStatsAddShellStmt: any, sessionStatsAddFilterStmt: any, sessionStatsUpdatePruneStmt: any, sessionStatsBankPruneStmt: any, sessionStatsPruneStmt: any;
   try {
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     db.exec('PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;');
@@ -695,6 +709,7 @@ export function openMemoryStore({
       SELECT count(*) AS c,
              sum(CASE WHEN reason = 'auto' THEN 1 ELSE 0 END) AS auto_c,
              sum(CASE WHEN reason = 'manual' THEN 1 ELSE 0 END) AS manual_c,
+             coalesce(sum(CASE WHEN context_before_tokens IS NOT NULL AND context_after_tokens IS NOT NULL AND context_before_tokens > context_after_tokens THEN context_before_tokens - context_after_tokens ELSE 0 END), 0) AS reduced_tokens,
              min(created_at) AS first_at,
              max(created_at) AS last_at
       FROM history
@@ -756,11 +771,47 @@ export function openMemoryStore({
       )`);
     dropsClearStmt = db.prepare('DELETE FROM prune_decisions WHERE project = ? AND session_id = ?');
     dropsPruneStmt = db.prepare('DELETE FROM prune_decisions WHERE created_at < ? AND project = ?');
+    sessionStatsGetStmt = db.prepare(`
+      SELECT shell_saved_chars, filter_saved_chars,
+             prune_archived_chars, prune_active_chars,
+             prune_archived_drops, prune_active_drops,
+             updated_at
+      FROM session_stats
+      WHERE project = ? AND session_id = ? AND updated_at >= ?`);
+    sessionStatsAddShellStmt = db.prepare(`
+      INSERT INTO session_stats (project, session_id, shell_saved_chars, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(project, session_id) DO UPDATE SET
+        shell_saved_chars = shell_saved_chars + excluded.shell_saved_chars,
+        updated_at = MAX(updated_at, excluded.updated_at)`);
+    sessionStatsAddFilterStmt = db.prepare(`
+      INSERT INTO session_stats (project, session_id, filter_saved_chars, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(project, session_id) DO UPDATE SET
+        filter_saved_chars = filter_saved_chars + excluded.filter_saved_chars,
+        updated_at = MAX(updated_at, excluded.updated_at)`);
+    sessionStatsUpdatePruneStmt = db.prepare(`
+      INSERT INTO session_stats (project, session_id, prune_active_chars, prune_active_drops, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(project, session_id) DO UPDATE SET
+        prune_active_chars = MAX(prune_active_chars, excluded.prune_active_chars),
+        prune_active_drops = MAX(prune_active_drops, excluded.prune_active_drops),
+        updated_at = MAX(updated_at, excluded.updated_at)`);
+    sessionStatsBankPruneStmt = db.prepare(`
+      UPDATE session_stats
+      SET prune_archived_chars = prune_archived_chars + prune_active_chars,
+          prune_active_chars = 0,
+          prune_archived_drops = prune_archived_drops + prune_active_drops,
+          prune_active_drops = 0,
+          updated_at = MAX(updated_at, ?)
+      WHERE project = ? AND session_id = ?`);
+    sessionStatsPruneStmt = db.prepare('DELETE FROM session_stats WHERE updated_at < ? AND project = ?');
     if (typeof project === 'string' && project) {
       const cutoff = Date.now() - retentionMs;
       pruneStmt.run(cutoff, project); // drop expired rows on open
       vaultPruneStmt.run(cutoff, project);
       dropsPruneStmt.run(cutoff, project);
+      sessionStatsPruneStmt.run(cutoff, project);
     }
   } catch (error) {
     try { db.close(); } catch {}
@@ -1024,8 +1075,11 @@ export function openMemoryStore({
         return {
           summaries: 0, lastSummaryAt: null, vaultRefs: 0, vaultChars: 0,
           sessionCompactions: null, sessionAutoCompactions: null, sessionManualCompactions: null,
+          sessionCompactionReducedTokens: null,
           sessionLastCompactionAt: null, sessionLastCompactionReason: null, sessionFirstAt: null,
           sessionVaultRefs: null, sessionVaultChars: null,
+          sessionSavedChars: null, sessionShellSavedChars: null, sessionFilterSavedChars: null,
+          sessionPruneSavedChars: null, sessionPruneDrops: null,
         };
       }
       const t = Number.isFinite(Number(now)) ? Number(now) : Date.now();
@@ -1036,16 +1090,23 @@ export function openMemoryStore({
       let sessionCompactions: number | null = null;
       let sessionAutoCompactions: number | null = null;
       let sessionManualCompactions: number | null = null;
+      let sessionCompactionReducedTokens: number | null = null;
       let sessionLastCompactionAt: number | null = null;
       let sessionLastCompactionReason: string | null = null;
       let sessionFirstAt: number | null = null;
       let sessionVaultRefs: number | null = null;
       let sessionVaultChars: number | null = null;
+      let sessionSavedChars: number | null = null;
+      let sessionShellSavedChars: number | null = null;
+      let sessionFilterSavedChars: number | null = null;
+      let sessionPruneSavedChars: number | null = null;
+      let sessionPruneDrops: number | null = null;
       if (sid) {
         const sc = sessionCompactionsStmt.get(statsProject, sid, cutoff) as any;
         sessionCompactions = Number(sc?.c ?? 0);
         sessionAutoCompactions = Number(sc?.auto_c ?? 0);
         sessionManualCompactions = Number(sc?.manual_c ?? 0);
+        sessionCompactionReducedTokens = Number(sc?.reduced_tokens ?? 0);
         sessionLastCompactionAt = sc?.last_at == null ? null : Number(sc.last_at);
         if (sessionCompactions > 0) {
           const lr = sessionLastReasonStmt.get(statsProject, sid, cutoff) as any;
@@ -1054,6 +1115,12 @@ export function openMemoryStore({
         const sv = sessionVaultStatsStmt.get(statsProject, sid, cutoff) as any;
         sessionVaultRefs = Number(sv?.c ?? 0);
         sessionVaultChars = Number(sv?.chars ?? 0);
+        const ss = sessionStatsGetStmt.get(statsProject, sid, cutoff) as any;
+        sessionShellSavedChars = Number(ss?.shell_saved_chars ?? 0);
+        sessionFilterSavedChars = Number(ss?.filter_saved_chars ?? 0);
+        sessionPruneSavedChars = Number(ss?.prune_archived_chars ?? 0) + Number(ss?.prune_active_chars ?? 0);
+        sessionPruneDrops = Number(ss?.prune_archived_drops ?? 0) + Number(ss?.prune_active_drops ?? 0);
+        sessionSavedChars = sessionShellSavedChars + sessionFilterSavedChars + sessionPruneSavedChars;
         const hFirst = sc?.first_at == null ? null : Number(sc.first_at);
         const vFirst = sv?.first_at == null ? null : Number(sv.first_at);
         sessionFirstAt = hFirst !== null && vFirst !== null ? Math.min(hFirst, vFirst) : (hFirst ?? vFirst);
@@ -1066,12 +1133,50 @@ export function openMemoryStore({
         sessionCompactions,
         sessionAutoCompactions,
         sessionManualCompactions,
+        sessionCompactionReducedTokens,
         sessionLastCompactionAt,
         sessionLastCompactionReason,
         sessionFirstAt,
         sessionVaultRefs,
         sessionVaultChars,
+        sessionSavedChars,
+        sessionShellSavedChars,
+        sessionFilterSavedChars,
+        sessionPruneSavedChars,
+        sessionPruneDrops,
       };
+    },
+
+    addSessionToolSaved(statsProject: unknown, sessionId: unknown, kind: unknown, chars: unknown, now: number = Date.now()): void {
+      if (closed) return;
+      if (typeof statsProject !== 'string' || !statsProject || typeof sessionId !== 'string' || !sessionId) return;
+      if (kind !== 'shell' && kind !== 'filtering') return;
+      const n = Number(chars);
+      if (!Number.isFinite(n) || n <= 0) return;
+      const t = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+      const stmt = kind === 'shell' ? sessionStatsAddShellStmt : sessionStatsAddFilterStmt;
+      stmt.run(statsProject, sessionId.slice(0, 256), Math.trunc(n), t);
+      if (!memory) secureFile(dbPath);
+    },
+
+    updateSessionPruneActive(statsProject: unknown, sessionId: unknown, chars: unknown, drops: unknown, now: number = Date.now()): void {
+      if (closed) return;
+      if (typeof statsProject !== 'string' || !statsProject || typeof sessionId !== 'string' || !sessionId) return;
+      const c = Number(chars);
+      const d = Number(drops);
+      if (!Number.isFinite(c) || c < 0 || !Number.isFinite(d) || d < 0) return;
+      if (c === 0 && d === 0) return;
+      const t = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+      sessionStatsUpdatePruneStmt.run(statsProject, sessionId.slice(0, 256), Math.trunc(c), Math.trunc(d), t);
+      if (!memory) secureFile(dbPath);
+    },
+
+    bankSessionCompactionPrune(statsProject: unknown, sessionId: unknown, now: number = Date.now()): void {
+      if (closed) return;
+      if (typeof statsProject !== 'string' || !statsProject || typeof sessionId !== 'string' || !sessionId) return;
+      const t = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+      sessionStatsBankPruneStmt.run(t, statsProject, sessionId.slice(0, 256));
+      if (!memory) secureFile(dbPath);
     },
 
     prune(pruneProject: unknown, now: number = Date.now()) {
@@ -1081,6 +1186,7 @@ export function openMemoryStore({
       const res = pruneStmt.run(cutoff, pruneProject);
       vaultPruneStmt.run(cutoff, pruneProject);
       dropsPruneStmt.run(cutoff, pruneProject);
+      sessionStatsPruneStmt.run(cutoff, pruneProject);
       return { deleted: Number(res.changes) };
     },
 

@@ -218,8 +218,8 @@ test("sections: ordered, only non-empty, label/value/tone/bar exposed", () => {
 })
 
 test("header: title with version, summary only collapsed, marker", () => {
-  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.13.6", summary: "68% | -106k | 12 | mem off", marker: "" })
-  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.13.6", summary: "", marker: "!" })
+  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.13.7", summary: "68% | -106k | 12 | mem off", marker: "" })
+  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.13.7", summary: "", marker: "!" })
   assert.equal(buildHeader(null).marker, "?")
   for (const h of [buildHeader(snap()), buildHeader(null, { expanded: true })]) assert.ok(isAscii(h.title + h.summary + h.marker))
 })
@@ -504,7 +504,7 @@ test("buildSidebarModel: 5 states, dynamic config budget, 100% composition bar, 
     ["Context", "106k/1M | 11%"],
     ["Session", "14d"],
     ["Compactions", "1 manual compact"],
-    ["Saved", "-18M chars"],
+    ["Saved", "-18M chars | ~6M tok"],
     ["Cache", "stable"],
     ["Memory", "3 sum | 12 vault"],
   ])
@@ -540,7 +540,7 @@ test("buildGainReport: produces pure ASCII savings and composition breakdown for
     memory: { enabled: true, active: true, summaries: 3, vaultRefs: 12, dbBytes: 4096 },
   }), T0, { nativeTokens: 106000, nativeLimitTokens: 1000000 })
   assert.ok(rep.split("\n").every((l) => isAscii(l)), rep)
-  assert.match(rep, /Trim v0\.13\.6 \(healthy\)/)
+  assert.match(rep, /Trim v0\.13\.7 \(healthy\)/)
   assert.match(rep, /Context: context 106k\/350k \| 30% \(1M\)/)
   assert.match(rep, /Composition \(est\): sys 10% \| chat 24% \| tools 66%/)
   assert.match(rep, /Savings: -106k chars/)
@@ -578,4 +578,75 @@ test("messageBreakdown: handles cyclic objects, V2 tool/result shapes, and large
   const elapsedMs = performance.now() - t0
   assert.ok(bigBd && bigBd.chatChars > 0 && bigBd.toolChars > 0)
   assert.ok(elapsedMs < 100, `messageBreakdown took ${elapsedMs.toFixed(1)}ms`)
+})
+
+test("nativeContextTokens includes tokens.cache.write for cold-cache and post-compaction writes", () => {
+  const msgs = [
+    { type: "compaction", status: "completed" },
+    { type: "assistant", tokens: { input: 120, cache: { read: 0, write: 180_000 } } },
+  ]
+  assert.equal(nativeContextTokens(msgs), 180_120)
+})
+
+test("buildSidebarModel & buildGainReport: monotonic savings across restart/compactions and compaction reclaimed tokens", () => {
+  const T0 = 1_700_000_000_000
+  // Exact live reproduction: 4 manual compactions reclaiming 1,254,570 tok, 131,236 chars in vault,
+  // and after Ctrl+R restart a single 400-char live filtering save arrives.
+  const postRestart = snap({
+    now: T0,
+    context: { known: true, estimatedTokens: 90_000, usableTokens: 250_000, limitTokens: 1_000_000, ratio: 0.36 },
+    shell: { known: true, runs: 0, savedChars: 0 },
+    filtering: { known: true, runs: 1, savedChars: 400 },
+    pruning: { known: true, calls: 0, drops: 0, removedChars: 0, totalDrops: 0, totalRemovedChars: 0 },
+    compaction: { known: false, running: false },
+    memory: {
+      enabled: true, active: true, summaries: 10, vaultRefs: 59, vaultChars: 131_236,
+      sessionCompactions: 4, sessionAutoCompactions: 0, sessionManualCompactions: 4,
+      sessionCompactionReducedTokens: 1_254_570,
+      sessionLastCompactionAt: T0 - 300_000, sessionLastCompactionReason: "manual",
+      sessionFirstAt: T0 - 3_600_000, sessionVaultRefs: 59, sessionVaultChars: 131_236,
+      sessionSavedChars: 400, sessionShellSavedChars: 0, sessionFilterSavedChars: 400, sessionPruneSavedChars: 0, sessionPruneDrops: 0,
+    },
+  })
+  const m = buildSidebarModel(postRestart, T0, { nativeTokens: 90_000, nativeLimitTokens: 1_000_000 })
+  const savedRow = m.detailRows.find((r) => r.key === "saved")
+  const compRow = m.detailRows.find((r) => r.key === "compactions")
+  assert.ok(savedRow && !savedRow.value.includes("-400"), `tiny post-restart liveSaved must NEVER shadow 131k persisted vault savings, got: ${savedRow?.value}`)
+  assert.match(savedRow.value, /-131k chars/, `expected -131k chars, got: ${savedRow.value}`)
+  assert.match(savedRow.value, /~44k tok/, `expected token estimate on Saved row, got: ${savedRow.value}`)
+  assert.ok(compRow && compRow.value.includes("-1.3M tok"), `expected compaction reclaimed tokens on Compactions row, got: ${compRow?.value}`)
+
+  const rep = buildGainReport(postRestart, T0, { nativeTokens: 90_000, nativeLimitTokens: 1_000_000 })
+  assert.match(rep, /Savings: -131k chars \(~44k tokens\)/)
+  assert.match(rep, /Compactions: .* -1\.3M tokens reclaimed|Compactions: .*-1\.3M tok/)
+})
+
+test("messageBreakdown handles real V2 host messages with empty content: [] + parts: [...], user/synthetic text + parts: [], and ignores metadata", () => {
+  const realV2Msgs = [
+    { type: "compaction", status: "completed", summary: "prior work" },
+    { type: "synthetic", text: "S".repeat(400), parts: [] },
+    { type: "user", text: "U".repeat(100), parts: [] },
+    {
+      type: "assistant",
+      content: [],
+      parts: [
+        { type: "reasoning", text: "R".repeat(150) },
+        { type: "text", text: "A".repeat(250) },
+        {
+          type: "tool",
+          name: "shell",
+          state: {
+            status: "completed",
+            input: { command: "echo hi" },
+            content: [{ type: "text", text: "T".repeat(1200) }],
+            metadata: { status: "completed", "opencode-mesh": { owner: "opencode-trim", token: "x".repeat(500) } },
+          },
+        },
+      ],
+    },
+  ]
+  const bd = messageBreakdown(realV2Msgs)
+  assert.ok(bd !== null, "messageBreakdown must NOT return null on real V2 messages with content: [] and non-empty parts")
+  assert.ok(bd.chatChars >= 900, `expected user+synthetic+assistant chatChars >= 900, got ${bd.chatChars}`)
+  assert.ok(bd.toolChars >= 1200 && bd.toolChars < 1400, `expected toolChars to count content/input (~1212) without internal metadata (+500), got ${bd.toolChars}`)
 })
