@@ -305,3 +305,66 @@ test('RED 6: sprint-specific scope constraints classify as task scope while perm
   assert.equal(noCommit.scope, 'project');
   assert.equal(neverWeaken.scope, 'project');
 });
+
+test('RED 7: real OpenCode v2.4.3 local session.tool.success (p.executed=false) still establishes local tool execution for VERIFICATION and report corroboration', async () => {
+  const db = new DatabaseSync(':memory:');
+  const activeOpts = { ...TAME_DEFAULTS, enabled: true, mode: 'active' as const };
+  const loc = { directory: PROJ };
+  const rt = createTameRuntime({
+    ctx: { location: loc, session: { get: async () => ({ location: loc }) } },
+    tameOpts: activeOpts,
+    tameNamespace: NS,
+    sharedDb: db,
+    project: PROJ,
+    localDir: PROJ,
+    isAgentAllowed: () => true,
+    hasAgentPolicy: false,
+    onSessionPurged: () => {},
+    regs: [],
+    isDisposed: () => false,
+  });
+  await rt.registerHooks();
+
+  const sid = 'ses_v243_local';
+  await rt.handleEvent({ type: 'session.execution.started', id: 'v1', location: loc, durable: { seq: 1 }, data: { sessionID: sid } });
+  await rt.handleEvent({
+    type: 'session.tool.called',
+    id: 'v2',
+    location: loc,
+    durable: { seq: 2 },
+    data: { sessionID: sid, assistantMessageID: 'm1', id: 'call_bun_1', name: 'shell', input: { command: 'TERM=dumb bun test tests/tui' } },
+  });
+  await rt.handleEvent({
+    type: 'session.tool.success',
+    id: 'v3',
+    location: loc,
+    durable: { seq: 3 },
+    // OpenCode v2.4.3 sets executed: false for local host tools (meaning not providerExecuted)
+    data: {
+      sessionID: sid,
+      assistantMessageID: 'm1',
+      id: 'call_bun_1',
+      executed: false,
+      metadata: { exit: 0 },
+      content: [{ type: 'text', text: 'bun test v1.4.5\n\n 576 pass\n 0 fail\nRan 576 tests across 39 files.\n' }],
+    },
+  });
+  await rt.handleEvent({ type: 'session.step.ended', id: 'v4', location: loc, durable: { seq: 4 }, data: { sessionID: sid, assistantMessageID: 'm1', snapshot: 'rev_v1' } });
+  await rt.handleEvent({
+    type: 'session.text.ended',
+    id: 'v5',
+    location: loc,
+    durable: { seq: 5 },
+    data: { sessionID: sid, assistantMessageID: 'm2', ordinal: 0, text: SAMPLE_TR_REPORT },
+  });
+  await rt.handleEvent({ type: 'session.step.ended', id: 'v6', location: loc, durable: { seq: 6 }, data: { sessionID: sid, assistantMessageID: 'm2', snapshot: 'rev_v2' } });
+  await rt.handleEvent({ type: 'session.execution.succeeded', id: 'v7', location: loc, durable: { seq: 7 }, data: { sessionID: sid } });
+  await rt.flushCapture();
+
+  const rows = db.prepare('SELECT kind, evidence_level, status FROM tame_memory WHERE session_id = ? ORDER BY rowid ASC').all(sid) as any[];
+  assert.ok(rows.some((r) => r.kind === 'VERIFICATION' && r.status === 'ACTIVE'), 'Expected VERIFICATION from local bun test with p.executed=false');
+  assert.ok(rows.some((r) => (r.kind === 'ARCHITECTURE' || r.kind === 'LESSON') && r.evidence_level === 'CORROBORATED' && r.status === 'ACTIVE'), 'Expected corroborated final report');
+
+  await rt.dispose();
+  db.close();
+});

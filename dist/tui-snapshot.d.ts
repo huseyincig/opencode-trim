@@ -1,7 +1,7 @@
 export declare const STORAGE_KEY = "opencode-trim.tui";
 export declare const FRESH_RUNNING_MS = 15000;
 export declare const FRESH_IDLE_MS = 300000;
-export declare const TRIM_VERSION = "0.14.1";
+export declare const TRIM_VERSION = "0.14.2";
 export type TrimViewMode = "collapsed" | "default" | "expanded";
 export type HealthState = "healthy" | "caution" | "critical" | "idle";
 export interface SidebarBreakdown {

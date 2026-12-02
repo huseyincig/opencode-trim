@@ -2,7 +2,7 @@
 export const STORAGE_KEY = "opencode-trim.tui";
 export const FRESH_RUNNING_MS = 15_000;
 export const FRESH_IDLE_MS = 300_000;
-export const TRIM_VERSION = "0.14.1";
+export const TRIM_VERSION = "0.14.2";
 export const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 export const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 export const b = (v) => (typeof v === "boolean" ? v : null);

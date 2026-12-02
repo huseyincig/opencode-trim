@@ -695,7 +695,15 @@ export function createTameCapture(opts) {
                     return;
                 const status = type === 'session.tool.failed' ? 'error' : 'completed';
                 const exitCode = toolMeta?.exitCode ?? (typeof p.metadata?.exitCode === 'number' ? p.metadata.exitCode : typeof p.metadata?.exit === 'number' ? p.metadata.exit : undefined);
-                const executed = typeof p.executed === 'boolean' ? p.executed : undefined;
+                // OpenCode V2 `session.tool.success` sets `executed: false` for local host-executed tools
+                // (it means "not providerExecuted"), so treat completed durable tool.success events as executed
+                // unless explicitly marked dryRun/simulated; for tool.failed require provider-executed or real exitCode.
+                const isSimulated = p.dryRun === true || p.simulated === true;
+                const executed = isSimulated
+                    ? false
+                    : status === 'completed'
+                        ? true
+                        : p.executed === true || typeof exitCode === 'number';
                 const stepKey = msgID ? `${sid}:${msgID}` : undefined;
                 const msgRev = stepKey ? revisionByMessage.get(stepKey) : undefined;
                 const env = {

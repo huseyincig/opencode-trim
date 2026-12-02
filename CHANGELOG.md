@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.2 — 2026-12-02
+
+- **Hotfix: OpenCode V2 `session.tool.success` Local-Execution Semantics (`src/memory/capture.ts`)**:
+  - **Root Cause:** In OpenCode `v2.4.3`, `session.tool.success` sets `executed: false` for all locally host-executed tools (`shell`, `read`, `edit`, etc.) because `executed` denotes `providerExecuted` (remote provider execution). Copying `p.executed` directly into `CaptureEnvelope.executed` prevented live `VERIFICATION` capture and starved `recentToolEvidence` corroboration for end-of-work reports.
+  - **Fix:** Treated completed durable `session.tool.success` events as `executed: true` (unless explicitly `dryRun`/`simulated`), while continuing to require `p.executed === true` or a finite numeric `exitCode` for `session.tool.failed` so unexecuted policy/schema denials still never promote to `FAILURE`.
+- **Verification:** **`757 / 757`** tests passing across **61 suites** (`npm run check` — strict `tsc --noEmit`, `dist/` + TUI emit, 201-file syntax + 17-file canonical mesh SHA-256 verification, +1 new `p.executed: false` regression test in `test/tame-report-corroboration.test.ts`, `npm run bench`, `npm run pack:dry`, plus faithful `Boolean(d.executed)` 140-message live OpenCode `v2.4.3` session replay capturing `8/8` end-of-work reports and `bun test` verification proofs).
+
 ## 0.14.1 — 2026-12-02
 
 - **Corroborated End-of-Work Report Capture for TAME (`src/memory/extract.ts`, `src/memory/capture.ts`, `src/memory/runtime.ts`)**:
