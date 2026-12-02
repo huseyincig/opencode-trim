@@ -1,6 +1,7 @@
 import { SECTION_NAMES, normalizeSection } from "./memory-sections.js";
 import { MEMORY_KINDS } from "./memory/types.js";
 import { expandMemoryRecord, formatExpandedDetail, formatTameRecall, recallMemory, TAME_ID_PATTERN, } from "./memory/retrieval.js";
+import { applyUnifiedAllBudget } from "./memory/output-budget.js";
 import { EXPAND_TOOL_NAME, MAX_QUERY, TOOL_NAME, callHook, formatHistoryRows, locationState, sessionIdOf, } from "./memory-helpers.js";
 export function buildExpandToolSpec(deps) {
     const { project, localDir, store, hooks, isAgentAllowed } = deps;
@@ -171,6 +172,7 @@ export function buildHistorySearchToolSpec(deps) {
                 },
                 memory: { type: 'array' },
                 detail: { type: ['object', 'null'] },
+                truncated: { type: 'boolean' },
                 untrustedDataNotice: { type: 'string' },
             },
             required: ['results'],
@@ -302,7 +304,12 @@ export function buildHistorySearchToolSpec(deps) {
                     callHook(hooks?.onSearch, { sessionID: callerSid, results: rec.results });
                     return {
                         content: formatTameRecall(rec),
-                        output: { results: [], memory: [...rec.results], untrustedDataNotice: rec.untrustedDataNotice },
+                        output: {
+                            results: [],
+                            memory: [...rec.results],
+                            ...(rec.truncated ? { truncated: true } : {}),
+                            untrustedDataNotice: rec.untrustedDataNotice,
+                        },
                     };
                 }
                 catch {
@@ -324,6 +331,7 @@ export function buildHistorySearchToolSpec(deps) {
             if (source === 'all' && tameOpts?.mode === 'active' && tameStore) {
                 const allowAll = scope === 'all' && mem.allowCrossProjectSearch === true && tameOpts.allowCrossProjectSearch === true;
                 const callerSid = sessionIdOf(context);
+                const unifiedMaxBytes = Math.max(800, tameOpts.recallEstimatedTokenBudget * 4);
                 try {
                     const rec = recallMemory(tameStore, {
                         namespace: tameNamespace,
@@ -338,24 +346,27 @@ export function buildHistorySearchToolSpec(deps) {
                         limit: input.limit ?? tameOpts.recallLimit,
                         tokenBudget: tameOpts.recallEstimatedTokenBudget,
                     });
-                    callHook(hooks?.onSearch, { sessionID: sessionIdOf(context), results: [...results, ...rec.results] });
-                    const textParts = [formatHistoryRows(results)];
-                    if (rec.results.length > 0)
-                        textParts.push('', formatTameRecall(rec));
-                    let combinedContent = textParts.join('\n');
-                    const maxCombinedChars = Math.max(8000, tameOpts.recallEstimatedTokenBudget * 4 + 4096);
-                    if (combinedContent.length > maxCombinedChars) {
-                        combinedContent = `${combinedContent.slice(0, maxCombinedChars - 48)}\n... [combined source="all" output truncated]`;
-                    }
-                    return {
-                        content: combinedContent,
-                        output: { results, memory: [...rec.results], untrustedDataNotice: rec.untrustedDataNotice },
-                    };
+                    const bounded = applyUnifiedAllBudget({
+                        compactionRows: results,
+                        tameRecall: rec,
+                        formatCompaction: formatHistoryRows,
+                        formatTame: formatTameRecall,
+                        maxBytes: unifiedMaxBytes,
+                    });
+                    callHook(hooks?.onSearch, { sessionID: callerSid, results: [...bounded.returnedResults, ...bounded.returnedMemory] });
+                    return { content: bounded.content, output: bounded.output };
                 }
                 catch {
                     markTameDegraded();
-                    callHook(hooks?.onSearch, { sessionID: sessionIdOf(context), results });
-                    return { content: formatHistoryRows(results), output: { results, memory: [] } };
+                    const boundedFallback = applyUnifiedAllBudget({
+                        compactionRows: results,
+                        tameRecall: null,
+                        formatCompaction: formatHistoryRows,
+                        formatTame: formatTameRecall,
+                        maxBytes: unifiedMaxBytes,
+                    });
+                    callHook(hooks?.onSearch, { sessionID: callerSid, results: boundedFallback.returnedResults });
+                    return { content: boundedFallback.content, output: boundedFallback.output };
                 }
             }
             callHook(hooks?.onSearch, { sessionID: sessionIdOf(context), results });

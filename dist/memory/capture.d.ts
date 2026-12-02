@@ -60,6 +60,9 @@ export declare function createTameCapture(opts: TameCaptureOptions): {
         queueBytes: number;
         droppedCount: number;
         gapCount: number;
+        activeExecutions: number;
+        stagedBuckets: number;
+        stagedBytes: number;
     };
     setCapabilities(next: {
         eventStream?: boolean;

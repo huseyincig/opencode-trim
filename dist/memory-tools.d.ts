@@ -251,6 +251,9 @@ export declare function buildHistorySearchToolSpec(deps: MemoryToolDeps): {
             detail: {
                 type: string[];
             };
+            truncated: {
+                type: string;
+            };
             untrustedDataNotice: {
                 type: string;
             };
@@ -265,8 +268,6 @@ export declare function buildHistorySearchToolSpec(deps: MemoryToolDeps): {
         output: {
             results: never[];
             detail: null;
-            memory?: undefined;
-            untrustedDataNotice?: undefined;
         };
     } | {
         content: string;
@@ -274,32 +275,21 @@ export declare function buildHistorySearchToolSpec(deps: MemoryToolDeps): {
             untrustedDataNotice: string;
             truncated?: boolean | undefined;
             results: never[];
-            detail: import("./memory/types.ts").MemoryRecord;
-            memory?: undefined;
+            detail: import("./memory/retrieval.ts").ExpandedMemoryRecordView | null;
         };
     } | {
         content: string;
         output: {
-            results: any;
-            memory: import("./memory/types.ts").TameRecallItem[];
-            untrustedDataNotice: string;
-            detail?: undefined;
-        };
-    } | {
-        content: string;
-        output: {
-            results: any;
-            memory: never[];
-            detail?: undefined;
-            untrustedDataNotice?: undefined;
+            readonly results: any[];
+            readonly memory: import("./memory/types.ts").TameRecallItem[];
+            readonly truncated?: boolean;
+            readonly untrustedDataNotice?: string;
         };
     } | {
         content: string;
         output: {
             results: any;
             detail?: undefined;
-            memory?: undefined;
-            untrustedDataNotice?: undefined;
         };
     }>;
 };

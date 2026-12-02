@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.14.0 — 2026-12-02
+
+- **Optional Selective Memory Engine — TAME (`memory.tame`, `src/memory/*`, `src/memory-tools.ts`, `src/memory-helpers.ts`)**:
+  - Added **TAME (Trim Adaptive Memory Engine)** — an opt-in (`memory.tame.enabled: false` default OFF), zero-dependency, compaction-independent selective memory layer built on Node 26 `node:sqlite` + FTS5 with zero LLM calls, zero embeddings, and zero automatic context injection (`autoInject: false`).
+  - **Two-Stage Rollout Modes:**
+    - `mode: "observe"` (default when enabled): strictly read-only telemetry with **zero** `tame_*` DDL, writes, or recall mutations (verified live on OpenCode `v2.4.3`: `0` `tame_*` tables created).
+    - `mode: "active"`: selective capture of verified decisions, constraints, preferences, lessons, and verification proofs with multilingual (TR/EN/mixed) intent classification (`DIRECTIVE`, `CHANGE`, `REVOCATION`, `PREFERENCE`, `QUESTION`, `QUOTE_EXAMPLE`, `HYPOTHETICAL`, `REPORT`), fail-closed secret gating, typed supersession, conflict tracking, and bitemporal lifecycle (`ACTIVE` / `SUPERSEDED` / `QUARANTINED` / `EXPIRED`).
+  - **Security, Scope Isolation & Strict Evidence Guarantees:**
+    - Enforced fail-closed caller Scope ACL (`session`, `task`, `worktree`, `project`) across both FTS5 recall and `id` expansion (`mem_...`) so session/task records are never leaked across sibling sessions.
+    - Enforced strict `ExecutionProof` validation (`executed === true`, exit code `0`, and verified zero-failure counts across `jest`/`vitest`/`pytest`/`go`/`cargo`/generic summaries) so simulated, skipped, or failing verification claims cannot promote to active `VERIFICATION` / `LESSON` memory.
+    - Integrated `session.deleted`, `session.moved` (atomic cross-namespace `onSessionMovedOut` + `movedOutFence`), and `session.revert.committed` lifecycle hooks alongside `session.execution.started/succeeded/failed/interrupted` + `step.ended` snapshot staging.
+  - **Additive SQLite Schema `v3`, Atomic Ingestion & Bounded Resource Controls:**
+    - Added idempotent SQLite schema `v3` migration (`cond_fp` canonical condition-fingerprint backfill across existing v1/v2 databases inside `BEGIN IMMEDIATE`), atomic `ingestEnvelope()` transactions, committed-only telemetry counters, bounded RAM retry queue, total byte quotas (`activeBudgetBytes` + `candidateBudgetBytes`), bounded `activeExecution` map (`<= 64`, 30m stale sweep), and unified TTL/bucket/byte staging sweep (`sweepStagingBuckets`).
+    - Surfaced honest `historyCapability: "capture-only"` (`C0` boundary on OpenCode `v2.4.3`) and truthful `health: "degraded"` + `gapUnknown: true` whenever stream disconnects, sequence regressions, or staging/queue drops occur.
+  - **Unified UTF-8 Output Budgets & Schema Contract (`src/memory/output-budget.ts`, `src/memory/retrieval.ts`, `src/memory-tools.ts`):**
+    - Enforced strict serialized UTF-8 byte budgets across `trim_history_search` (`source: "compaction" | "memory" | "all"`, including TAME-error fallback), narrow `ExpandedMemoryRecordView` DTO + hard-cap abstention (`record: null, budgetExceeded: true`, zero `accessCount` bump) on `expandMemoryRecord`, and declared explicit `truncated: { type: "boolean" }` in the `trim_history_search` tool output schema.
+- **Core Plugin Event-Stream Resilience & Lifecycle Invalidation (`src/plugin.ts`)**:
+  - Replaced single-shot core event-stream consumption with a bounded reconnect supervisor (`MAX_CORE_RECONNECT_ATTEMPTS = 8`, exponential backoff `100ms..15s`, `AbortSignal` cleanup) that invalidates unverified native token baselines on disconnect so pressure estimation never trusts stale pre-disconnect numbers.
+  - Added `invalidateSessionEphemeralState(sid)` on cross-directory `session.moved` and `session.revert.committed` (clearing in-memory caches, dedupe ring, pressure, and active tracking without deleting persisted `memory.db` history/stats).
+- **Codebase Modularization & Benchmark/Property Verification (`src/prune/*`, `src/store/*`, `src/memory/*`, `src/tui-*.ts`)**:
+  - Split large modules into focused, single-responsibility sub-modules (`0` source files over 1,000 lines, `0` circular imports across 92 TypeScript files).
+  - Added a 3-corpus real-data TAME benchmark and 5-seed deterministic state-machine property test suite.
+- **Verification:** **`750 / 750`** tests passing across **60 suites** (`npm run check` — strict `tsc --noEmit`, `dist/` + TUI emit, 201-file syntax + 17-file canonical mesh SHA-256 verification, `npm run bench`, `npm run pack:dry`, zero circular imports, hygiene check, and isolated packed `.tgz` OpenCode `v2.4.3` live smoke verification across `off`, `observe`, and `active` modes).
+
 ## 0.13.10 — 2026-12-01
 
 - **EWMA-Calibrated Context Pressure & Post-Prune Token Accuracy (`src/pressure.ts`, `src/plugin.ts`)**:

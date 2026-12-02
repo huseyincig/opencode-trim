@@ -32,10 +32,48 @@ export interface RecallRequest {
     readonly disableTemporal?: boolean;
     readonly now?: number;
 }
+export interface ExpandedMemoryRecordView {
+    readonly id: string;
+    readonly namespace: string;
+    readonly projectID: string;
+    readonly sessionID?: string;
+    readonly scope: MemoryRecord['scope'];
+    readonly scopeID: string;
+    readonly kind: MemoryKind;
+    readonly key?: string;
+    readonly value?: string;
+    readonly text: string;
+    readonly polarity: MemoryRecord['polarity'];
+    readonly conditions: readonly string[];
+    readonly sourceMessageIDs?: readonly string[];
+    readonly sourceRole: MemoryRecord['sourceRole'];
+    readonly authority: MemoryRecord['authority'];
+    readonly evidenceLevel: MemoryRecord['evidenceLevel'];
+    readonly score: number;
+    readonly status: MemoryRecord['status'];
+    readonly pinned: boolean;
+    readonly createdAt?: number;
+    readonly updatedAt?: number;
+    readonly observedAt?: number;
+    readonly validFrom?: number;
+    readonly validUntil?: number;
+    readonly sourceRevision?: string;
+    readonly supersedesID?: string;
+    readonly contentHash?: string;
+    readonly policyVersion?: string;
+    readonly reasonCodes?: readonly string[];
+    readonly accessCount?: number;
+    readonly lastAccessedAt?: number;
+    readonly sourceUnavailable?: boolean;
+    readonly hasConflict?: boolean;
+}
 export interface ExpandedMemoryDetail {
-    readonly record: MemoryRecord;
+    readonly record: ExpandedMemoryRecordView | null;
+    readonly recordID: string;
     readonly evidence: readonly EvidenceRef[];
     readonly truncated: boolean;
+    readonly budgetExceeded?: boolean;
+    readonly tokenBudget?: number;
     readonly omittedEvidenceCount: number;
     readonly untrustedDataNotice: string;
 }

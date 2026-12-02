@@ -593,12 +593,12 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
         ? (() => { try { return tameStore.stats(tameNamespace); } catch { tameDbError = true; lastErrorCode = 'STATS_FAILED'; return null; } })()
         : null;
       const capStats = tameCapture?.stats() ?? { droppedCount: 0, gapCount: 0 };
+      const effectiveGapUnknown = gapUnknown || capStats.gapCount > 0 || capStats.droppedCount > 0;
       const isDegraded =
         (!isObserve && (tameDbError || !tameStore || budgetBlocked || retryQueue.length > 0)) ||
         !promptHookRegistered ||
         !streamConnected ||
-        gapUnknown ||
-        capStats.droppedCount > 0;
+        effectiveGapUnknown;
       return {
         enabled: true,
         mode: tameOpts.mode,
@@ -619,9 +619,9 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
         promptHookRegistered,
         streamConnected,
         historyCapability: 'capture-only',
-        gapUnknown,
+        gapUnknown: effectiveGapUnknown,
         budgetBlocked,
-        lastErrorCode,
+        lastErrorCode: lastErrorCode ?? (capStats.gapCount > 0 ? 'SEQUENCE_GAP' : capStats.droppedCount > 0 ? 'CAPTURE_DROPPED' : null),
       };
     },
 

@@ -1,7 +1,7 @@
 {
   "name": "opencode-trim",
-  "version": "0.13.10",
-  "description": "Strict TypeScript OpenCode V2 plugin for deterministic tool-output compression, cache-aware context pruning, recoverable pruning vault, and FTS5 compaction memory",
+  "version": "0.14.0",
+  "description": "Strict TypeScript OpenCode V2 plugin for deterministic tool-output compression, cache-aware context pruning, recoverable pruning vault, FTS5 compaction memory, and optional selective memory (TAME)",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

@@ -362,7 +362,8 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       contextStats(event,p);
     }catch{/* stats are best effort */}
   };
-  const resetSessionState=(sid: unknown)=>{
+  // N06: Ephemeral core state invalidation (for move/revert) separated from permanent session forget (delete/fork/mesh).
+  const invalidateSessionEphemeralState=(sid: unknown)=>{
     if(typeof sid!=='string'||!sid)return;
     cache.resetSession(sid);
     dedupeRing.reset(sid);
@@ -373,6 +374,10 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     sessionIsChild.delete(sid);
     reduceQueue.delete(sid);
     nativeBySession.delete(sid);lastModelBySession.delete(sid);lastOverheadBySession.delete(sid);pendingAppliedChars.delete(sid);sessionCharsPerToken.delete(sid);nativeSeeded.delete(sid);
+  };
+  const resetSessionState=(sid: unknown)=>{
+    if(typeof sid!=='string'||!sid)return;
+    invalidateSessionEphemeralState(sid);
     observe((s: any)=>s.forgetSession?.(sid));
     try{forgetMemorySession?.(sid);}catch{/* ignore */}
   };
@@ -554,75 +559,135 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }catch{rpcReg=null;}
   }
   if(stats||opts.pruning||opts.shell||opts.toolFiltering){
-    // One event pump: compaction lifecycle (stats + autoCompact guard) and step.ended (real provider token counts).
-    try{
-      if(typeof ctx?.event?.subscribe==='function'){
-        subscriptionAbort=new AbortController();
-        const signal=subscriptionAbort.signal;
-        const subscription=await ctx.event.subscribe({signal,types:[...COMPACTION_EVENTS,'session.step.ended','session.deleted','model.updated','provider.updated']});
-        (async()=>{
+    // N02 + N06: Bounded reconnecting event pump covering compaction, step.ended, delete, move, revert, and catalog updates.
+    if(typeof ctx?.event?.subscribe==='function'){
+      subscriptionAbort=new AbortController();
+      const signal=subscriptionAbort.signal;
+      const coreTypes=[...COMPACTION_EVENTS,'session.step.ended','session.deleted','session.moved','session.revert.committed','model.updated','provider.updated'];
+      const waitReconnect=(ms: number)=>new Promise<void>((resolve)=>{
+        if(signal.aborted||disposed){resolve();return;}
+        const onAbort=()=>{clearTimeout(timer);resolve();};
+        const timer=setTimeout(()=>{signal.removeEventListener('abort',onAbort);resolve();},ms);
+        (timer as any).unref?.();
+        signal.addEventListener('abort',onAbort,{once:true});
+      });
+      const invalidateUnverifiedBaselines=()=>{
+        // After a stream disconnect/EOF (capture-only: no history replay), never present stale native token baselines as verified.
+        nativeBySession.clear();
+        nativeSeeded.clear();
+        lastOverheadBySession.clear();
+        pendingAppliedChars.clear();
+      };
+      const handleCoreEvent=(e: any)=>{
+        if(signal.aborted||disposed)return;
+        const p=obj(e?.data)?e.data:obj(e?.properties)?e.properties:(obj(e)?e:{});
+        const sid=p.sessionID??p.sessionId??e?.sessionID;
+        // N06: Handle cross-location session.moved BEFORE foreignEvent() since source and destination locations differ.
+        if(e?.type==='session.moved'){
+          if(typeof sid==='string'&&sid){
+            const srcDir=canonDir(e?.location?.directory);
+            const dstDir=canonDir(p?.location?.directory);
+            if(localDir){
+              if(srcDir===localDir&&dstDir===localDir)return; // Same-location no-op move.
+              if((srcDir===localDir&&dstDir&&dstDir!==localDir)||(dstDir===localDir&&srcDir&&srcDir!==localDir)){
+                invalidateSessionEphemeralState(sid);
+              }
+            }else if(srcDir&&dstDir&&srcDir!==dstDir){
+              invalidateSessionEphemeralState(sid);
+            }
+          }
+          return;
+        }
+        if(foreignEvent(e))return;
+        if(e?.type==='model.updated'||e?.type==='provider.updated'){
+          resetModelLookupAttempts(modelLookups);
+          const gen=++catalogRefreshGen;
+          void discoverModelLimits(ctx).then((fresh)=>{
+            if(disposed||gen!==catalogRefreshGen)return;
+            if(fresh.size>0){
+              modelLimits.clear();
+              for(const [k,v] of fresh)modelLimits.set(k,v);
+            }
+          }).catch(()=>{});
+          return;
+        }
+        if(e?.type==='session.step.ended'){
+          if(typeof sid==='string'&&sid){
+            rememberNative(sid,p.assistantMessageID,p.tokens);
+            if(obj(p.tokens)){
+              observe((s: any)=>s.recordCacheUsage({
+                sessionID:sid,
+                input:p.tokens.input,
+                cacheRead:p.tokens.cache?.read,
+                cacheWrite:p.tokens.cache?.write,
+              }));
+            }
+          }
+          return;
+        }
+        if(e?.type==='session.revert.committed'){
+          if(typeof sid==='string'&&sid)invalidateSessionEphemeralState(sid);
+          return;
+        }
+        if(e?.type==='session.deleted'){
+          if(typeof sid==='string'&&sid){
+            forgetMeshSession(sid,ctx?.location?.directory);
+            resetSessionState(sid);
+          }
+          return;
+        }
+        if(e?.type==='session.compaction.failed'&&typeof sid==='string'&&sid){
+          const cur=autoCompactState.get(sid);
+          if(cur)cur.inFlight=false;
+        }
+        if(e?.type==='session.compaction.ended'&&typeof sid==='string'&&sid){
+          cache.resetSession(sid);
+          dedupeRing.reset(sid);
+          workingState.reset(sid);
+          sessionPressure.delete(sid);
+          reduceQueue.delete(sid);
+          nativeBySession.delete(sid);lastOverheadBySession.delete(sid);pendingAppliedChars.delete(sid);
+          const cur=autoCompactState.get(sid);
+          if(cur)cur.inFlight=false;
+        }
+        observe((s)=>{
+          const type=COMPACTION_EVENTS.includes(e?.type)?e.type.slice('session.compaction.'.length):null;
+          if(type)s.recordCompactionEvent({sessionID:sid,type,reason:p.reason});
+        });
+      };
+      let initialSub: any = null;
+      try{initialSub=await ctx.event.subscribe({signal,types:coreTypes});}catch{initialSub=null;}
+      const MAX_CORE_RECONNECT_ATTEMPTS=8;
+      void (async()=>{
+        let currentSub=initialSub;
+        let attempts=0;
+        while(!signal.aborted&&!disposed){
+          if(!currentSub){
+            attempts+=1;
+            if(attempts>MAX_CORE_RECONNECT_ATTEMPTS)break;
+            invalidateUnverifiedBaselines();
+            await waitReconnect(Math.min(15_000,100*(2**Math.min(7,attempts-1))));
+            if(signal.aborted||disposed)break;
+            try{
+              currentSub=await ctx.event.subscribe({signal,types:coreTypes});
+            }catch{
+              currentSub=null;
+              continue;
+            }
+          }
           try{
-            for await(const e of subscription){
-              if(signal.aborted)break;
-              if(foreignEvent(e))continue;
-              if(e?.type==='model.updated'||e?.type==='provider.updated'){
-                resetModelLookupAttempts(modelLookups);
-                const gen=++catalogRefreshGen;
-                void discoverModelLimits(ctx).then((fresh)=>{
-                  if(disposed||gen!==catalogRefreshGen)return;
-                  if(fresh.size>0){
-                    modelLimits.clear();
-                    for(const [k,v] of fresh)modelLimits.set(k,v);
-                  }
-                }).catch(()=>{});
-                continue;
-              }
-              const p=obj(e?.data)?e.data:obj(e?.properties)?e.properties:(obj(e)?e:{});
-              const sid=p.sessionID??p.sessionId??e?.sessionID;
-              if(e?.type==='session.step.ended'){
-                if(typeof sid==='string'&&sid){
-                  rememberNative(sid,p.assistantMessageID,p.tokens);
-                  if(obj(p.tokens)){
-                    observe((s: any)=>s.recordCacheUsage({
-                      sessionID:sid,
-                      input:p.tokens.input,
-                      cacheRead:p.tokens.cache?.read,
-                      cacheWrite:p.tokens.cache?.write,
-                    }));
-                  }
-                }
-                continue;
-              }
-              if(e?.type==='session.deleted'){
-                if(typeof sid==='string'&&sid){
-                  forgetMeshSession(sid,ctx?.location?.directory);
-                  resetSessionState(sid);
-                }
-                continue;
-              }
-              if(e?.type==='session.compaction.failed'&&typeof sid==='string'&&sid){
-                const cur=autoCompactState.get(sid);
-                if(cur)cur.inFlight=false;
-              }
-              if(e?.type==='session.compaction.ended'&&typeof sid==='string'&&sid){
-                cache.resetSession(sid);
-                dedupeRing.reset(sid);
-                workingState.reset(sid);
-                sessionPressure.delete(sid);
-                reduceQueue.delete(sid);
-                nativeBySession.delete(sid);lastOverheadBySession.delete(sid);pendingAppliedChars.delete(sid);
-                const cur=autoCompactState.get(sid);
-                if(cur)cur.inFlight=false;
-              }
-              observe((s)=>{
-                const type=COMPACTION_EVENTS.includes(e?.type)?e.type.slice('session.compaction.'.length):null;
-                if(type)s.recordCompactionEvent({sessionID:sid,type,reason:p.reason});
-              });
+            for await(const e of currentSub){
+              if(signal.aborted||disposed)break;
+              attempts=0;
+              handleCoreEvent(e);
             }
           }catch{/* stream ended or aborted */}
-        })();
-      }
-    }catch{subscriptionAbort=null;}
+          currentSub=null;
+          if(signal.aborted||disposed)break;
+          invalidateUnverifiedBaselines();
+        }
+      })();
+    }
   }
   let memoryStop: (() => Promise<void>) | null = null;
   if(opts.memory.enabled){

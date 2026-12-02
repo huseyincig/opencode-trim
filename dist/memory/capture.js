@@ -23,6 +23,8 @@ const MAX_ENVELOPE_TEXT = 65_536;
 const MAX_PENDING_STEP_BUCKETS = 32;
 const MAX_PENDING_STEP_BYTES = 131_072;
 const PENDING_STEP_TTL_MS = 120_000;
+const MAX_ACTIVE_EXECUTIONS = 64;
+const ACTIVE_EXECUTION_TTL_MS = 30 * 60_000;
 const SYNTHETIC_SOURCES = new Set(['subagent', 'automation', 'system', 'compaction', 'plugin']);
 function obj(v) {
     return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -138,9 +140,9 @@ export function createTameCapture(opts) {
     const lastSeqBySession = new Map();
     // K02: Fence moved-out sessions so late pre-move events cannot resurrect deleted session records.
     const movedOutFence = new Map();
-    // K03: Bounded execution & step correlation so tool.success -> step.ended attaches the matching snapshot
-    // and aborted assistant-text from failed/interrupted executions is discarded while completed tool evidence survives.
-    const activeExecution = new Set();
+    // K03 + N04: Bounded execution & step correlation (bounded Map with stale sweep) so tool.success -> step.ended
+    // attaches the matching snapshot and aborted assistant-text is discarded while completed tool evidence survives.
+    const activeExecution = new Map();
     const pendingStepEnvelopes = new Map();
     const pendingExecAssistant = new Map();
     let pendingStageBytes = 0;
@@ -215,28 +217,94 @@ export function createTameCapture(opts) {
             }
         }
     };
-    const stageStepEnvelope = (stepKey, sid, env, now) => {
-        const bytes = Buffer.byteLength(env.content ?? '', 'utf8') + 256;
-        // Prune expired buckets first
-        for (const [k, b] of [...pendingStepEnvelopes.entries()]) {
-            if (now - b.stagedAt > PENDING_STEP_TTL_MS) {
-                pendingStepEnvelopes.delete(k);
-                pendingStageBytes = Math.max(0, pendingStageBytes - b.bytes);
-                for (const item of b.envelopes) {
-                    if (item.kind === 'tool-evidence')
-                        enqueue(item, 1);
-                }
+    // N03 + N04: Shared bounded staging sweep across BOTH pendingStepEnvelopes and pendingExecAssistant.
+    // Preserves completed tool-evidence (without fabricating a snapshot) and counts every non-flushed
+    // TTL/capacity-evicted envelope ONCE in droppedCount (never conflating with intentional execution.failed discard).
+    const evictStepBucket = (key, bucket) => {
+        pendingStepEnvelopes.delete(key);
+        pendingStageBytes = Math.max(0, pendingStageBytes - bucket.bytes);
+        for (const item of bucket.envelopes) {
+            if (item.kind === 'tool-evidence') {
+                enqueue(item, 1);
+            }
+            else {
+                droppedCount += 1;
             }
         }
-        while ((pendingStepEnvelopes.size >= MAX_PENDING_STEP_BUCKETS || pendingStageBytes + bytes > MAX_PENDING_STEP_BYTES) && pendingStepEnvelopes.size > 0) {
-            const oldestKey = pendingStepEnvelopes.keys().next().value;
-            const oldest = pendingStepEnvelopes.get(oldestKey);
-            pendingStepEnvelopes.delete(oldestKey);
-            pendingStageBytes = Math.max(0, pendingStageBytes - oldest.bytes);
-            for (const item of oldest.envelopes) {
-                if (item.kind === 'tool-evidence')
-                    enqueue(item, 1);
+    };
+    const evictExecBucket = (sid, bucket) => {
+        pendingExecAssistant.delete(sid);
+        pendingStageBytes = Math.max(0, pendingStageBytes - bucket.bytes);
+        droppedCount += bucket.envelopes.length;
+    };
+    const sweepStagingBuckets = (now, incomingBytes) => {
+        // 1. TTL sweep across BOTH step and exec-assistant staging maps.
+        for (const [k, b] of [...pendingStepEnvelopes.entries()]) {
+            if (now - b.stagedAt > PENDING_STEP_TTL_MS) {
+                evictStepBucket(k, b);
             }
+        }
+        for (const [sid, b] of [...pendingExecAssistant.entries()]) {
+            if (now - b.stagedAt > PENDING_STEP_TTL_MS) {
+                evictExecBucket(sid, b);
+            }
+        }
+        // 2. Hard pre-check: reject single oversized envelope without evicting healthy smaller buckets.
+        if (incomingBytes > MAX_PENDING_STEP_BYTES) {
+            return false;
+        }
+        // 3. Enforce shared bucket count and total byte ceiling across both staging maps.
+        while (pendingStepEnvelopes.size + pendingExecAssistant.size >= MAX_PENDING_STEP_BUCKETS ||
+            pendingStageBytes + incomingBytes > MAX_PENDING_STEP_BYTES) {
+            const oldestStepEntry = pendingStepEnvelopes.entries().next().value;
+            const oldestExecEntry = pendingExecAssistant.entries().next().value;
+            if (!oldestStepEntry && !oldestExecEntry)
+                break;
+            if (oldestStepEntry && (!oldestExecEntry || oldestStepEntry[1].stagedAt <= oldestExecEntry[1].stagedAt)) {
+                evictStepBucket(oldestStepEntry[0], oldestStepEntry[1]);
+            }
+            else if (oldestExecEntry) {
+                evictExecBucket(oldestExecEntry[0], oldestExecEntry[1]);
+            }
+        }
+        return pendingStageBytes + incomingBytes <= MAX_PENDING_STEP_BYTES;
+    };
+    const trackActiveExecution = (sid, now) => {
+        // Sweep stale active execution entries (> 30m without terminal event) and enforce hard session cap.
+        for (const [oldSid, startedAt] of [...activeExecution.entries()]) {
+            if (now - startedAt > ACTIVE_EXECUTION_TTL_MS) {
+                activeExecution.delete(oldSid);
+                for (const [k, b] of [...pendingStepEnvelopes.entries()]) {
+                    if (b.sessionID === oldSid)
+                        evictStepBucket(k, b);
+                }
+                const eb = pendingExecAssistant.get(oldSid);
+                if (eb)
+                    evictExecBucket(oldSid, eb);
+            }
+        }
+        activeExecution.delete(sid);
+        while (activeExecution.size >= MAX_ACTIVE_EXECUTIONS) {
+            const oldestSid = activeExecution.keys().next().value;
+            activeExecution.delete(oldestSid);
+            for (const [k, b] of [...pendingStepEnvelopes.entries()]) {
+                if (b.sessionID === oldestSid)
+                    evictStepBucket(k, b);
+            }
+            const eb = pendingExecAssistant.get(oldestSid);
+            if (eb)
+                evictExecBucket(oldestSid, eb);
+        }
+        activeExecution.set(sid, now);
+    };
+    const stageStepEnvelope = (stepKey, sid, env, now) => {
+        const bytes = Buffer.byteLength(env.content ?? '', 'utf8') + 256;
+        if (!sweepStagingBuckets(now, bytes)) {
+            if (env.kind === 'tool-evidence')
+                enqueue(env, 1);
+            else
+                droppedCount += 1;
+            return;
         }
         const cur = pendingStepEnvelopes.get(stepKey) ?? { sessionID: sid, envelopes: [], bytes: 0, stagedAt: now };
         cur.envelopes.push(env);
@@ -247,7 +315,7 @@ export function createTameCapture(opts) {
     };
     const stageExecAssistant = (sid, env, now) => {
         const bytes = Buffer.byteLength(env.content ?? '', 'utf8') + 256;
-        if (pendingStageBytes + bytes > MAX_PENDING_STEP_BYTES) {
+        if (!sweepStagingBuckets(now, bytes)) {
             droppedCount += 1;
             return;
         }
@@ -453,9 +521,9 @@ export function createTameCapture(opts) {
                 return;
             }
             if (type === 'session.execution.started') {
-                // Flush any orphaned prior-execution tool evidence before tracking the new execution.
+                // Flush any orphaned prior-execution tool evidence before tracking the new bounded execution.
                 clearSessionStagedSteps(sid, 'flush-tools-only');
-                activeExecution.add(sid);
+                trackActiveExecution(sid, observedAt);
                 return;
             }
             if (type === 'session.execution.succeeded') {
@@ -689,7 +757,15 @@ export function createTameCapture(opts) {
             pendingStageBytes = 0;
         },
         stats() {
-            return { queued: queue.length, queueBytes, droppedCount, gapCount };
+            return {
+                queued: queue.length,
+                queueBytes,
+                droppedCount,
+                gapCount,
+                activeExecutions: activeExecution.size,
+                stagedBuckets: pendingStepEnvelopes.size + pendingExecAssistant.size,
+                stagedBytes: pendingStageBytes,
+            };
         },
         setCapabilities(next) {
             if (typeof next.eventStream === 'boolean')
