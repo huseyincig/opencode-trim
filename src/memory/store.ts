@@ -13,8 +13,8 @@ import {
   type TameOptions,
 } from './types.ts';
 import { decideAdmission } from './admission.ts';
-import { classifyCandidateRelation, computeContentHash, normalizeTypedKey } from './dedupe.ts';
-import { estimateRecordLogicalBytes, isRecordExpired, selectEvictionVictims } from './lifecycle.ts';
+import { classifyCandidateRelation, computeContentHash, conditionFingerprint, normalizeTypedKey } from './dedupe.ts';
+import { estimateRecordLogicalBytes, isRecordExpired, selectEvictionVictims, type IncomingRetentionHint } from './lifecycle.ts';
 import {
   DAY_MS,
   compileSafeFtsQuery,
@@ -34,8 +34,12 @@ export type { TameIngestOptions, TameIngestResult, TameFtsMatch, TameCursorState
 
 const RECEIPT_RETENTION_DAYS = 90;
 const MAINTENANCE_INTERVAL_INGESTS = 50;
+const MAX_EVIDENCE_PER_MEMORY = 12;
+const MAX_RELATIONS_PER_MEMORY = 16;
+const MAX_RECEIPTS_PER_NS = 50_000;
+const MAINTENANCE_SLICE = 64;
 
-export function openTameStore(db: DatabaseSync, options: TameOptions) {
+export function openTameStore(db: DatabaseSync, options: TameOptions, trustedNamespace?: string) {
   initTameSchema(db);
   let closed = false;
   let ingestCounter = 0;
@@ -69,7 +73,10 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
     `SELECT * FROM tame_memory WHERE namespace = ? AND scope_kind = ? AND scope_id = ? AND kind = ? AND content_hash = ? AND status = 'ACTIVE' LIMIT 4`,
   );
   const findActiveByTypedKeyStmt = db.prepare(
-    `SELECT * FROM tame_memory WHERE namespace = ? AND scope_kind = ? AND scope_id = ? AND kind = ? AND typed_key = ? AND status = 'ACTIVE' LIMIT 2`,
+    `SELECT * FROM tame_memory WHERE namespace = ? AND scope_kind = ? AND scope_id = ? AND kind = ? AND typed_key = ? AND status = 'ACTIVE' LIMIT 16`,
+  );
+  const findActiveFailuresByKeyStmt = db.prepare(
+    `SELECT id FROM tame_memory WHERE namespace = ? AND scope_kind = ? AND scope_id = ? AND kind = 'FAILURE' AND typed_key = ? AND status = 'ACTIVE' LIMIT 8`,
   );
   const listScopedActiveStmt = db.prepare(
     `SELECT * FROM tame_memory WHERE namespace = ? AND scope_kind = ? AND scope_id = ? AND kind = ? AND status = 'ACTIVE' ORDER BY updated_at DESC LIMIT 64`,
@@ -82,12 +89,12 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
   );
   const insertMemoryStmt = db.prepare(`
     INSERT INTO tame_memory(
-      namespace, id, project_id, session_id, scope_kind, scope_id, kind, typed_key, safe_value,
+      namespace, id, project_id, session_id, scope_kind, scope_id, kind, typed_key, cond_fp, safe_value,
       text, polarity, conditions_json, source_message_ids_json, source_role, authority, evidence_level,
       status, pinned, score, created_at, updated_at, observed_at, valid_from, valid_until,
       source_revision, supersedes_id, content_hash, policy_version, reason_codes_json,
       access_count, last_accessed_at, source_unavailable, has_conflict, logical_bytes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, 0, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, 0, ?)
   `);
   const supersedeStmt = db.prepare(
     `UPDATE tame_memory SET status = 'SUPERSEDED', updated_at = ? WHERE namespace = ? AND id = ?`,
@@ -130,8 +137,50 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
   const deleteSessionAndTaskScopedStmt = db.prepare(
     `DELETE FROM tame_memory WHERE namespace = ? AND ((scope_kind = 'session' AND scope_id = ?) OR (scope_kind = 'task' AND scope_id = ?))`,
   );
-  const markSessionSourceUnavailableStmt = db.prepare(
-    `UPDATE tame_memory SET source_unavailable = 1 WHERE namespace = ? AND session_id = ?`,
+  const markSessionEvidenceUnavailableStmt = db.prepare(
+    `UPDATE tame_evidence SET unavailable = 1 WHERE namespace = ? AND session_id = ?`,
+  );
+  // Mark project/worktree records source_unavailable ONLY when zero surviving available evidence rows remain!
+  const markOrphanedSourceUnavailableStmt = db.prepare(`
+    UPDATE tame_memory
+    SET source_unavailable = 1
+    WHERE namespace = ?
+      AND status = 'ACTIVE'
+      AND (
+        session_id = ?
+        OR id IN (SELECT memory_id FROM tame_evidence WHERE namespace = ? AND session_id = ?)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM tame_evidence e
+        WHERE e.namespace = tame_memory.namespace
+          AND e.memory_id = tame_memory.id
+          AND e.unavailable = 0
+      )
+  `);
+  const findRevertAnchorTimeStmt = db.prepare(
+    `SELECT MAX(created_at) AS anchor_at FROM tame_evidence WHERE namespace = ? AND session_id = ? AND message_id = ?`,
+  );
+  const quarantineAfterRevertStmt = db.prepare(`
+    UPDATE tame_memory
+    SET status = 'QUARANTINED'
+    WHERE namespace = ?
+      AND status = 'ACTIVE'
+      AND id IN (
+        SELECT memory_id FROM tame_evidence
+        WHERE namespace = ? AND session_id = ? AND created_at > ?
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM tame_evidence e
+        WHERE e.namespace = tame_memory.namespace
+          AND e.memory_id = tame_memory.id
+          AND (e.session_id != ? OR e.created_at <= ?)
+      )
+  `);
+  const deleteEvidenceAfterRevertStmt = db.prepare(
+    `DELETE FROM tame_evidence WHERE namespace = ? AND session_id = ? AND created_at > ?`,
+  );
+  const quarantineSessionScopedStmt = db.prepare(
+    `UPDATE tame_memory SET status = 'QUARANTINED' WHERE namespace = ? AND status = 'ACTIVE' AND ((scope_kind = 'session' AND scope_id = ?) OR (scope_kind = 'task' AND scope_id = ?))`,
   );
   const deleteSessionCandidatesStmt = db.prepare(
     `DELETE FROM tame_candidate WHERE namespace = ? AND session_id = ?`,
@@ -145,9 +194,40 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
   const expireMemoryStmt = db.prepare(
     `UPDATE tame_memory SET status = 'EXPIRED' WHERE namespace = ? AND id = ?`,
   );
+  const countEvidenceForMemStmt = db.prepare(
+    `SELECT COUNT(*) AS c FROM tame_evidence WHERE namespace = ? AND memory_id = ?`,
+  );
+  const countRelationsForMemStmt = db.prepare(
+    `SELECT COUNT(*) AS c FROM tame_relations WHERE namespace = ? AND from_id = ?`,
+  );
+  const sumHistoricalBytesStmt = db.prepare(
+    `SELECT COALESCE(SUM(logical_bytes), 0) AS total FROM tame_memory WHERE namespace = ? AND status != 'ACTIVE'`,
+  );
+  const listOldestHistoricalSliceStmt = db.prepare(
+    `SELECT id, logical_bytes FROM tame_memory WHERE namespace = ? AND status != 'ACTIVE' AND pinned = 0 ORDER BY updated_at ASC, id ASC LIMIT ?`,
+  );
+  const listExpiredByValidUntilSliceStmt = db.prepare(
+    `SELECT id FROM tame_memory WHERE namespace = ? AND status = 'ACTIVE' AND valid_until IS NOT NULL AND valid_until <= ? LIMIT ?`,
+  );
+  const listOldestActiveSliceStmt = db.prepare(
+    `SELECT * FROM tame_memory WHERE namespace = ? AND status = 'ACTIVE' ORDER BY updated_at ASC, id ASC LIMIT ?`,
+  );
+  const countReceiptsStmt = db.prepare(
+    `SELECT COUNT(*) AS c FROM tame_receipts WHERE namespace = ?`,
+  );
+  const pruneExcessReceiptsStmt = db.prepare(`
+    DELETE FROM tame_receipts
+    WHERE rowid IN (
+      SELECT rowid FROM tame_receipts WHERE namespace = ? ORDER BY created_at ASC LIMIT ?
+    )
+  `);
+  const historicalBudgetBytes = Math.min(2_097_152, Math.max(4096, Math.floor(options.activeBudgetBytes / 2)));
 
   const attachEvidence = (namespace: string, memoryID: string, sourceIdentity: string, refs: readonly EvidenceRef[], now: number): void => {
-    const list = refs.length > 0 ? refs.slice(0, 8) : [{ namespace, sessionID: 'unknown' }];
+    const existingCount = Number((countEvidenceForMemStmt.get(namespace, memoryID) as any)?.c ?? 0);
+    const remainingSlots = Math.max(0, MAX_EVIDENCE_PER_MEMORY - existingCount);
+    if (remainingSlots <= 0) return;
+    const list = (refs.length > 0 ? refs : [{ namespace, sessionID: 'unknown' }]).slice(0, Math.min(8, remainingSlots));
     for (let i = 0; i < list.length; i++) {
       const r = list[i];
       const safeExcerpt = r.safeExcerpt ? redactSecrets(r.safeExcerpt).slice(0, 240) : null;
@@ -170,14 +250,24 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
     }
   };
 
-  const enforceCandidateBudget = (ns: string, addingBytes: number): void => {
+  const insertRelationBounded = (namespace: string, fromID: string, toID: string, kind: string, now: number): void => {
+    const cur = Number((countRelationsForMemStmt.get(namespace, fromID) as any)?.c ?? 0);
+    if (cur >= MAX_RELATIONS_PER_MEMORY) return;
+    insertRelationStmt.run(namespace, fromID, toID, kind, now);
+  };
+
+  const enforceCandidateBudget = (ns: string, addingBytes: number): boolean => {
+    // Hard pre-check: reject single candidate larger than total candidate budget without evicting smaller rows.
+    if (addingBytes > options.candidateBudgetBytes) return false;
     let guard = 0;
     while (guard++ < 32) {
       const cur = Number((candidateBytesStmt.get(ns) as any)?.total ?? 0);
-      if (cur + addingBytes <= options.candidateBudgetBytes) break;
+      if (cur + addingBytes <= options.candidateBudgetBytes) return true;
       const res = evictOldestCandidateStmt.run(ns);
       if (!res.changes) break;
     }
+    const finalCur = Number((candidateBytesStmt.get(ns) as any)?.total ?? 0);
+    return finalCur + addingBytes <= options.candidateBudgetBytes;
   };
 
   const loadComparisonSet = (candidate: ExtractedCandidate, normalizedKey: string | undefined): MemoryRecord[] => {
@@ -206,6 +296,7 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
     neededBytes: number,
     replacedRecordID: string | undefined,
     now: number,
+    incoming?: IncomingRetentionHint,
   ): { canReserve: boolean; victims: readonly string[] } => {
     const curActiveBytes = Number((sumActiveBytesStmt.get(ns) as any)?.total ?? 0);
     let replacedBytes = 0;
@@ -222,25 +313,347 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
     const activeOthers = (listNamespaceActiveStmt.all(ns) as any[])
       .map(rowToRecord)
       .filter((r) => r.id !== replacedRecordID);
-    const plan = selectEvictionVictims(activeOthers, deficit, now, options);
+    const plan = selectEvictionVictims(activeOthers, deficit, now, options, incoming);
     return { canReserve: plan.sufficient, victims: plan.sufficient ? plan.victims : [] };
   };
 
   const runMaintenanceInternal = (namespace: string, now: number): { expiredRecords: number; expiredCandidates: number } => {
     const candRes = expireOldCandidatesStmt.run(namespace, now);
     pruneOldReceiptsStmt.run(namespace, now - RECEIPT_RETENTION_DAYS * DAY_MS);
-    const activeRecs = (listNamespaceActiveStmt.all(namespace) as any[]).map(rowToRecord);
+    const receiptCount = Number((countReceiptsStmt.get(namespace) as any)?.c ?? 0);
+    if (receiptCount > MAX_RECEIPTS_PER_NS) {
+      pruneExcessReceiptsStmt.run(namespace, Math.min(MAINTENANCE_SLICE * 4, receiptCount - MAX_RECEIPTS_PER_NS));
+    }
     let expiredRecords = 0;
-    for (const r of activeRecs) {
+    // Bounded slice 1: expire rows whose explicit valid_until has elapsed.
+    for (const row of listExpiredByValidUntilSliceStmt.all(namespace, now, MAINTENANCE_SLICE) as Array<{ id?: string }>) {
+      if (!row?.id) continue;
+      expireMemoryStmt.run(namespace, String(row.id));
+      expiredRecords += 1;
+    }
+    // Bounded slice 2: inspect oldest active rows for kind-based retention expiry.
+    const oldestActive = (listOldestActiveSliceStmt.all(namespace, MAINTENANCE_SLICE) as any[]).map(rowToRecord);
+    for (const r of oldestActive) {
       if (isRecordExpired(r, now, options)) {
         expireMemoryStmt.run(namespace, r.id);
         expiredRecords += 1;
       }
     }
+    // Bounded slice 3: enforce historical (non-ACTIVE) logical byte quota so SUPERSEDED/EXPIRED rows stay bounded.
+    let histBytes = Number((sumHistoricalBytesStmt.get(namespace) as any)?.total ?? 0);
+    if (histBytes > historicalBudgetBytes) {
+      const victims = listOldestHistoricalSliceStmt.all(namespace, MAINTENANCE_SLICE) as Array<{ id?: string; logical_bytes?: number }>;
+      for (const v of victims) {
+        if (histBytes <= historicalBudgetBytes) break;
+        if (!v?.id) continue;
+        deleteMemoryStmt.run(namespace, String(v.id));
+        histBytes = Math.max(0, histBytes - Number(v.logical_bytes ?? 0));
+      }
+    }
     return { expiredRecords, expiredCandidates: Number(candRes.changes ?? 0) };
   };
 
+  const getCursorSeqStmt = db.prepare(
+    `SELECT last_sequence FROM tame_cursor WHERE namespace = ? AND session_id = ? AND stream_kind = ?`,
+  );
+  const isSequenceNewer = (nextSeq: string | undefined, prevSeq: string | null | undefined): boolean => {
+    if (nextSeq === undefined || nextSeq === null || !nextSeq.trim()) return false;
+    if (!prevSeq) return true;
+    const isNum = (s: string) => /^\d+$/.test(s);
+    if (isNum(nextSeq) && isNum(prevSeq)) {
+      try { return BigInt(nextSeq) > BigInt(prevSeq); } catch { /* fallback */ }
+    }
+    return nextSeq > prevSeq;
+  };
+  const advanceCursorMonotonic = (
+    ns: string,
+    sessionID: string,
+    streamKind: string,
+    sequence: string | undefined,
+    eventID: string | undefined,
+    now: number,
+  ): void => {
+    if (sequence === undefined && !eventID) return;
+    const existing = getCursorSeqStmt.get(ns, sessionID, streamKind) as any;
+    const prevSeq = existing?.last_sequence !== null && existing?.last_sequence !== undefined ? String(existing.last_sequence) : null;
+    if (sequence !== undefined) {
+      if (!isSequenceNewer(sequence, prevSeq)) {
+        // Out-of-order older sequence: never regress the stored cursor!
+        return;
+      }
+      upsertCursorStmt.run(ns, sessionID, streamKind, sequence, eventID ?? null, now);
+    } else if (prevSeq === null && eventID) {
+      upsertCursorStmt.run(ns, sessionID, streamKind, null, eventID, now);
+    }
+  };
+
+  const applyCandidateInTx = (
+    rawCandidate: ExtractedCandidate,
+    ns: string,
+    ingestOpts: TameIngestOptions,
+    now: number,
+  ): TameIngestResult => {
+    const normalizedKey = normalizeTypedKey(rawCandidate.key);
+    const candidate: ExtractedCandidate = normalizedKey !== rawCandidate.key
+      ? { ...rawCandidate, ...(normalizedKey ? { key: normalizedKey } : { key: undefined }) }
+      : rawCandidate;
+
+    if (checkTombstoneStmt.get(ns, candidate.sourceIdentity)) {
+      return {
+        decision: { action: 'REJECT', score: 0, reasonCodes: ['TOMBSTONED_SOURCE_REJECTED'], policyVersion: TAME_POLICY_VERSION },
+        duplicateReceipt: true,
+        evictedCount: 0,
+      };
+    }
+    const existingReceipt = checkReceiptStmt.get(ns, candidate.sourceIdentity, TAME_POLICY_VERSION) as any;
+    if (existingReceipt) {
+      return {
+        decision: {
+          action: existingReceipt.action,
+          score: 0,
+          ...(existingReceipt.record_id ? { targetRecordID: String(existingReceipt.record_id) } : {}),
+          reasonCodes: ['DUPLICATE_RECEIPT_NOOP'],
+          policyVersion: TAME_POLICY_VERSION,
+        },
+        ...(existingReceipt.record_id ? { recordID: String(existingReceipt.record_id) } : {}),
+        duplicateReceipt: true,
+        evictedCount: 0,
+      };
+    }
+
+    const comp = loadComparisonSet(candidate, normalizedKey);
+    const rel = classifyCandidateRelation(candidate, comp, { disableNearDedup: ingestOpts.disableNearDedup });
+    let decision = decideAdmission(
+      candidate,
+      {
+        expectedNamespace: ns,
+        exactMatchID: rel.kind === 'exact-duplicate' ? rel.targetID : undefined,
+        relationKind: rel.kind === 'exact-duplicate' ? 'none' : rel.kind,
+        relationTargetID: rel.targetID,
+        canReserveBudget: true,
+        maxRecordBytes: options.recordTargetBytes,
+      },
+      options,
+    );
+
+    let evictedCount = 0;
+    const neededBytes = estimateRecordLogicalBytes(candidate);
+    if (decision.action === 'ACCEPT_ACTIVE' || decision.action === 'SUPERSEDE_TYPED') {
+      const incomingHint: IncomingRetentionHint = {
+        score: decision.score,
+        evidenceLevel: candidate.evidenceLevel,
+        protected:
+          candidate.authority === 'HOST_POLICY' ||
+          (candidate.kind === 'CONSTRAINT' && candidate.authority === 'USER_EXPLICIT'),
+      };
+      const budget = planBudgetForAdmission(
+        ns,
+        neededBytes,
+        decision.action === 'SUPERSEDE_TYPED' ? decision.targetRecordID : undefined,
+        now,
+        incomingHint,
+      );
+      if (!budget.canReserve) {
+        decision = decideAdmission(
+          candidate,
+          {
+            expectedNamespace: ns,
+            exactMatchID: rel.kind === 'exact-duplicate' ? rel.targetID : undefined,
+            relationKind: rel.kind === 'exact-duplicate' ? 'none' : rel.kind,
+            relationTargetID: rel.targetID,
+            canReserveBudget: false,
+            maxRecordBytes: options.recordTargetBytes,
+          },
+          options,
+        );
+      } else {
+        for (const vid of budget.victims) {
+          deleteMemoryStmt.run(ns, vid);
+          evictedCount += 1;
+        }
+      }
+    }
+
+    let recordID: string | undefined;
+
+    if (decision.action === 'ACCEPT_ACTIVE' || decision.action === 'SUPERSEDE_TYPED') {
+      if (decision.action === 'SUPERSEDE_TYPED' && decision.targetRecordID) {
+        supersedeStmt.run(now, ns, decision.targetRecordID);
+      }
+      recordID = makeRecordId();
+      const hash = computeContentHash(candidate);
+      const msgIds = [...new Set(candidate.evidenceRefs.map((r) => r.messageID).filter((x): x is string => Boolean(x)))];
+      const validUntil = candidate.validUntil ?? defaultValidUntil(candidate.kind, now, options);
+      const condFp = conditionFingerprint(candidate.conditions, candidate.kind);
+      insertMemoryStmt.run(
+        ns,
+        recordID,
+        candidate.projectID,
+        candidate.sessionID,
+        candidate.scope,
+        candidate.scopeID,
+        candidate.kind,
+        normalizedKey ?? null,
+        condFp,
+        candidate.value ?? null,
+        candidate.text,
+        candidate.polarity,
+        JSON.stringify(candidate.conditions),
+        JSON.stringify(msgIds),
+        candidate.sourceRole,
+        candidate.authority,
+        candidate.evidenceLevel,
+        'ACTIVE',
+        0,
+        decision.score,
+        now,
+        now,
+        candidate.observedAt,
+        Math.min(candidate.sourceTime ?? candidate.observedAt, now),
+        validUntil,
+        candidate.sourceRevision ?? null,
+        decision.action === 'SUPERSEDE_TYPED' ? (decision.targetRecordID ?? null) : null,
+        hash,
+        decision.policyVersion,
+        JSON.stringify(decision.reasonCodes),
+        neededBytes,
+      );
+      attachEvidence(ns, recordID, candidate.sourceIdentity, candidate.evidenceRefs, now);
+      if (decision.action === 'SUPERSEDE_TYPED' && decision.targetRecordID) {
+        insertRelationBounded(ns, recordID, decision.targetRecordID, 'SUPERSEDES', now);
+      }
+      if (candidate.kind === 'VERIFICATION' && normalizedKey) {
+        const matchingFailures = findActiveFailuresByKeyStmt.all(
+          ns,
+          candidate.scope,
+          candidate.scopeID,
+          normalizedKey,
+        ) as Array<{ id?: string }>;
+        for (const fRow of matchingFailures) {
+          if (!fRow?.id) continue;
+          supersedeStmt.run(now, ns, String(fRow.id));
+          insertRelationBounded(ns, recordID, String(fRow.id), 'RESOLVES', now);
+        }
+      }
+    } else if (decision.action === 'LINK_DUPLICATE' && decision.targetRecordID) {
+      recordID = decision.targetRecordID;
+      attachEvidence(ns, recordID, candidate.sourceIdentity, candidate.evidenceRefs, now);
+    } else if (decision.action === 'MARK_CONFLICT' && decision.targetRecordID) {
+      recordID = decision.targetRecordID;
+      markConflictStmt.run(ns, recordID);
+      const candBytes = Buffer.byteLength(candidate.text, 'utf8') + 128;
+      if (enforceCandidateBudget(ns, candBytes)) {
+        upsertCandidateStmt.run(
+          ns,
+          candidate.sourceIdentity,
+          candidate.sessionID,
+          candidate.kind,
+          decision.score,
+          candidate.text.slice(0, 512),
+          JSON.stringify(decision.reasonCodes),
+          now + options.candidateTtlHours * 3_600_000,
+          candBytes,
+          now,
+        );
+      }
+    } else if (decision.action === 'HOLD_CANDIDATE') {
+      const candBytes = Buffer.byteLength(candidate.text, 'utf8') + 128;
+      if (enforceCandidateBudget(ns, candBytes)) {
+        upsertCandidateStmt.run(
+          ns,
+          candidate.sourceIdentity,
+          candidate.sessionID,
+          candidate.kind,
+          decision.score,
+          candidate.text.slice(0, 512),
+          JSON.stringify(decision.reasonCodes),
+          now + options.candidateTtlHours * 3_600_000,
+          candBytes,
+          now,
+        );
+      }
+    }
+
+    if (decision.action !== 'DEFER_BUDGET') {
+      insertReceiptStmt.run(ns, candidate.sourceIdentity, TAME_POLICY_VERSION, decision.action, recordID ?? null, now);
+    }
+    return { decision, ...(recordID ? { recordID } : {}), duplicateReceipt: false, evictedCount };
+  };
+
   return {
+    /**
+     * Atomic envelope-level ingestion (T08): all candidates, event-level receipt (including NO_CANDIDATE),
+     * and monotonic BigInt cursor advance execute in ONE BEGIN IMMEDIATE transaction.
+     * Any DB exception or DEFER_BUDGET rolls back the entire envelope without advancing the cursor.
+     */
+    ingestEnvelope(input: {
+      namespace?: string;
+      sessionID: string;
+      eventKey: string;
+      eventID?: string;
+      sequence?: string;
+      streamKind?: string;
+      candidates: readonly ExtractedCandidate[];
+      now?: number;
+      dryRun?: boolean;
+      disableNearDedup?: boolean;
+    }): {
+      results: TameIngestResult[];
+      duplicateReceipt: boolean;
+      deferred: boolean;
+      evictedCount: number;
+    } {
+      if (closed) {
+        return { results: [], duplicateReceipt: false, deferred: false, evictedCount: 0 };
+      }
+      const ns = trustedNamespace ?? input.namespace ?? '';
+      const now = input.now ?? Date.now();
+      const streamKind = input.streamKind ?? 'events';
+      const eventReceiptKey = `env:${input.eventKey}`;
+
+      if (input.dryRun === true) {
+        if (checkReceiptStmt.get(ns, eventReceiptKey, TAME_POLICY_VERSION)) {
+          return { results: [], duplicateReceipt: true, deferred: false, evictedCount: 0 };
+        }
+        const results = input.candidates.map((c) =>
+          this.ingestCandidate(c, { now, dryRun: true, disableNearDedup: input.disableNearDedup }),
+        );
+        const deferred = results.some((r) => r.decision.action === 'DEFER_BUDGET');
+        return { results, duplicateReceipt: false, deferred, evictedCount: 0 };
+      }
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (checkReceiptStmt.get(ns, eventReceiptKey, TAME_POLICY_VERSION)) {
+          db.exec('COMMIT');
+          return { results: [], duplicateReceipt: true, deferred: false, evictedCount: 0 };
+        }
+        const results: TameIngestResult[] = [];
+        let totalEvicted = 0;
+        for (const cand of input.candidates) {
+          const r = applyCandidateInTx(cand, ns, { now, disableNearDedup: input.disableNearDedup }, now);
+          if (r.decision.action === 'DEFER_BUDGET') {
+            db.exec('ROLLBACK');
+            return { results: [...results, r], duplicateReceipt: false, deferred: true, evictedCount: 0 };
+          }
+          results.push(r);
+          totalEvicted += r.evictedCount;
+        }
+        const envAction = input.candidates.length === 0 ? 'NO_CANDIDATE' : 'ENVELOPE_COMMITTED';
+        insertReceiptStmt.run(ns, eventReceiptKey, TAME_POLICY_VERSION, envAction, null, now);
+        advanceCursorMonotonic(ns, input.sessionID, streamKind, input.sequence, input.eventID, now);
+        ingestCounter += Math.max(1, input.candidates.length);
+        if (ingestCounter % MAINTENANCE_INTERVAL_INGESTS === 0) {
+          runMaintenanceInternal(ns, now);
+        }
+        db.exec('COMMIT');
+        return { results, duplicateReceipt: false, deferred: false, evictedCount: totalEvicted };
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    },
+
     ingestCandidate(rawCandidate: ExtractedCandidate, ingestOpts: TameIngestOptions = {}): TameIngestResult {
       if (closed) {
         return {
@@ -254,7 +667,8 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
         ? { ...rawCandidate, ...(normalizedKey ? { key: normalizedKey } : { key: undefined }) }
         : rawCandidate;
       const now = ingestOpts.now ?? candidate.observedAt ?? Date.now();
-      const ns = candidate.namespace;
+      const expectedNs = trustedNamespace ?? (ingestOpts as any).expectedNamespace ?? candidate.namespace;
+      const ns = expectedNs;
       const streamKind = ingestOpts.streamKind ?? 'events';
 
       if (ingestOpts.dryRun === true) {
@@ -324,187 +738,27 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
 
       db.exec('BEGIN IMMEDIATE');
       try {
-        // 1. Tombstone check runs BEFORE receipt check so hard-deleted sources are always rejected cleanly.
-        if (checkTombstoneStmt.get(ns, candidate.sourceIdentity)) {
-          db.exec('COMMIT');
-          return {
-            decision: { action: 'REJECT', score: 0, reasonCodes: ['TOMBSTONED_SOURCE_REJECTED'], policyVersion: TAME_POLICY_VERSION },
-            duplicateReceipt: true,
-            evictedCount: 0,
-          };
-        }
-        const existingReceipt = checkReceiptStmt.get(ns, candidate.sourceIdentity, TAME_POLICY_VERSION) as any;
-        if (existingReceipt) {
-          db.exec('COMMIT');
-          return {
-            decision: {
-              action: existingReceipt.action,
-              score: 0,
-              ...(existingReceipt.record_id ? { targetRecordID: String(existingReceipt.record_id) } : {}),
-              reasonCodes: ['DUPLICATE_RECEIPT_NOOP'],
-              policyVersion: TAME_POLICY_VERSION,
-            },
-            ...(existingReceipt.record_id ? { recordID: String(existingReceipt.record_id) } : {}),
-            duplicateReceipt: true,
-            evictedCount: 0,
-          };
-        }
-
-        // 2. Classify against indexed L1/L2 + bounded L3 set and decide admission BEFORE any eviction!
-        const comp = loadComparisonSet(candidate, normalizedKey);
-        const rel = classifyCandidateRelation(candidate, comp, { disableNearDedup: ingestOpts.disableNearDedup });
-        let decision = decideAdmission(
-          candidate,
-          {
-            expectedNamespace: ns,
-            exactMatchID: rel.kind === 'exact-duplicate' ? rel.targetID : undefined,
-            relationKind: rel.kind === 'exact-duplicate' ? 'none' : rel.kind,
-            relationTargetID: rel.targetID,
-            canReserveBudget: true,
-            maxRecordBytes: options.recordTargetBytes,
-          },
-          options,
-        );
-
-        // 3. Reserve active budget ONLY when the decision actually writes an ACTIVE record.
-        let evictedCount = 0;
-        const neededBytes = estimateRecordLogicalBytes(candidate);
-        if (decision.action === 'ACCEPT_ACTIVE' || decision.action === 'SUPERSEDE_TYPED') {
-          const budget = planBudgetForAdmission(
-            ns,
-            neededBytes,
-            decision.action === 'SUPERSEDE_TYPED' ? decision.targetRecordID : undefined,
-            now,
-          );
-          if (!budget.canReserve) {
-            decision = decideAdmission(
-              candidate,
-              {
-                expectedNamespace: ns,
-                exactMatchID: rel.kind === 'exact-duplicate' ? rel.targetID : undefined,
-                relationKind: rel.kind === 'exact-duplicate' ? 'none' : rel.kind,
-                relationTargetID: rel.targetID,
-                canReserveBudget: false,
-                maxRecordBytes: options.recordTargetBytes,
-              },
-              options,
-            );
-          } else {
-            for (const vid of budget.victims) {
-              deleteMemoryStmt.run(ns, vid);
-              evictedCount += 1;
-            }
-          }
-        }
-
-        let recordID: string | undefined;
-
-        if (decision.action === 'ACCEPT_ACTIVE' || decision.action === 'SUPERSEDE_TYPED') {
-          if (decision.action === 'SUPERSEDE_TYPED' && decision.targetRecordID) {
-            supersedeStmt.run(now, ns, decision.targetRecordID);
-          }
-          recordID = makeRecordId();
-          const hash = computeContentHash(candidate);
-          const msgIds = [...new Set(candidate.evidenceRefs.map((r) => r.messageID).filter((x): x is string => Boolean(x)))];
-          const validUntil = candidate.validUntil ?? defaultValidUntil(candidate.kind, now, options);
-          insertMemoryStmt.run(
-            ns,
-            recordID,
-            candidate.projectID,
-            candidate.sessionID,
-            candidate.scope,
-            candidate.scopeID,
-            candidate.kind,
-            normalizedKey ?? null,
-            candidate.value ?? null,
-            candidate.text,
-            candidate.polarity,
-            JSON.stringify(candidate.conditions),
-            JSON.stringify(msgIds),
-            candidate.sourceRole,
-            candidate.authority,
-            candidate.evidenceLevel,
-            'ACTIVE',
-            0,
-            decision.score,
-            now,
-            now,
-            candidate.observedAt,
-            candidate.sourceTime ?? candidate.observedAt,
-            validUntil,
-            candidate.sourceRevision ?? null,
-            decision.action === 'SUPERSEDE_TYPED' ? (decision.targetRecordID ?? null) : null,
-            hash,
-            decision.policyVersion,
-            JSON.stringify(decision.reasonCodes),
-            neededBytes,
-          );
-          attachEvidence(ns, recordID, candidate.sourceIdentity, candidate.evidenceRefs, now);
-          if (decision.action === 'SUPERSEDE_TYPED' && decision.targetRecordID) {
-            insertRelationStmt.run(ns, recordID, decision.targetRecordID, 'SUPERSEDES', now);
-          }
-        } else if (decision.action === 'LINK_DUPLICATE' && decision.targetRecordID) {
-          recordID = decision.targetRecordID;
-          attachEvidence(ns, decision.targetRecordID, candidate.sourceIdentity, candidate.evidenceRefs, now);
-        } else if (decision.action === 'MARK_CONFLICT') {
-          if (decision.targetRecordID) {
-            markConflictStmt.run(ns, decision.targetRecordID);
-          }
-          const candBytes = Buffer.byteLength(candidate.text, 'utf8') + 128;
-          enforceCandidateBudget(ns, candBytes);
-          const ttlMs = options.candidateTtlHours * 3_600_000;
-          upsertCandidateStmt.run(
-            ns,
-            candidate.sourceIdentity,
-            candidate.sessionID,
-            candidate.kind,
-            decision.score,
-            candidate.text.slice(0, options.recordTargetBytes),
-            JSON.stringify(decision.reasonCodes),
-            now + ttlMs,
-            candBytes,
-            now,
-          );
-        } else if (decision.action === 'HOLD_CANDIDATE') {
-          const candBytes = Buffer.byteLength(candidate.text, 'utf8') + 128;
-          enforceCandidateBudget(ns, candBytes);
-          const ttlMs = options.candidateTtlHours * 3_600_000;
-          upsertCandidateStmt.run(
-            ns,
-            candidate.sourceIdentity,
-            candidate.sessionID,
-            candidate.kind,
-            decision.score,
-            candidate.text.slice(0, options.recordTargetBytes),
-            JSON.stringify(decision.reasonCodes),
-            now + ttlMs,
-            candBytes,
-            now,
-          );
-        }
-
-        // Do NOT seal a permanent receipt on DEFER_BUDGET so deferred protected constraints can retry later.
-        if (decision.action !== 'DEFER_BUDGET') {
-          insertReceiptStmt.run(ns, candidate.sourceIdentity, TAME_POLICY_VERSION, decision.action, recordID ?? null, now);
-        }
-        if (ingestOpts.sequence !== undefined || candidate.evidenceRefs[0]?.eventID) {
-          upsertCursorStmt.run(
+        const res = applyCandidateInTx(candidate, ns, ingestOpts, now);
+        if (
+          !res.duplicateReceipt &&
+          res.decision.action !== 'DEFER_BUDGET' &&
+          (ingestOpts.sequence !== undefined || candidate.evidenceRefs[0]?.eventID)
+        ) {
+          advanceCursorMonotonic(
             ns,
             candidate.sessionID,
             streamKind,
-            ingestOpts.sequence ?? null,
-            candidate.evidenceRefs[0]?.eventID ?? null,
+            ingestOpts.sequence,
+            candidate.evidenceRefs[0]?.eventID,
             now,
           );
         }
-
         ingestCounter += 1;
         if (ingestCounter % MAINTENANCE_INTERVAL_INGESTS === 0) {
           runMaintenanceInternal(ns, now);
         }
-
         db.exec('COMMIT');
-        return { decision, ...(recordID ? { recordID } : {}), duplicateReceipt: false, evictedCount };
+        return res;
       } catch (err) {
         try { db.exec('ROLLBACK'); } catch {}
         throw err;
@@ -516,6 +770,7 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
     searchFts: queries.searchFts,
     listRecent: queries.listRecent,
     recordAccess: queries.recordAccess,
+    recordAccessBatch: queries.recordAccessBatch,
     getCursor: queries.getCursor,
 
     hardDeleteRecord(namespace: string, id: string, now: number = Date.now()): boolean {
@@ -547,9 +802,38 @@ export function openTameStore(db: DatabaseSync, options: TameOptions) {
       db.exec('BEGIN IMMEDIATE');
       try {
         deleteSessionAndTaskScopedStmt.run(namespace, sessionID, `task:${sessionID}`);
-        markSessionSourceUnavailableStmt.run(namespace, sessionID);
+        // Mark session evidence unavailable (preserving source_identity for future hardDeleteRecord tombstones!).
+        markSessionEvidenceUnavailableStmt.run(namespace, sessionID);
+        markOrphanedSourceUnavailableStmt.run(namespace, sessionID, namespace, sessionID);
         deleteSessionCandidatesStmt.run(namespace, sessionID);
         deleteSessionCursorStmt.run(namespace, sessionID);
+        db.exec('COMMIT');
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    },
+
+    onSessionReverted(namespace: string, sessionID: string, revertToMessageID?: string, _now: number = Date.now()): void {
+      if (closed) return;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const anchorRow = revertToMessageID
+          ? (findRevertAnchorTimeStmt.get(namespace, sessionID, revertToMessageID) as any)
+          : null;
+        const anchorAt = anchorRow && anchorRow.anchor_at !== null && anchorRow.anchor_at !== undefined
+          ? Number(anchorRow.anchor_at)
+          : null;
+        if (anchorAt !== null && Number.isFinite(anchorAt)) {
+          quarantineAfterRevertStmt.run(namespace, namespace, sessionID, anchorAt, sessionID, anchorAt);
+          deleteEvidenceAfterRevertStmt.run(namespace, sessionID, anchorAt);
+        } else {
+          // Unknown revert boundary: fail-closed by quarantining session/task records and flagging session-only project records.
+          quarantineSessionScopedStmt.run(namespace, sessionID, `task:${sessionID}`);
+          markSessionEvidenceUnavailableStmt.run(namespace, sessionID);
+          markOrphanedSourceUnavailableStmt.run(namespace, sessionID, namespace, sessionID);
+        }
+        deleteSessionCandidatesStmt.run(namespace, sessionID);
         db.exec('COMMIT');
       } catch (err) {
         try { db.exec('ROLLBACK'); } catch {}

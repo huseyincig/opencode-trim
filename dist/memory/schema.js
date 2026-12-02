@@ -100,6 +100,7 @@ export function initTameSchema(db) {
         scope_id TEXT NOT NULL,
         kind TEXT NOT NULL,
         typed_key TEXT,
+        cond_fp TEXT NOT NULL DEFAULT '',
         safe_value TEXT,
         text TEXT NOT NULL,
         polarity TEXT NOT NULL DEFAULT 'neutral',
@@ -135,10 +136,6 @@ export function initTameSchema(db) {
       CREATE INDEX IF NOT EXISTS tame_hash_idx
         ON tame_memory(namespace, scope_kind, scope_id, kind, content_hash);
 
-      CREATE UNIQUE INDEX IF NOT EXISTS tame_active_typed_idx
-        ON tame_memory(namespace, scope_kind, scope_id, kind, typed_key)
-        WHERE status = 'ACTIVE' AND typed_key IS NOT NULL;
-
       CREATE TABLE IF NOT EXISTS tame_evidence (
         namespace TEXT NOT NULL,
         memory_id TEXT NOT NULL,
@@ -153,6 +150,7 @@ export function initTameSchema(db) {
         line_end INTEGER,
         source_revision TEXT,
         safe_excerpt TEXT,
+        unavailable INTEGER NOT NULL DEFAULT 0 CHECK(unavailable IN (0,1)),
         created_at INTEGER NOT NULL,
         PRIMARY KEY (namespace, memory_id, source_identity),
         FOREIGN KEY (namespace, memory_id) REFERENCES tame_memory(namespace, id) ON DELETE CASCADE
@@ -230,9 +228,33 @@ export function initTameSchema(db) {
         INSERT INTO tame_fts(tame_fts, rowid, text, typed_key) VALUES ('delete', old.rowid, old.text, COALESCE(old.typed_key, ''));
         INSERT INTO tame_fts(rowid, text, typed_key) VALUES (new.rowid, new.text, COALESCE(new.typed_key, ''));
       END;
-
-      INSERT OR IGNORE INTO tame_schema(id, version, updated_at) VALUES (1, ${TAME_SCHEMA_VERSION}, ${Date.now()});
     `);
+        // Ordered additive schema version check + migration (v1 -> v2: cond_fp conditional slot index).
+        const existingVerRow = db.prepare(`SELECT version FROM tame_schema WHERE id = 1`).get();
+        const existingVer = existingVerRow ? Number(existingVerRow.version) : 0;
+        if (existingVer > TAME_SCHEMA_VERSION) {
+            throw new Error(`opencode-trim TAME: unsupported future schema version ${existingVer} > ${TAME_SCHEMA_VERSION}`);
+        }
+        const memCols = db.prepare(`PRAGMA table_info(tame_memory)`).all();
+        if (!memCols.some((c) => c.name === 'cond_fp')) {
+            db.exec(`ALTER TABLE tame_memory ADD COLUMN cond_fp TEXT NOT NULL DEFAULT ''`);
+        }
+        const evCols = db.prepare(`PRAGMA table_info(tame_evidence)`).all();
+        if (!evCols.some((c) => c.name === 'unavailable')) {
+            db.exec(`ALTER TABLE tame_evidence ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0`);
+        }
+        if (existingVer < 2) {
+            db.exec(`DROP INDEX IF EXISTS tame_active_typed_idx`);
+        }
+        db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS tame_active_typed_idx
+        ON tame_memory(namespace, scope_kind, scope_id, kind, typed_key, cond_fp)
+        WHERE status = 'ACTIVE' AND typed_key IS NOT NULL;
+    `);
+        db.prepare(`
+      INSERT INTO tame_schema(id, version, updated_at) VALUES (1, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET version = excluded.version, updated_at = excluded.updated_at
+    `).run(TAME_SCHEMA_VERSION, Date.now());
         db.exec('COMMIT');
     }
     catch (err) {

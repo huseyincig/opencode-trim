@@ -38,6 +38,14 @@ export function foldLocaleSafe(raw) {
 export function foldCanonical(raw) {
     return foldLocaleSafe(raw).replace(/ı/g, 'i');
 }
+/** Mask inline backtick code spans and inline quoted strings so quoted examples never fire directive rules. */
+export function maskInlineQuotesAndCode(text) {
+    return text
+        .replace(/`[^`\n]{1,256}`/g, ' [code] ')
+        .replace(/"[^"\n]{1,256}"/g, ' [quote] ')
+        .replace(/“[^”\n]{1,256}”/g, ' [quote] ')
+        .replace(/«[^»\n]{1,256}»/g, ' [quote] ');
+}
 export function stripFencedCodeAndQuotes(text) {
     const normalized = text.normalize('NFC').replace(/\r\n?/g, '\n');
     const lines = normalized.split('\n');
@@ -47,6 +55,7 @@ export function stripFencedCodeAndQuotes(text) {
     let inFence = false;
     let fenceChar = '';
     let fenceLen = 0;
+    let inQuote = false;
     let currentCode = [];
     let currentQuote = [];
     const flushQuote = () => {
@@ -54,6 +63,7 @@ export function stripFencedCodeAndQuotes(text) {
             quotedSegments.push(currentQuote.join('\n'));
             currentQuote = [];
         }
+        inQuote = false;
     };
     for (const line of lines) {
         const openMatch = !inFence ? /^\s{0,3}(`{3,}|~{3,})/.exec(line) : null;
@@ -78,22 +88,60 @@ export function stripFencedCodeAndQuotes(text) {
             }
             continue;
         }
+        // Markdown blockquote + CommonMark lazy continuation until blank line
         if (/^\s*>/.test(line)) {
+            inQuote = true;
+            currentQuote.push(line);
+            continue;
+        }
+        if (inQuote && line.trim().length > 0 && !/^\s*(?:#{1,6}\s|[-*•]\s|\d+[.)]\s|\|)/.test(line)) {
             currentQuote.push(line);
             continue;
         }
         flushQuote();
+        // Skip indented code blocks (4+ leading spaces or leading tab)
+        if (/^(?: {4}|\t)\S/.test(line)) {
+            codeBlocks.push(line);
+            continue;
+        }
+        // Skip Markdown table rows (| col | col |) and separator rows (| --- | --- |)
+        if (/^\s*\|.*\|\s*$/.test(line)) {
+            quotedSegments.push(line);
+            continue;
+        }
         proseLines.push(line);
     }
     if (inFence && currentCode.length > 0) {
         codeBlocks.push(currentCode.join('\n'));
     }
     flushQuote();
+    const prose = proseLines.join('\n').trim();
+    const proseUnquoted = maskInlineQuotesAndCode(prose).trim();
     return {
-        prose: proseLines.join('\n').trim(),
+        prose,
+        proseUnquoted,
         quotedSegments,
         codeBlocks,
     };
+}
+const QUESTION_INTENT_RE = /\?\s*$|(?:^|[^\p{L}\p{N}_])(?:doğru\s+mu|dogru\s+mu|iyi\s+mi|olur\s+mu|ne\s+olur|yapsak\s+mi|yapalim\s+mi|mümkün\s+mü|mumkun\s+mu|mi\s+yoksa|mi\s+dersin|should\s+we|would\s+it|is\s+it\s+(?:ok|okay|correct|true|better)|what\s+would\s+happen)(?=$|[^\p{L}\p{N}_])/u;
+const QUOTE_EXAMPLE_INTENT_RE = /^\s*(?:örnek|ornek|example|e\.g\.|for\s+example|sample|quoted|alınti|alinti)\s*[:\-]|(?:^|[^\p{L}\p{N}_])(?:örnek\s+olarak|ornek\s+olarak|şöyle\s+yazmiş|soyle\s+yazmis|don['’]t\s+interpret|do\s+not\s+(?:interpret|treat)|as\s+an\s+example)(?=$|[^\p{L}\p{N}_])/u;
+const HYPOTHETICAL_INTENT_RE = /(?:^|[^\p{L}\p{N}_])(?:olsaydi|yapsaydik|farz\s+edelim|diyelim\s+ki|hypothetically|suppose\s+(?:we|that)|what\s+if\s+we|if\s+we\s+(?:were|hypothetically))(?=$|[^\p{L}\p{N}_])/u;
+const REVOCATION_INTENT_RE = /(?:^|[^\p{L}\p{N}_])(?:yasağini\s+kaldir|yasagini\s+kaldir|kurali\s+kaldir|kisiti\s+kaldir|kisitlamayi\s+kaldir|yasaği\s+kaldir|yasagi\s+kaldir|iptal\s+et|revoke\s+(?:the\s+)?(?:rule|ban|constraint|policy)|lift\s+the\s+ban|remove\s+the\s+(?:rule|restriction|constraint)|no\s+longer\s+(?:forbidden|prohibited|banned))(?=$|[^\p{L}\p{N}_])/u;
+export function classifyIntent(rawText, unquotedText = maskInlineQuotesAndCode(rawText)) {
+    const lowerRaw = foldCanonical(rawText);
+    const lowerUnq = foldCanonical(unquotedText);
+    if (!lowerUnq.trim())
+        return 'QUOTE_EXAMPLE';
+    if (QUESTION_INTENT_RE.test(lowerUnq) || QUESTION_INTENT_RE.test(lowerRaw))
+        return 'QUESTION';
+    if (QUOTE_EXAMPLE_INTENT_RE.test(lowerUnq) || QUOTE_EXAMPLE_INTENT_RE.test(lowerRaw))
+        return 'QUOTE_EXAMPLE';
+    if (HYPOTHETICAL_INTENT_RE.test(lowerUnq))
+        return 'HYPOTHETICAL';
+    if (REVOCATION_INTENT_RE.test(lowerUnq))
+        return 'REVOCATION';
+    return 'DIRECTIVE';
 }
 const NEGATIVE_RE = /(?:^|[^\p{L}\p{N}_])(asla|yasak|yapma|yapmayin|yapilmayacak|yapilamaz|olmasin|olmadan\s+\S+\s+yok|yoktur|hayir|değil|degil|onaylamadim|reddedildi|never|do\s+not|don['’]t|must\s+not|mustn['’]t|cannot|can['’]t|forbid|forbidden|prohibit|prohibited|not\s+allowed|disallowed|no\s+(?:auto|automatic)?\s*(?:commit|push|delete|write|deploy)|without\s+(?:explicit\s+)?approval)(?=$|[^\p{L}\p{N}_])/u;
 const CONDITIONAL_RE = /(?:^|[^\p{L}\p{N}_])(unless|except|only\s+if|only\s+when|until|provided\s+that|hariç|haric|olmadikça|olmadikca|madikça|madikca|medikçe|medikce|yalnizca\s+\S+\s+(?:durumda|ise)|sadece\s+bu\s+(?:görevde|işte|sprintte|oturumda)|for\s+this\s+(?:task|sprint|session))(?=$|[^\p{L}\p{N}_])/u;

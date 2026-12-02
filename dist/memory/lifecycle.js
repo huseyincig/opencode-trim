@@ -76,12 +76,20 @@ export function computeVictimRetentionScore(record, now) {
  * Select records for budget reclamation in strict safety order:
  *   expired -> superseded -> low-value observations -> lowest retention score.
  * Never evicts pinned records or active USER_EXPLICIT constraints.
+ * When `incoming` is supplied and unprotected, never evicts a non-expired active
+ * incumbent whose retention score strictly exceeds the newcomer's retention score.
  */
-export function selectEvictionVictims(records, neededBytes, now, opts) {
+export function selectEvictionVictims(records, neededBytes, now, opts, incoming) {
     if (neededBytes <= 0) {
         return { victims: [], reclaimedBytes: 0, sufficient: true };
     }
-    const eligible = records.filter((r) => !isProtectedFromAutoEviction(r));
+    const incomingRetention = incoming
+        ? 0.45 * Math.max(0, Math.min(1, incoming.score / 100)) +
+            0.20 * (EVIDENCE_NORM[incoming.evidenceLevel] ?? 0.2) +
+            0.15 * 1 +
+            0.10 * 0.5 +
+            0.10 * 1
+        : null;
     const tierOf = (r) => {
         if (isRecordExpired(r, now, opts))
             return 0;
@@ -91,6 +99,18 @@ export function selectEvictionVictims(records, neededBytes, now, opts) {
             return 2;
         return 3;
     };
+    const eligible = records.filter((r) => {
+        if (isProtectedFromAutoEviction(r))
+            return false;
+        if (incoming &&
+            incoming.protected !== true &&
+            incomingRetention !== null &&
+            tierOf(r) >= 3 &&
+            computeVictimRetentionScore(r, now) > incomingRetention + 1e-6) {
+            return false;
+        }
+        return true;
+    });
     const sorted = [...eligible].sort((a, b) => {
         const ta = tierOf(a);
         const tb = tierOf(b);

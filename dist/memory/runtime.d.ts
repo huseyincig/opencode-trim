@@ -16,29 +16,56 @@ export interface TameRuntimeDeps {
 }
 export declare function createTameRuntime(deps: TameRuntimeDeps): {
     getStore: () => {
+        ingestEnvelope(input: {
+            namespace?: string;
+            sessionID: string;
+            eventKey: string;
+            eventID?: string;
+            sequence?: string;
+            streamKind?: string;
+            candidates: readonly ExtractedCandidate[];
+            now?: number;
+            dryRun?: boolean;
+            disableNearDedup?: boolean;
+        }): {
+            results: import("./schema.ts").TameIngestResult[];
+            duplicateReceipt: boolean;
+            deferred: boolean;
+            evictedCount: number;
+        };
         ingestCandidate(rawCandidate: ExtractedCandidate, ingestOpts?: import("./schema.ts").TameIngestOptions): import("./schema.ts").TameIngestResult;
-        getById: (namespace: string, id: string) => import("./types.ts").MemoryRecord | null;
+        getById: (namespace: string, id: string, caller?: import("./types.ts").CallerScope, now?: number) => import("./types.ts").MemoryRecord | null;
         getEvidence: (namespace: string, memoryID: string) => import("./types.ts").EvidenceRef[];
         searchFts: (namespace: string, query: string, opts?: {
             limit?: number;
             kind?: import("./types.ts").MemoryKind;
             sessionID?: string;
+            callerSessionID?: string;
+            callerWorktreeID?: string;
+            callerTaskID?: string;
             includeHistorical?: boolean;
             allowAllNamespaces?: boolean;
+            days?: number;
             now?: number;
         }) => import("./schema.ts").TameFtsMatch[];
         listRecent: (namespace: string, opts?: {
             limit?: number;
             kind?: import("./types.ts").MemoryKind;
             sessionID?: string;
+            callerSessionID?: string;
+            callerWorktreeID?: string;
+            callerTaskID?: string;
             includeHistorical?: boolean;
             allowAllNamespaces?: boolean;
+            days?: number;
             now?: number;
         }) => import("./types.ts").MemoryRecord[];
         recordAccess: (namespace: string, id: string, now?: number) => void;
+        recordAccessBatch: (namespace: string, ids: readonly string[], now?: number) => void;
         getCursor: (namespace: string, sessionID: string, streamKind?: string) => import("./schema.ts").TameCursorState | null;
         hardDeleteRecord(namespace: string, id: string, now?: number): boolean;
         onSessionDeleted(namespace: string, sessionID: string): void;
+        onSessionReverted(namespace: string, sessionID: string, revertToMessageID?: string, _now?: number): void;
         runMaintenance(namespace: string, now?: number): {
             expiredRecords: number;
             expiredCandidates: number;
@@ -52,7 +79,12 @@ export declare function createTameRuntime(deps: TameRuntimeDeps): {
             logicalBytes: number;
         };
     } | null;
-    markDegraded: () => void;
+    markDegraded: (code?: string) => void;
+    setStreamState: (state: {
+        connected: boolean;
+        gapUnknown?: boolean;
+        lastErrorCode?: string | null;
+    }) => void;
     hasCapture: () => boolean;
     subscribedEvents: () => readonly string[];
     registerHooks(): Promise<void>;

@@ -104,6 +104,8 @@ test('F02: extractCandidates extracts TR/EN constraints, decisions, lessons, ver
     toolName: 'shell',
     toolStatus: 'completed',
     command: 'npm test',
+    exitCode: 0,
+    executed: true,
     sourceRevision: '2cf196f',
     content: `${'PASS test/a.test.ts\n'.repeat(500)}ℹ tests 692\nℹ pass 692\nℹ fail 0\n`,
     evidenceRefs: [{ namespace: 'proj:/repo', sessionID: 'ses_root_1', messageID: 'msg_a2', callID: 'call_1', eventID: 'evt_4', sourceRevision: '2cf196f' }],

@@ -10,6 +10,12 @@ export interface RecallRequest {
     readonly namespace: string;
     readonly query?: string;
     readonly recent?: boolean;
+    /** Trusted caller sessionID from tool/host execution context used for session/task scope authorization. */
+    readonly callerSessionID?: string;
+    /** Trusted caller worktreeID from host context used for worktree scope authorization. */
+    readonly callerWorktreeID?: string;
+    /** Trusted caller taskID from host context used for task scope authorization. */
+    readonly callerTaskID?: string;
     /** Optional hard SQL filter when caller explicitly requests records from a specific sessionID. */
     readonly filterSessionID?: string;
     /** Optional current sessionID used ONLY as a ranking boost (never a hard SQL filter). */
@@ -20,6 +26,7 @@ export interface RecallRequest {
     readonly includeHistorical?: boolean;
     readonly allowAllNamespaces?: boolean;
     readonly limit?: number;
+    readonly days?: number;
     readonly tokenBudget?: number;
     readonly disableRerank?: boolean;
     readonly disableTemporal?: boolean;
@@ -31,6 +38,11 @@ export interface ExpandedMemoryDetail {
     readonly untrustedDataNotice: string;
 }
 export declare function recallMemory(store: ReturnType<typeof openTameStore>, req: RecallRequest): TameRecallResult;
-export declare function expandMemoryRecord(store: ReturnType<typeof openTameStore>, namespace: string, id: string, now?: number): ExpandedMemoryDetail | null;
+export declare function expandMemoryRecord(store: ReturnType<typeof openTameStore>, namespace: string, id: string, now?: number, caller?: {
+    readonly callerSessionID?: string;
+    readonly callerWorktreeID?: string;
+    readonly callerTaskID?: string;
+    readonly includeHistorical?: boolean;
+}): ExpandedMemoryDetail | null;
 export declare function formatTameRecall(recall: TameRecallResult): string;
 export declare function formatExpandedDetail(detail: ExpandedMemoryDetail): string;

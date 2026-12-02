@@ -27,7 +27,13 @@ export interface ScoringContext {
 export interface AdmissionFacts {
   readonly expectedNamespace: string;
   readonly exactMatchID?: string;
-  readonly relationKind: 'none' | 'same-typed-value' | 'authorized-typed-replacement' | 'contradiction-unproven' | 'near-duplicate';
+  readonly relationKind:
+    | 'none'
+    | 'same-typed-value'
+    | 'authorized-typed-replacement'
+    | 'contradiction-unproven'
+    | 'near-duplicate'
+    | 'stale-older-event';
   readonly relationTargetID?: string;
   readonly canReserveBudget: boolean;
   readonly maxRecordBytes?: number;
@@ -62,8 +68,8 @@ function authorityEvidenceScore(c: ExtractedCandidate): number {
     case 'REPORTED': base -= 2; break;
     case 'UNKNOWN': base -= 6; break;
   }
-  // Corroborated technical lesson/architecture with concrete file/error anchors earns higher evidence credit.
-  if ((c.kind === 'LESSON' || c.kind === 'ARCHITECTURE') && c.authority === 'AGENT_OBSERVATION' && c.evidenceLevel === 'CORROBORATED' && c.entities.length > 0) {
+  // Genuinely artifact-corroborated lessons/architecture (never anchor-only text) earn corroborated evidence credit.
+  if ((c.kind === 'LESSON' || c.kind === 'ARCHITECTURE') && c.authority === 'AGENT_OBSERVATION' && c.evidenceLevel === 'CORROBORATED') {
     base = Math.max(base, 21);
   }
   return Math.max(0, Math.min(25, base));
@@ -171,6 +177,16 @@ export function decideAdmission(
       score: 100,
       targetRecordID: facts.exactMatchID,
       reasonCodes: ['EXACT_DUPLICATE_LINK'],
+      policyVersion: TAME_POLICY_VERSION,
+    };
+  }
+
+  if (facts.relationKind === 'stale-older-event') {
+    return {
+      action: 'REJECT',
+      score: 0,
+      ...(facts.relationTargetID ? { targetRecordID: facts.relationTargetID } : {}),
+      reasonCodes: ['STALE_OLDER_EVENT'],
       policyVersion: TAME_POLICY_VERSION,
     };
   }

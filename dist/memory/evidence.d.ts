@@ -16,7 +16,7 @@ export declare function hasMinimumEvidenceForKind(candidate: ExtractedCandidate)
 export declare function isProtectedUserConstraint(candidate: ExtractedCandidate): boolean;
 export interface ApprovalCorrelationResult {
     readonly ok: boolean;
-    readonly reason: 'APPROVED_SINGLE_PROPOSAL' | 'NO_OPEN_PROPOSAL' | 'AMBIGUOUS_MULTIPLE_PROPOSALS' | 'PROPOSAL_EXPIRED';
+    readonly reason: 'APPROVED_SINGLE_PROPOSAL' | 'NO_OPEN_PROPOSAL' | 'AMBIGUOUS_MULTIPLE_PROPOSALS' | 'PROPOSAL_EXPIRED' | 'UNSAFE_PROPOSAL';
     readonly promoted?: ExtractedCandidate;
 }
 export declare function correlateShortApproval(approval: ExtractedCandidate, openProposals: readonly ExtractedCandidate[]): ApprovalCorrelationResult;

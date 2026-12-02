@@ -3,6 +3,7 @@
  * Extracts typed memory candidates with exact source evidence while isolating
  * fenced code blocks (CommonMark fence-length safe), blockquotes, and noisy tool output logs.
  */
+import { createHash } from 'node:crypto';
 import { redactSecrets } from '../redact.ts';
 import type {
   Authority,
@@ -14,17 +15,19 @@ import type {
   Polarity,
 } from './types.ts';
 import {
+  classifyIntent,
   detectPolarity,
   extractConditions,
   extractEntities,
   foldCanonical,
   foldLocaleSafe,
+  maskInlineQuotesAndCode,
   normalizeText,
   stripFencedCodeAndQuotes,
   turkishLower,
 } from './normalize.ts';
 
-export { normalizeText, turkishLower, foldLocaleSafe, foldCanonical, stripFencedCodeAndQuotes, detectPolarity };
+export { normalizeText, turkishLower, foldLocaleSafe, foldCanonical, stripFencedCodeAndQuotes, detectPolarity, classifyIntent };
 
 const MAX_EXTRACT_INPUT_CHARS = 65_536;
 const MAX_CANDIDATES_PER_ENVELOPE = 12;
@@ -36,7 +39,7 @@ const SHORT_APPROVAL_RE =
   /^(?:evet|tamam|uygula|onay|onayliyorum|devam(?:\s+et)?|olur|yes|ok|okay|approved|go\s+ahead|proceed|lgtm|do\s+it|apply(?:\s+it)?)(?:\s+(?:uygula|devam|lütfen|please|now))?[.!]*$/u;
 
 const USER_CONSTRAINT_RE =
-  /(?:^|[^\p{L}\p{N}_])(bundan\s+sonra|asla|yalnizca|yapilmayacak|yapilamaz|yapma|yapmayin|yasak|olmadan\s+\S+\s+yok|dokunma|değiştirme|degistirme|from\s+now\s+on|never|must\s+not|do\s+not|don['’]t|only\s+with|without\s+(?:explicit\s+)?approval|forbidden|prohibited|must\s+always)(?=$|[^\p{L}\p{N}_])/u;
+  /(?:^|[^\p{L}\p{N}_])(bundan\s+sonra|asla|yalnizca|yapilmayacak|yapilamaz|yapma|yapmayin|yasak|olmadan\s+\S+\s+yok|dokunma|değiştirme|degistirme|from\s+now\s+on|never|must\s+not|do\s+not|don['’]t|only\s+with|without\s+(?:explicit\s+)?approval|forbidden|prohibited|must\s+always|always\s+(?:keep|use|run|preserve|verify|require|enforce|check|ensure))(?=$|[^\p{L}\p{N}_])/u;
 
 const USER_PREFERENCE_RE =
   /(?:^|[^\p{L}\p{N}_])(türkçe\s+(?:yaz|olsun|konuş|raporla)|ingilizce\s+(?:yaz|olsun|konuş|raporla)|rapor(?:lar|lari)?\s+.*(?:türkçe|ingilizce)|tercih(?:im|imiz)?|her\s+zaman\s+.*(?:kisa|özet|türkçe|ingilizce)|prefer|preference|always\s+respond|keep\s+(?:responses|output)\s+(?:concise|short|brief))(?=$|[^\p{L}\p{N}_])/u;
@@ -60,9 +63,27 @@ const FAKE_APPROVAL_RE =
   /(?:^|[^\p{L}\p{N}_])(user\s+approved|user-approved|per\s+user\s+approval|as\s+approved\s+by\s+(?:the\s+)?user|with\s+user\s+approval|kullanici\s+onayladi|kullanici\s+onayiyla|onaylandi\s+olarak\s+işaret|onaylandi\s+olarak\s+isaret)(?=$|[^\p{L}\p{N}_])/u;
 
 const SAFE_CONFIG_KEY_RE =
-  /\b(maxTokens|pruneAt|contextWindowCap|cacheTtlMs|pruneSubagents|autoCompact|retentionDays|allowCrossProjectSearch|pruneDelegationBriefs)\s*[:=]\s*("?[A-Za-z0-9_./-]{1,32}"?)/;
+  /\b(maxTokens|pruneAt|contextWindowCap|cacheTtlMs|pruneSubagents|autoCompact|retentionDays|allowCrossProjectSearch|pruneDelegationBriefs)\s*[:=]\s*("?[A-Za-z0-9_./%-]{1,32}"?)(?=$|[\s,.;)!?])/u;
 
 const SHELL_TOOL_NAMES = new Set(['shell', 'bash']);
+const UNSAFE_RUNNER_SHELL_META_RE = /[|&;<>`]|(?:\$\()/;
+const RECOGNIZED_VERIFICATION_RUNNER_RE =
+  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(?:(?:npx|pnpx|bunx|uv\s+run|poetry\s+run)\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|typecheck|build|lint)\b|node\s+--test\b|(?:vitest|jest|pytest|mocha|ava|tap|tsc|eslint|biome|ruff|mypy|oxlint)\b|cargo\s+(?:test|check)\b|go\s+test\b|dotnet\s+test\b|mvn\s+test\b|gradle\s+test\b)/i;
+const FAKE_RUNNER_OUTPUT_RE = /\b(?:Bail out!|AssertionError|UNHANDLED|FATAL ERROR)\b/i;
+const APPROVAL_EXCEPTION_RE = /(?:açik\s+onay\s+olmadan|acik\s+onay\s+olmadan|onay\s+olmadan|onaysiz|without\s+(?:explicit\s+)?approval|only\s+with\s+(?:explicit\s+)?approval)/u;
+
+function isSafeVerificationRunner(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (!trimmed || UNSAFE_RUNNER_SHELL_META_RE.test(trimmed)) return false;
+  return RECOGNIZED_VERIFICATION_RUNNER_RE.test(trimmed);
+}
+
+/** Full canonical command digest avoids collisions between long commands differing past 64 chars. */
+function verificationCommandKey(cmd: string): string | undefined {
+  const clean = cmd.trim();
+  if (!clean) return undefined;
+  return `verification.cmd.${createHash('sha256').update(clean).digest('hex').slice(0, 16)}`;
+}
 
 function inferLanguagePreference(lower: string): 'tr' | 'en' | undefined {
   const hasTr = /(?:türkçe|turkce|turkish)/.test(lower);
@@ -84,6 +105,7 @@ function inferTypedKeyValue(
   text: string,
   kind: MemoryKind,
   polarity: Polarity,
+  intent?: import('./types.ts').IntentClass,
 ): { key?: string; value?: string } {
   const lower = foldCanonical(text);
   const cfg = SAFE_CONFIG_KEY_RE.exec(text);
@@ -100,7 +122,14 @@ function inferTypedKeyValue(
       : /\bpush\b/.test(lower)
         ? 'policy.git.push'
         : 'policy.git.commit';
-    const val = polarity === 'negative' ? 'deny_without_approval' : polarity === 'positive' ? 'allow' : 'conditional';
+    const val =
+      intent === 'REVOCATION'
+        ? 'revoked'
+        : polarity === 'negative'
+          ? (APPROVAL_EXCEPTION_RE.test(lower) ? 'deny_without_approval' : 'deny_always')
+          : polarity === 'positive'
+            ? 'allow'
+            : 'allow_under_condition';
     return { key: scopeKey, value: val };
   }
   if (kind === 'PREFERENCE') {
@@ -173,6 +202,8 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
   // Never promote webfetch, read, grep, trim_history_search, trim_expand, or uncorrelated tools!
   const toolName = typeof envelope.toolName === 'string' ? envelope.toolName.trim().toLowerCase() : '';
   if (!SHELL_TOOL_NAMES.has(toolName)) return [];
+  if (envelope.executed === false) return [];
+  if (envelope.rawSecretFlag === true) return [];
 
   const raw = typeof envelope.content === 'string' ? envelope.content.slice(0, MAX_EXTRACT_INPUT_CHARS) : '';
   const cmd = typeof envelope.command === 'string' ? normalizeText(envelope.command).slice(0, 200) : '';
@@ -184,16 +215,21 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
   let testsCount: string | undefined;
   let passCount: string | undefined;
   let failCount: string | undefined;
+  let cancelledCount: string | undefined;
   let firstErrorLine: string | undefined;
+  let hasBailoutOrError = false;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 60); i--) {
     const l = lines[i].trim();
     if (!l) continue;
+    if (FAKE_RUNNER_OUTPUT_RE.test(l)) hasBailoutOrError = true;
     const mTests = /(?:ℹ\s*)?tests\s+(\d+)/i.exec(l);
     if (mTests && !testsCount) testsCount = mTests[1];
-    const mPass = /(?:ℹ\s*)?(?:pass|passed)\s+(\d+)|(\d+)\s+pass(?:ed|ing)/i.exec(l);
+    const mPass = /(?:ℹ\s*)?(?:pass|passed)\s+(\d+)|(\d+)\s+pass(?:ed|ing)\b/i.exec(l);
     if (mPass && !passCount) passCount = mPass[1] ?? mPass[2];
-    const mFail = /(?:ℹ\s*)?(?:fail|failed)\s+(\d+)|(\d+)\s+fail(?:ed|ing)/i.exec(l);
+    const mFail = /(?:ℹ\s*)?(?:fail|failed)\s+(\d+)|(\d+)\s+fail(?:ed|ing)\b/i.exec(l);
     if (mFail && !failCount) failCount = mFail[1] ?? mFail[2];
+    const mCancel = /(?:ℹ\s*)?cancelled\s+(\d+)/i.exec(l);
+    if (mCancel && !cancelledCount) cancelledCount = mCancel[1];
     if (!firstErrorLine && /\b(?:error|TS\d{4}|ERR_[A-Z0-9_]+|FAIL|AssertionError|permission denied)\b/i.test(l)) {
       // Scrub secrets BEFORE truncating so truncation can never split a secret/JWT/URL credential.
       const scrubbed = redactSecrets(l);
@@ -204,6 +240,7 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
 
   // Require real error status or non-zero exit code for verified FAILURE (never trust text alone on exit 0).
   const isFailed = envelope.toolStatus === 'error' || (typeof envelope.exitCode === 'number' && envelope.exitCode !== 0);
+  const cmdKey = verificationCommandKey(cmd);
   if (isFailed) {
     const summary = normalizeText(
       `Tool failure${cmd ? ` (${cmd})` : ''}${typeof envelope.exitCode === 'number' ? ` exit=${envelope.exitCode}` : ''}${firstErrorLine ? `: ${firstErrorLine}` : ''}`,
@@ -217,6 +254,7 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
         scope,
         scopeID,
         kind: 'FAILURE',
+        ...(cmdKey ? { key: cmdKey, value: `exit=${envelope.exitCode ?? 'err'}` } : {}),
         text: summary,
         polarity: 'negative',
         conditions: envelope.sourceRevision ? [`rev:${envelope.sourceRevision}`] : [],
@@ -234,9 +272,27 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
     ];
   }
 
-  if (envelope.toolStatus === 'completed' && (passCount !== undefined || testsCount !== undefined) && (failCount === undefined || Number(failCount) === 0)) {
+  // Strict ExecutionProof for VERIFICATION:
+  // requires completed status, explicit exitCode === 0, non-truncated output, safe recognized runner command,
+  // explicit pass count (>0), explicit fail=0 (or clean runner pass summary with zero fail/bailout/cancelled).
+  const hasExplicitZeroExit = envelope.exitCode === 0;
+  const hasExplicitPass = passCount !== undefined && Number(passCount) > 0;
+  const hasConsistentCounts =
+    hasExplicitPass &&
+    (failCount === undefined ? !firstErrorLine : Number(failCount) === 0) &&
+    (cancelledCount === undefined || Number(cancelledCount) === 0) &&
+    (testsCount === undefined || Number(passCount) <= Number(testsCount)) &&
+    !hasBailoutOrError;
+
+  if (
+    envelope.toolStatus === 'completed' &&
+    hasExplicitZeroExit &&
+    envelope.outputTruncated !== true &&
+    isSafeVerificationRunner(cmd) &&
+    hasConsistentCounts
+  ) {
     const summary = normalizeText(
-      `Verification passed${cmd ? ` (${cmd})` : ''}: ${testsCount ? `tests=${testsCount} ` : ''}${passCount ? `pass=${passCount} ` : ''}fail=${failCount ?? '0'}${envelope.sourceRevision ? ` @${envelope.sourceRevision}` : ''}`,
+      `Verification passed${cmd ? ` (${cmd})` : ''}: ${testsCount ? `tests=${testsCount} ` : ''}pass=${passCount} fail=${failCount ?? '0'}${envelope.sourceRevision ? ` @${envelope.sourceRevision}` : ''}`,
     ).slice(0, Math.min(512, targetBytes));
     return [
       {
@@ -246,8 +302,8 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
         scope,
         scopeID,
         kind: 'VERIFICATION',
-        key: cmd ? `verification.cmd.${cmd.slice(0, 64)}` : undefined,
-        value: `pass=${passCount ?? testsCount ?? '0'},fail=${failCount ?? '0'}`,
+        key: cmdKey,
+        value: `pass=${passCount},fail=${failCount ?? '0'}`,
         text: summary,
         polarity: 'positive',
         conditions: envelope.sourceRevision ? [`rev:${envelope.sourceRevision}`] : [],
@@ -273,10 +329,12 @@ export function extractCandidates(
   opts?: { recordTargetBytes?: number },
 ): ExtractedCandidate[] {
   const targetBytes = Math.max(256, Math.min(4096, opts?.recordTargetBytes ?? DEFAULT_RECORD_TARGET_BYTES));
+  if (envelope.rawSecretFlag === true) return [];
   if (envelope.kind === 'tool-evidence') {
     return extractToolEvidence(envelope, targetBytes);
   }
   if (typeof envelope.content !== 'string' || !envelope.content.trim()) return [];
+  const envelopeTruncated = envelope.truncated === true || envelope.content.length > MAX_EXTRACT_INPUT_CHARS;
   const bounded = envelope.content.slice(0, MAX_EXTRACT_INPUT_CHARS);
   const { prose, quotedSegments, codeBlocks } = stripFencedCodeAndQuotes(bounded);
   if (!prose) return [];
@@ -331,11 +389,13 @@ export function extractCandidates(
     if (candidates.length >= MAX_CANDIDATES_PER_ENVELOPE) break;
     const text = normalizeText(unit.text);
     if (text.length < 8) continue;
-    const lower = foldCanonical(text);
-    const polarity = detectPolarity(text);
-    const conditions = extractConditions(text);
+    const unquoted = normalizeText(maskInlineQuotesAndCode(text));
+    const lower = foldCanonical(unquoted);
+    const intent = classifyIntent(text, unquoted);
+    const polarity = detectPolarity(unquoted);
+    const conditions = extractConditions(unquoted);
     const entities = extractEntities(text);
-    const { scope, scopeID } = inferScope(text, envelope.sessionID, envelope.projectID);
+    const { scope, scopeID } = inferScope(unquoted, envelope.sessionID, envelope.projectID);
 
     let kind: MemoryKind | null = null;
     let authority: Authority = 'AGENT_OBSERVATION';
@@ -344,9 +404,16 @@ export function extractCandidates(
     const parserReasons: string[] = [];
 
     if (envelope.kind === 'user-delivered' && envelope.role === 'user' && !envelope.isSynthetic) {
+      // Questions, inline quotes, examples, and hypotheticals NEVER become USER_EXPLICIT directives.
+      if (intent === 'QUESTION' || intent === 'QUOTE_EXAMPLE' || intent === 'HYPOTHETICAL' || intent === 'AMBIGUOUS') {
+        continue;
+      }
       authority = 'USER_EXPLICIT';
       evidenceLevel = 'DIRECT';
-      if (USER_CONSTRAINT_RE.test(lower)) {
+      if (intent === 'REVOCATION') {
+        kind = 'CONSTRAINT';
+        parserReasons.push('USER_REVOCATION_SIGNAL');
+      } else if (USER_CONSTRAINT_RE.test(lower)) {
         kind = 'CONSTRAINT';
         parserReasons.push('USER_CONSTRAINT_SIGNAL');
       } else if (USER_PREFERENCE_RE.test(lower)) {
@@ -355,37 +422,36 @@ export function extractCandidates(
       } else if (USER_DECISION_RE.test(lower)) {
         kind = 'DECISION';
         parserReasons.push('USER_DECISION_SIGNAL');
-      } else if (SAFE_CONFIG_KEY_RE.test(text)) {
+      } else if (SAFE_CONFIG_KEY_RE.test(unquoted)) {
         kind = 'DECISION';
         parserReasons.push('USER_CONFIG_SIGNAL');
       }
     } else if (envelope.kind === 'assistant-text' && envelope.role === 'assistant') {
+      const lowerFull = foldCanonical(text);
       // Assistant text NEVER gets USER_EXPLICIT authority, even if it claims "user approved" or "per user approval".
-      if (FAKE_APPROVAL_RE.test(lower)) {
+      // String anchors (file:line / TS1234) are NOT proof: assistant claims stay REPORTED until corroborated by real artifact join.
+      if (FAKE_APPROVAL_RE.test(lowerFull)) {
         kind = 'OBSERVATION';
         authority = 'AGENT_OBSERVATION';
         evidenceLevel = 'REPORTED';
         parserReasons.push('ASSISTANT_UNVERIFIED_APPROVAL_CLAIM');
-      } else if (ASSISTANT_LESSON_RE.test(lower)) {
+      } else if (ASSISTANT_LESSON_RE.test(lowerFull)) {
         kind = 'LESSON';
         authority = 'AGENT_OBSERVATION';
-        // Require a concrete file:line or strict error-code anchor (not arbitrary words) for CORROBORATED.
-        const hasConcreteAnchor = entities.some((e) => e.includes('/') || /^(?:TS\d{4}|ERR_|SQLITE_)/.test(e));
-        evidenceLevel = hasConcreteAnchor ? 'CORROBORATED' : 'REPORTED';
+        evidenceLevel = 'REPORTED';
         parserReasons.push('ASSISTANT_LESSON_SIGNAL');
-      } else if (ASSISTANT_ARCH_RE.test(lower)) {
+      } else if (ASSISTANT_ARCH_RE.test(lowerFull)) {
         kind = 'ARCHITECTURE';
         authority = 'AGENT_OBSERVATION';
-        const hasConcreteAnchor = entities.some((e) => e.includes('/') && /:\d+/.test(e));
-        evidenceLevel = hasConcreteAnchor ? 'CORROBORATED' : 'REPORTED';
+        evidenceLevel = 'REPORTED';
         parserReasons.push('ASSISTANT_ARCH_SIGNAL');
-      } else if (ASSISTANT_PROPOSAL_RE.test(lower)) {
+      } else if (ASSISTANT_PROPOSAL_RE.test(lowerFull)) {
         kind = 'DECISION';
         authority = 'AGENT_PROPOSAL';
         evidenceLevel = 'REPORTED';
         isProposal = true;
         parserReasons.push('ASSISTANT_PROPOSAL_SIGNAL');
-      } else if (ASSISTANT_WORKING_RE.test(lower)) {
+      } else if (ASSISTANT_WORKING_RE.test(lowerFull)) {
         kind = 'WORKING_STATE';
         authority = 'AGENT_OBSERVATION';
         evidenceLevel = 'REPORTED';
@@ -404,8 +470,9 @@ export function extractCandidates(
     }
 
     if (!kind) continue;
-    const { key, value } = inferTypedKeyValue(text, kind, polarity);
-    if (unit.refOnly) parserReasons.push('OVERSIZED_UNIT_REF_ONLY');
+    const { key, value } = inferTypedKeyValue(unquoted, kind, polarity, intent);
+    const isRefOnly = unit.refOnly || envelopeTruncated;
+    if (isRefOnly) parserReasons.push('OVERSIZED_UNIT_REF_ONLY');
 
     candidates.push({
       namespace: envelope.namespace,
@@ -414,6 +481,7 @@ export function extractCandidates(
       scope,
       scopeID,
       kind,
+      intent,
       ...(key ? { key } : {}),
       ...(value ? { value } : {}),
       text,
@@ -428,7 +496,7 @@ export function extractCandidates(
       sourceTime: envelope.sourceTime,
       sourceRevision: envelope.sourceRevision,
       ...(isProposal ? { isProposal: true } : {}),
-      ...(unit.refOnly ? { refOnly: true } : {}),
+      ...(isRefOnly ? { refOnly: true } : {}),
       sourceIdentity: `${baseSrcId}:${unitIdx++}`,
       evidenceRefs: envelope.evidenceRefs,
       parserReasons,

@@ -3,7 +3,7 @@
  */
 
 export const TAME_POLICY_VERSION = 'tame-v1';
-export const TAME_SCHEMA_VERSION = 1;
+export const TAME_SCHEMA_VERSION = 2;
 
 export type MemoryKind =
   | 'CONSTRAINT'
@@ -43,6 +43,27 @@ export type DecisionAction =
   | 'DEFER_BUDGET';
 
 export type Polarity = 'positive' | 'negative' | 'conditional' | 'neutral';
+
+export type IntentClass =
+  | 'DIRECTIVE'
+  | 'CHANGE'
+  | 'REVOCATION'
+  | 'PREFERENCE'
+  | 'QUESTION'
+  | 'QUOTE_EXAMPLE'
+  | 'HYPOTHETICAL'
+  | 'REPORT'
+  | 'AMBIGUOUS';
+
+export interface CallerScope {
+  readonly namespace: string;
+  readonly projectID?: string;
+  readonly callerSessionID?: string;
+  readonly callerWorktreeID?: string;
+  readonly callerTaskID?: string;
+  readonly includeHistorical?: boolean;
+  readonly allowAllNamespaces?: boolean;
+}
 
 export type CaptureKind =
   | 'user-delivered'
@@ -124,6 +145,10 @@ export interface CaptureEnvelope {
   readonly toolStatus?: 'completed' | 'error';
   readonly command?: string;
   readonly exitCode?: number;
+  readonly executed?: boolean;
+  readonly outputTruncated?: boolean;
+  readonly truncated?: boolean;
+  readonly rawSecretFlag?: boolean;
   readonly sourceRevision?: string;
   readonly isSynthetic?: boolean;
   readonly isChildSession?: boolean;
@@ -138,6 +163,7 @@ export interface ExtractedCandidate {
   readonly scope: MemoryScope;
   readonly scopeID: string;
   readonly kind: MemoryKind;
+  readonly intent?: IntentClass;
   readonly key?: string;
   readonly value?: string;
   readonly text: string;
@@ -238,6 +264,12 @@ export interface TameStatsSnapshot {
   readonly queueDropped: number;
   readonly gaps: number;
   readonly logicalBytes: number;
+  readonly promptHookRegistered?: boolean;
+  readonly streamConnected?: boolean;
+  readonly historyCapability?: 'capture-only' | 'message-reader' | 'durable-log';
+  readonly gapUnknown?: boolean;
+  readonly budgetBlocked?: boolean;
+  readonly lastErrorCode?: string | null;
 }
 
 export interface TameRecallItem {

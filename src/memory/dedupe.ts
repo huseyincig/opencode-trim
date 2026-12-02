@@ -9,13 +9,27 @@ import type { Authority, ExtractedCandidate, MemoryRecord, Polarity } from './ty
 import { foldCanonical, normalizeText } from './normalize.ts';
 
 const AUTHORITY_RANK: Record<Authority, number> = {
+  HOST_POLICY: 6,
   USER_EXPLICIT: 5,
-  HOST_POLICY: 5,
   VERIFIED_ARTIFACT: 4,
   AGENT_PROPOSAL: 2,
   AGENT_OBSERVATION: 1,
   UNTRUSTED_EXTERNAL: 0,
 };
+
+/**
+ * Stable condition-slot fingerprint so global rules (cond_fp = '') and
+ * condition-scoped exceptions (e.g. 'except on release branch') occupy distinct active slots.
+ * Revision tags (`rev:*`) are excluded for VERIFICATION/FAILURE so new revisions supersede prior ones.
+ */
+export function conditionFingerprint(conditions: readonly string[], kind: string): string {
+  const ignoreRevision = kind === 'VERIFICATION' || kind === 'FAILURE';
+  const norm = conditions
+    .map((x) => foldCanonical(normalizeText(x)))
+    .filter((x) => x.length > 0 && (!ignoreRevision || !x.startsWith('rev:')))
+    .sort();
+  return [...new Set(norm)].join('|');
+}
 
 export function normalizeTypedKey(key: unknown): string | undefined {
   if (typeof key !== 'string') return undefined;
@@ -128,7 +142,14 @@ function isConflictingPolarity(a: Polarity, b: Polarity): boolean {
 }
 
 export interface RelationResult {
-  readonly kind: 'none' | 'exact-duplicate' | 'same-typed-value' | 'authorized-typed-replacement' | 'contradiction-unproven' | 'near-duplicate';
+  readonly kind:
+    | 'none'
+    | 'exact-duplicate'
+    | 'same-typed-value'
+    | 'authorized-typed-replacement'
+    | 'contradiction-unproven'
+    | 'near-duplicate'
+    | 'stale-older-event';
   readonly targetID?: string;
   readonly similarity?: number;
 }
@@ -140,8 +161,10 @@ export function classifyCandidateRelation(
 ): RelationResult {
   const nearThreshold = opts?.nearThreshold ?? 0.85;
   const candKey = normalizeTypedKey(candidate.key);
+  const candCondFp = conditionFingerprint(candidate.conditions, candidate.kind);
   const candCanon = canonicalPayload(candidate);
   const candHash = createHash('sha256').update(candCanon).digest('hex');
+  const candTime = candidate.sourceTime ?? candidate.observedAt;
 
   const scoped = existingRecords.filter(
     (r) =>
@@ -159,29 +182,38 @@ export function classifyCandidateRelation(
     }
   }
 
-  // L2: Typed key/value relation.
+  // L2: Condition-bound typed key/value relation with chronology guard & authority dominance.
   if (candKey) {
+    const isVerif = candidate.kind === 'VERIFICATION' || candidate.kind === 'FAILURE';
     for (const r of scoped) {
       if (normalizeTypedKey(r.key) !== candKey) continue;
+      const recCondFp = conditionFingerprint(r.conditions, r.kind);
+      // Distinct conditions on the same typed key occupy separate conditional slots (never clobber global rules).
+      if (recCondFp !== candCondFp) continue;
+
+      const recTime = Math.max(r.observedAt, r.validFrom ?? 0);
+      // Chronology guard: older replay event MUST NEVER supersede a newer active decision.
+      if (candTime < recTime) {
+        return { kind: 'stale-older-event', targetID: r.id };
+      }
+
       const sameVal = (r.value ?? '') === (candidate.value ?? '');
       const samePol = r.polarity === candidate.polarity;
-      const isVerif = candidate.kind === 'VERIFICATION' || candidate.kind === 'FAILURE';
-      const sameCond = sameConditions(r.conditions, candidate.conditions, isVerif);
-      if (sameVal && samePol && sameCond) {
+      const newRevisionProof = Boolean(
+        isVerif &&
+        candidate.sourceRevision &&
+        r.sourceRevision !== candidate.sourceRevision,
+      );
+      if (sameVal && samePol && !newRevisionProof) {
         return { kind: 'same-typed-value', targetID: r.id };
       }
+
       const candRank = AUTHORITY_RANK[candidate.authority] ?? 0;
       const existingRank = AUTHORITY_RANK[r.authority] ?? 0;
-      // Direct USER_EXPLICIT updates may also refine prior conditions on the same typed key;
-      // VERIFICATION/FAILURE supersedes cleanly across new git revisions.
-      const allowCondChange =
-        isVerif ||
-        (candidate.authority === 'USER_EXPLICIT' && candidate.evidenceLevel === 'DIRECT');
       const authorized =
         candRank >= existingRank &&
         candRank >= 4 &&
-        (candidate.evidenceLevel === 'DIRECT' || candidate.evidenceLevel === 'CORROBORATED') &&
-        (sameCond || allowCondChange);
+        (candidate.evidenceLevel === 'DIRECT' || candidate.evidenceLevel === 'CORROBORATED');
       if (authorized) {
         return { kind: 'authorized-typed-replacement', targetID: r.id };
       }
@@ -198,8 +230,11 @@ export function classifyCandidateRelation(
   const candToks = new Set(tokenizeForSimilarity(candidate.text));
   for (const r of scoped.slice(0, 64)) {
     const recKey = normalizeTypedKey(r.key);
-    // Distinct typed keys (e.g. policy.git.commit vs policy.git.push) are independent slots, never conflicts.
-    if (candKey && recKey && candKey !== recKey) continue;
+    // Distinct typed keys OR distinct conditional slots on the same typed key are independent slots.
+    if (candKey && recKey) {
+      if (candKey !== recKey) continue;
+      if (conditionFingerprint(r.conditions, r.kind) !== candCondFp) continue;
+    }
 
     if (isConflictingPolarity(candidate.polarity, r.polarity)) {
       const recToks = new Set(tokenizeForSimilarity(r.text));

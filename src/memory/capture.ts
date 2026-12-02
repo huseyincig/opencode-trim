@@ -12,6 +12,12 @@ export const TAME_SUBSCRIBED_EVENTS = Object.freeze([
   'session.tool.called',
   'session.tool.success',
   'session.tool.failed',
+  'session.execution.started',
+  'session.execution.succeeded',
+  'session.execution.failed',
+  'session.execution.interrupted',
+  'session.agent.selected',
+  'session.permissions',
   'session.forked',
   'session.deleted',
   'session.moved',
@@ -19,11 +25,20 @@ export const TAME_SUBSCRIBED_EVENTS = Object.freeze([
 ]);
 
 export interface TameLifecycleEvent {
-  readonly type: 'session.forked' | 'session.deleted' | 'session.moved' | 'session.revert.committed';
+  readonly type:
+    | 'session.forked'
+    | 'session.deleted'
+    | 'session.moved'
+    | 'session.revert.committed'
+    | 'session.execution.failed'
+    | 'session.execution.interrupted'
+    | 'session.agent.selected'
+    | 'session.permissions';
   readonly sessionID: string;
   readonly parentID?: string;
   readonly revertTo?: string;
   readonly movedToDirectory?: string;
+  readonly agent?: string;
   readonly observedAt: number;
 }
 
@@ -43,6 +58,7 @@ export interface TameCaptureOptions {
 interface StagedPrompt {
   text: string;
   synthetic: boolean;
+  truncated: boolean;
   stagedAt: number;
 }
 
@@ -87,22 +103,30 @@ function hasParentRef(holder: any): boolean {
  * Extract human prompt text from V2.4.3 PromptInput.Prompt ({ text, files?, ... }),
  * plain strings, or text part arrays while skipping any synthetic/non-text parts.
  */
-function extractPromptText(prompt: unknown): { text: string; allSynthetic: boolean } {
-  if (typeof prompt === 'string') return { text: prompt.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: false };
+function extractPromptText(prompt: unknown): { text: string; allSynthetic: boolean; truncated: boolean } {
+  if (typeof prompt === 'string') {
+    return { text: prompt.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: false, truncated: prompt.length > MAX_ENVELOPE_TEXT };
+  }
   if (obj(prompt)) {
     if (typeof prompt.text === 'string') {
-      return { text: prompt.text.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: prompt.synthetic === true };
+      return {
+        text: prompt.text.slice(0, MAX_ENVELOPE_TEXT),
+        allSynthetic: prompt.synthetic === true,
+        truncated: prompt.text.length > MAX_ENVELOPE_TEXT,
+      };
     }
-    return { text: '', allSynthetic: false };
+    return { text: '', allSynthetic: false, truncated: false };
   }
-  if (!Array.isArray(prompt)) return { text: '', allSynthetic: false };
+  if (!Array.isArray(prompt)) return { text: '', allSynthetic: false, truncated: false };
   const parts: string[] = [];
   let chars = 0;
   let sawAnyText = false;
   let sawNonSynthetic = false;
+  let truncated = false;
   for (const item of prompt) {
-    if (chars >= MAX_ENVELOPE_TEXT) break;
+    if (chars >= MAX_ENVELOPE_TEXT) { truncated = true; break; }
     if (typeof item === 'string') {
+      if (item.length > MAX_ENVELOPE_TEXT - chars) truncated = true;
       const s = item.slice(0, MAX_ENVELOPE_TEXT - chars);
       parts.push(s);
       chars += s.length;
@@ -112,33 +136,39 @@ function extractPromptText(prompt: unknown): { text: string; allSynthetic: boole
       sawAnyText = true;
       if (item.synthetic === true) continue;
       sawNonSynthetic = true;
+      if (item.text.length > MAX_ENVELOPE_TEXT - chars) truncated = true;
       const s = item.text.slice(0, MAX_ENVELOPE_TEXT - chars);
       parts.push(s);
       chars += s.length;
     }
   }
-  return { text: parts.join('\n'), allSynthetic: sawAnyText && !sawNonSynthetic };
+  return { text: parts.join('\n'), allSynthetic: sawAnyText && !sawNonSynthetic, truncated };
 }
 
-function extractToolText(content: unknown, error: unknown): string {
+function extractToolText(content: unknown, error: unknown): { text: string; truncated: boolean } {
   const parts: string[] = [];
+  let truncated = false;
   if (obj(error) && typeof error.message === 'string') {
+    if (error.message.length > 512) truncated = true;
     parts.push(`error: ${error.message.slice(0, 512)}`);
   }
   if (typeof content === 'string') {
+    if (content.length > 8192) truncated = true;
     parts.push(content.slice(0, 8192));
   } else if (Array.isArray(content)) {
     let chars = 0;
+    if (content.length > 16) truncated = true;
     for (const p of content.slice(0, 16)) {
-      if (chars >= 8192) break;
+      if (chars >= 8192) { truncated = true; break; }
       if (obj(p) && p.type === 'text' && typeof p.text === 'string') {
+        if (p.text.length > 8192 - chars) truncated = true;
         const s = p.text.slice(0, 8192 - chars);
         parts.push(s);
         chars += s.length;
       }
     }
   }
-  return parts.join('\n').trim();
+  return { text: parts.join('\n').trim(), truncated };
 }
 
 export function createTameCapture(opts: TameCaptureOptions) {
@@ -147,7 +177,8 @@ export function createTameCapture(opts: TameCaptureOptions) {
   const stagedPrompts = new Map<string, StagedPrompt>();
   const stagedTools = new Map<string, StagedToolCall>();
   const seenEventIds = new Set<string>();
-  const lastRevisionBySession = new Map<string, string>();
+  // Bind step.ended snapshots strictly to `${sessionID}:${assistantMessageID}` so stale snapshots never bleed across steps.
+  const revisionByMessage = new Map<string, string>();
   const lastSeqBySession = new Map<string, number>();
   const queue: QueueItem[] = [];
   let queueBytes = 0;
@@ -156,6 +187,8 @@ export function createTameCapture(opts: TameCaptureOptions) {
   let draining = false;
   let drainPromise: Promise<void> | null = null;
   let disposed = false;
+  let capEventStream = false;
+  let capPromptHook = false;
 
   const rememberEventId = (id: string): boolean => {
     if (seenEventIds.has(id)) return false;
@@ -184,7 +217,9 @@ export function createTameCapture(opts: TameCaptureOptions) {
   };
 
   const purgeSessionState = (sid: string): void => {
-    lastRevisionBySession.delete(sid);
+    for (const k of revisionByMessage.keys()) {
+      if (k.startsWith(`${sid}:`)) revisionByMessage.delete(k);
+    }
     lastSeqBySession.delete(sid);
     for (const k of stagedPrompts.keys()) {
       if (k.startsWith(`${sid}:`)) stagedPrompts.delete(k);
@@ -269,7 +304,7 @@ export function createTameCapture(opts: TameCaptureOptions) {
       if (disposed || !input.sessionID || !input.messageID) return;
       if (input.sessionID.startsWith('ses_aut_') && opts.includeAutomations !== true) return;
       const extracted = typeof input.text === 'string'
-        ? { text: input.text.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: false }
+        ? { text: input.text.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: false, truncated: input.text.length > MAX_ENVELOPE_TEXT }
         : extractPromptText(input.prompt);
       if (!extracted.text.trim()) return;
       const metaSrc = typeof input.metadata?.source === 'string' ? input.metadata.source.toLowerCase() : '';
@@ -284,7 +319,7 @@ export function createTameCapture(opts: TameCaptureOptions) {
       if (stagedPrompts.size >= MAX_STAGED_PROMPTS) {
         stagedPrompts.delete(stagedPrompts.keys().next().value as string);
       }
-      stagedPrompts.set(key, { text: extracted.text, synthetic, stagedAt: Date.now() });
+      stagedPrompts.set(key, { text: extracted.text, synthetic, truncated: extracted.truncated, stagedAt: Date.now() });
     },
 
     /** Correlate exact shell toolName, command, and exitCode from tool.execute.after. */
@@ -322,7 +357,16 @@ export function createTameCapture(opts: TameCaptureOptions) {
       const sourceTime = typeof e.created === 'number' && Number.isFinite(e.created) ? e.created : undefined;
       const eventID = typeof e.id === 'string' && e.id ? e.id : undefined;
 
-      if (type === 'session.deleted' || type === 'session.forked' || type === 'session.moved' || type === 'session.revert.committed') {
+      if (
+        type === 'session.deleted' ||
+        type === 'session.forked' ||
+        type === 'session.moved' ||
+        type === 'session.revert.committed' ||
+        type === 'session.execution.failed' ||
+        type === 'session.execution.interrupted' ||
+        type === 'session.agent.selected' ||
+        type === 'session.permissions'
+      ) {
         if (eventID && !rememberEventId(eventID)) return;
         if (type === 'session.deleted' || type === 'session.moved') {
           purgeSessionState(sid);
@@ -335,9 +379,13 @@ export function createTameCapture(opts: TameCaptureOptions) {
             ...(typeof p.parentID === 'string' ? { parentID: p.parentID } : {}),
             ...(typeof p.to === 'string' ? { revertTo: p.to } : {}),
             ...(typeof p.location?.directory === 'string' ? { movedToDirectory: p.location.directory } : {}),
+            ...(typeof p.agent === 'string' ? { agent: p.agent } : {}),
             observedAt,
           });
         }
+        return;
+      }
+      if (type === 'session.execution.started' || type === 'session.execution.succeeded') {
         return;
       }
 
@@ -349,10 +397,12 @@ export function createTameCapture(opts: TameCaptureOptions) {
       const sequence = trackSequence(sid, e);
 
       if (type === 'session.step.ended') {
-        if (typeof p.snapshot === 'string' && p.snapshot) {
-          lastRevisionBySession.delete(sid);
-          if (lastRevisionBySession.size >= 256) lastRevisionBySession.delete(lastRevisionBySession.keys().next().value as string);
-          lastRevisionBySession.set(sid, p.snapshot);
+        const stepMsgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : '';
+        if (stepMsgID && typeof p.snapshot === 'string' && p.snapshot) {
+          const revKey = `${sid}:${stepMsgID}`;
+          revisionByMessage.delete(revKey);
+          if (revisionByMessage.size >= 256) revisionByMessage.delete(revisionByMessage.keys().next().value as string);
+          revisionByMessage.set(revKey, p.snapshot);
         }
         return;
       }
@@ -389,7 +439,12 @@ export function createTameCapture(opts: TameCaptureOptions) {
           try {
             const fb = await opts.resolveMessageFallback(sid, inboxID);
             if (fb && typeof fb.text === 'string' && fb.text.trim()) {
-              staged = { text: fb.text.slice(0, MAX_ENVELOPE_TEXT), synthetic: fb.synthetic === true, stagedAt: observedAt };
+              staged = {
+                text: fb.text.slice(0, MAX_ENVELOPE_TEXT),
+                synthetic: fb.synthetic === true,
+                truncated: fb.text.length > MAX_ENVELOPE_TEXT,
+                stagedAt: observedAt,
+              };
             }
           } catch {
             // Bounded best-effort fallback.
@@ -409,8 +464,8 @@ export function createTameCapture(opts: TameCaptureOptions) {
             observedAt,
             sourceTime,
             content: staged.text,
+            truncated: staged.truncated,
             isSynthetic: staged.synthetic,
-            sourceRevision: lastRevisionBySession.get(sid),
             evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: inboxID, eventID }],
           },
           3,
@@ -422,6 +477,7 @@ export function createTameCapture(opts: TameCaptureOptions) {
         if (typeof p.text !== 'string' || !p.text.trim()) return;
         const msgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : undefined;
         const ordinal = typeof p.ordinal === 'number' && Number.isInteger(p.ordinal) ? p.ordinal : 0;
+        const msgRev = msgID ? revisionByMessage.get(`${sid}:${msgID}`) : undefined;
         enqueue(
           {
             namespace: opts.namespace,
@@ -436,7 +492,8 @@ export function createTameCapture(opts: TameCaptureOptions) {
             observedAt,
             sourceTime,
             content: p.text.slice(0, MAX_ENVELOPE_TEXT),
-            sourceRevision: lastRevisionBySession.get(sid),
+            truncated: p.text.length > MAX_ENVELOPE_TEXT,
+            sourceRevision: msgRev,
             evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, partOrdinal: ordinal, eventID }],
           },
           2,
@@ -449,10 +506,12 @@ export function createTameCapture(opts: TameCaptureOptions) {
         const callID = typeof p.id === 'string' ? p.id : undefined;
         const toolMeta = callID ? stagedTools.get(`${sid}:${callID}`) : undefined;
         if (callID) stagedTools.delete(`${sid}:${callID}`);
-        const toolText = extractToolText(p.content, p.error);
-        if (!toolText) return;
+        const extractedTool = extractToolText(p.content, p.error);
+        if (!extractedTool.text) return;
         const status: 'completed' | 'error' = type === 'session.tool.failed' ? 'error' : 'completed';
         const exitCode = toolMeta?.exitCode ?? (typeof p.metadata?.exitCode === 'number' ? p.metadata.exitCode : typeof p.metadata?.exit === 'number' ? p.metadata.exit : undefined);
+        const executed = typeof p.executed === 'boolean' ? p.executed : undefined;
+        const msgRev = msgID ? revisionByMessage.get(`${sid}:${msgID}`) : undefined;
         enqueue(
           {
             namespace: opts.namespace,
@@ -467,12 +526,14 @@ export function createTameCapture(opts: TameCaptureOptions) {
             toolName: toolMeta?.toolName,
             command: toolMeta?.command,
             exitCode,
+            executed,
+            outputTruncated: extractedTool.truncated,
             toolStatus: status,
             observedAt,
             sourceTime,
-            content: toolText,
-            sourceRevision: lastRevisionBySession.get(sid),
-            evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, callID, eventID, sourceRevision: lastRevisionBySession.get(sid) }],
+            content: extractedTool.text,
+            sourceRevision: msgRev,
+            evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, callID, eventID, ...(msgRev ? { sourceRevision: msgRev } : {}) }],
           },
           1,
         );
@@ -490,7 +551,7 @@ export function createTameCapture(opts: TameCaptureOptions) {
       stagedPrompts.clear();
       stagedTools.clear();
       seenEventIds.clear();
-      lastRevisionBySession.clear();
+      revisionByMessage.clear();
       lastSeqBySession.clear();
     },
 
@@ -498,10 +559,15 @@ export function createTameCapture(opts: TameCaptureOptions) {
       return { queued: queue.length, queueBytes, droppedCount, gapCount };
     },
 
+    setCapabilities(next: { eventStream?: boolean; promptHook?: boolean }): void {
+      if (typeof next.eventStream === 'boolean') capEventStream = next.eventStream;
+      if (typeof next.promptHook === 'boolean') capPromptHook = next.promptHook;
+    },
+
     capabilities(): TameCapabilities {
       return {
-        eventStream: true,
-        promptHook: true,
+        eventStream: capEventStream,
+        promptHook: capPromptHook,
         contextFallback: typeof opts.resolveMessageFallback === 'function',
         fullHistoryApi: false,
       };

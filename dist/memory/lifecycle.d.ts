@@ -2,7 +2,7 @@
  * Bitemporal lifecycle transitions, retention expiry, victim retention scoring,
  * and protected-constraint-safe budget eviction.
  */
-import type { MemoryRecord, MemoryStatus, TameOptions } from './types.ts';
+import type { EvidenceLevel, MemoryRecord, MemoryStatus, TameOptions } from './types.ts';
 export type ExtendedStatus = MemoryStatus | 'CANDIDATE' | 'DELETED';
 export declare function canTransitionStatus(from: ExtendedStatus, to: ExtendedStatus): boolean;
 export declare function estimateRecordLogicalBytes(record: Pick<MemoryRecord, 'text' | 'key' | 'value'>): number;
@@ -18,9 +18,16 @@ export interface EvictionPlan {
     readonly reclaimedBytes: number;
     readonly sufficient: boolean;
 }
+export interface IncomingRetentionHint {
+    readonly score: number;
+    readonly evidenceLevel: EvidenceLevel;
+    readonly protected?: boolean;
+}
 /**
  * Select records for budget reclamation in strict safety order:
  *   expired -> superseded -> low-value observations -> lowest retention score.
  * Never evicts pinned records or active USER_EXPLICIT constraints.
+ * When `incoming` is supplied and unprotected, never evicts a non-expired active
+ * incumbent whose retention score strictly exceeds the newcomer's retention score.
  */
-export declare function selectEvictionVictims(records: readonly MemoryRecord[], neededBytes: number, now: number, opts: Pick<TameOptions, 'observationRetentionDays' | 'lessonRetentionDays'>): EvictionPlan;
+export declare function selectEvictionVictims(records: readonly MemoryRecord[], neededBytes: number, now: number, opts: Pick<TameOptions, 'observationRetentionDays' | 'lessonRetentionDays'>, incoming?: IncomingRetentionHint): EvictionPlan;

@@ -582,8 +582,25 @@ test('DBG-D3: onSessionDeleted preserves project updatedAt & deletes task:<sid>,
   const base = openMemoryStore({ dbPath: ':memory:', retentionDays: 60 });
   const tame = openTameStore(base.getDatabase()!, TAME_DEFAULTS);
 
-  const proj = tame.ingestCandidate(makeCand({ scope: 'project', scopeID: '/repo', sessionID: 'ses_del', observedAt: 1_760_000_000_000, sourceIdentity: 'evt_del_p:0' }));
-  const task = tame.ingestCandidate(makeCand({ scope: 'task', scopeID: 'task:ses_del', sessionID: 'ses_del', key: 'task.step.1', value: 'x', text: 'Task constraint for current step only.', observedAt: 1_760_000_000_000, sourceIdentity: 'evt_del_t:0' }));
+  const proj = tame.ingestCandidate(makeCand({
+    scope: 'project',
+    scopeID: '/repo',
+    sessionID: 'ses_del',
+    observedAt: 1_760_000_000_000,
+    sourceIdentity: 'evt_del_p:0',
+    evidenceRefs: [{ namespace: 'proj:/repo', sessionID: 'ses_del', messageID: 'm_del_p', eventID: 'evt_del_p' }],
+  }));
+  const task = tame.ingestCandidate(makeCand({
+    scope: 'task',
+    scopeID: 'task:ses_del',
+    sessionID: 'ses_del',
+    key: 'task.step.1',
+    value: 'x',
+    text: 'Task constraint for current step only.',
+    observedAt: 1_760_000_000_000,
+    sourceIdentity: 'evt_del_t:0',
+    evidenceRefs: [{ namespace: 'proj:/repo', sessionID: 'ses_del', messageID: 'm_del_t', eventID: 'evt_del_t' }],
+  }));
   assert.equal(proj.decision.action, 'ACCEPT_ACTIVE');
   assert.equal(task.decision.action, 'ACCEPT_ACTIVE');
 

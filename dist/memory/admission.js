@@ -53,8 +53,8 @@ function authorityEvidenceScore(c) {
             base -= 6;
             break;
     }
-    // Corroborated technical lesson/architecture with concrete file/error anchors earns higher evidence credit.
-    if ((c.kind === 'LESSON' || c.kind === 'ARCHITECTURE') && c.authority === 'AGENT_OBSERVATION' && c.evidenceLevel === 'CORROBORATED' && c.entities.length > 0) {
+    // Genuinely artifact-corroborated lessons/architecture (never anchor-only text) earn corroborated evidence credit.
+    if ((c.kind === 'LESSON' || c.kind === 'ARCHITECTURE') && c.authority === 'AGENT_OBSERVATION' && c.evidenceLevel === 'CORROBORATED') {
         base = Math.max(base, 21);
     }
     return Math.max(0, Math.min(25, base));
@@ -176,6 +176,15 @@ export function decideAdmission(candidate, facts, policy) {
             score: 100,
             targetRecordID: facts.exactMatchID,
             reasonCodes: ['EXACT_DUPLICATE_LINK'],
+            policyVersion: TAME_POLICY_VERSION,
+        };
+    }
+    if (facts.relationKind === 'stale-older-event') {
+        return {
+            action: 'REJECT',
+            score: 0,
+            ...(facts.relationTargetID ? { targetRecordID: facts.relationTargetID } : {}),
+            reasonCodes: ['STALE_OLDER_EVENT'],
             policyVersion: TAME_POLICY_VERSION,
         };
     }

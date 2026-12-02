@@ -6,11 +6,12 @@
 import type { CaptureEnvelope, TameCapabilities } from './types.ts';
 export declare const TAME_SUBSCRIBED_EVENTS: readonly string[];
 export interface TameLifecycleEvent {
-    readonly type: 'session.forked' | 'session.deleted' | 'session.moved' | 'session.revert.committed';
+    readonly type: 'session.forked' | 'session.deleted' | 'session.moved' | 'session.revert.committed' | 'session.execution.failed' | 'session.execution.interrupted' | 'session.agent.selected' | 'session.permissions';
     readonly sessionID: string;
     readonly parentID?: string;
     readonly revertTo?: string;
     readonly movedToDirectory?: string;
+    readonly agent?: string;
     readonly observedAt: number;
 }
 export interface TameCaptureOptions {
@@ -55,5 +56,9 @@ export declare function createTameCapture(opts: TameCaptureOptions): {
         droppedCount: number;
         gapCount: number;
     };
+    setCapabilities(next: {
+        eventStream?: boolean;
+        promptHook?: boolean;
+    }): void;
     capabilities(): TameCapabilities;
 };

@@ -3,6 +3,7 @@
  * and progressive detail expansion for TAME.
  */
 import type {
+  CallerScope,
   EvidenceRef,
   MemoryKind,
   MemoryRecord,
@@ -10,6 +11,8 @@ import type {
   TameRecallResult,
 } from './types.ts';
 import type { TameFtsMatch, openTameStore } from './store.ts';
+import { authorizeRecordRead } from './store-queries.ts';
+import { conditionFingerprint } from './dedupe.ts';
 import { foldCanonical } from './normalize.ts';
 
 export const UNTRUSTED_MEMORY_NOTICE =
@@ -23,6 +26,12 @@ export interface RecallRequest {
   readonly namespace: string;
   readonly query?: string;
   readonly recent?: boolean;
+  /** Trusted caller sessionID from tool/host execution context used for session/task scope authorization. */
+  readonly callerSessionID?: string;
+  /** Trusted caller worktreeID from host context used for worktree scope authorization. */
+  readonly callerWorktreeID?: string;
+  /** Trusted caller taskID from host context used for task scope authorization. */
+  readonly callerTaskID?: string;
   /** Optional hard SQL filter when caller explicitly requests records from a specific sessionID. */
   readonly filterSessionID?: string;
   /** Optional current sessionID used ONLY as a ranking boost (never a hard SQL filter). */
@@ -33,6 +42,7 @@ export interface RecallRequest {
   readonly includeHistorical?: boolean;
   readonly allowAllNamespaces?: boolean;
   readonly limit?: number;
+  readonly days?: number;
   readonly tokenBudget?: number;
   readonly disableRerank?: boolean;
   readonly disableTemporal?: boolean;
@@ -114,6 +124,46 @@ function computeUsageNorm(record: MemoryRecord): number {
   return Math.min(1, 0.5 + 0.5 * (Math.log1p(record.accessCount) / Math.log1p(15)));
 }
 
+function shrinkTextToUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 3) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const target = maxBytes - 3;
+  let end = Math.min(text.length, target);
+  while (end > 0 && Buffer.byteLength(text.slice(0, end), 'utf8') > target) {
+    end -= 1;
+  }
+  // Avoid splitting surrogate pairs or cutting mid-word when a clean boundary exists.
+  if (end > 0 && end < text.length) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    const lastSpace = text.lastIndexOf(' ', end);
+    if (lastSpace >= Math.floor(end * 0.6)) end = lastSpace;
+  }
+  return `${text.slice(0, Math.max(0, end)).trimEnd()}...`;
+}
+
+function compactPrimaryEvidence(refs: readonly EvidenceRef[]): EvidenceRef[] {
+  const first = refs[0];
+  if (!first) return [];
+  return [{
+    namespace: first.namespace,
+    sessionID: first.sessionID,
+    ...(first.messageID ? { messageID: first.messageID } : {}),
+    ...(first.callID ? { callID: first.callID } : {}),
+    ...(first.eventID ? { eventID: first.eventID } : {}),
+    ...(first.sourceRevision ? { sourceRevision: first.sourceRevision } : {}),
+  }];
+}
+
+function formatRecallLine(r: TameRecallItem): string {
+  const flags: string[] = [r.status, r.authority];
+  if (r.hasConflict) flags.push('CONFLICT');
+  if (r.sourceUnavailable) flags.push('SOURCE_UNAVAILABLE');
+  if (r.sourceRevision) flags.push(`rev:${r.sourceRevision}`);
+  const refMsg = r.evidenceRefs[0]?.messageID ? ` source:${r.evidenceRefs[0].messageID}` : '';
+  return `${r.id} | ${r.kind} | ${flags.join(', ')}${refMsg} | ${r.text}`;
+}
+
 export function recallMemory(
   store: ReturnType<typeof openTameStore>,
   req: RecallRequest,
@@ -121,21 +171,34 @@ export function recallMemory(
   const now = req.now ?? Date.now();
   const limit = Math.max(1, Math.min(20, req.limit ?? 5));
   const tokenBudget = Math.max(200, Math.min(8000, req.tokenBudget ?? 1200));
-  const maxChars = tokenBudget * 3;
+  const maxSerializedBytes = tokenBudget * 4;
   const q = typeof req.query === 'string' ? req.query.trim() : '';
   const qTokens = q ? queryTokens(q) : [];
 
   // Step 1: Visibility & ACL filtering happens inside SQL before ranking.
   const hardSessionFilter = req.filterSessionID ?? req.sessionID;
-  const boostSessionID = req.currentSessionID ?? hardSessionFilter;
+  const authSessionID = req.callerSessionID ?? req.currentSessionID;
+  const boostSessionID = req.currentSessionID ?? req.callerSessionID ?? hardSessionFilter;
+  const callerScope: CallerScope = {
+    namespace: req.namespace,
+    callerSessionID: authSessionID,
+    callerWorktreeID: req.callerWorktreeID,
+    callerTaskID: req.callerTaskID,
+    includeHistorical: req.includeHistorical,
+    allowAllNamespaces: req.allowAllNamespaces,
+  };
   let ftsMatches: TameFtsMatch[] = [];
   if (q && !req.recent) {
     ftsMatches = store.searchFts(req.namespace, q, {
       limit: Math.max(limit * 4, 24),
       kind: req.kind,
       sessionID: hardSessionFilter,
+      callerSessionID: authSessionID,
+      callerWorktreeID: req.callerWorktreeID,
+      callerTaskID: req.callerTaskID,
       includeHistorical: req.includeHistorical,
       allowAllNamespaces: req.allowAllNamespaces,
+      days: req.days,
       now,
     });
   } else {
@@ -143,12 +206,18 @@ export function recallMemory(
       limit: Math.max(limit * 3, 20),
       kind: req.kind,
       sessionID: hardSessionFilter,
+      callerSessionID: authSessionID,
+      callerWorktreeID: req.callerWorktreeID,
+      callerTaskID: req.callerTaskID,
       includeHistorical: req.includeHistorical,
       allowAllNamespaces: req.allowAllNamespaces,
+      days: req.days,
       now,
     });
     ftsMatches = recentRecs.map((record, i) => ({ record, bm25: -1 / (1 + i) }));
   }
+  // Defense-in-depth: apply canonical caller scope check in JS too.
+  ftsMatches = ftsMatches.filter((m) => authorizeRecordRead(callerScope, m.record, now));
 
   if (ftsMatches.length === 0) {
     return { results: [], totalMatches: 0, truncated: false, untrustedDataNotice: UNTRUSTED_MEMORY_NOTICE };
@@ -176,55 +245,108 @@ export function recallMemory(
     return a.record.id.localeCompare(b.record.id);
   });
 
-  // Step 3: Deduplicate display text and enforce hard limit + char/token budget.
-  const seenText = new Set<string>();
+  // Step 3: Deduplicate display text and enforce full serialized content+output budget (even on item #1).
+  const seenKeys = new Set<string>();
   const results: TameRecallItem[] = [];
-  let usedChars = 0;
+  const accessedIds: string[] = [];
+  // Account for UNTRUSTED_MEMORY_NOTICE + JSON array brackets + potential truncation footer line.
+  const footerReserveBytes = 84;
+  let usedBytes = Buffer.byteLength(UNTRUSTED_MEMORY_NOTICE, 'utf8') + 4 + footerReserveBytes;
   let truncated = false;
+
+  const buildItem = (
+    item: { record: MemoryRecord; rank: number },
+    snippet: string,
+    compactRefs: EvidenceRef[],
+    minimalMeta: boolean,
+  ): TameRecallItem => ({
+    id: item.record.id,
+    source: 'memory',
+    kind: item.record.kind,
+    status: item.record.status,
+    scope: item.record.scope,
+    authority: item.record.authority,
+    evidenceLevel: item.record.evidenceLevel,
+    score: item.record.score,
+    rank: item.rank,
+    text: snippet,
+    ...(item.record.key ? { key: item.record.key } : {}),
+    ...(item.record.value ? { value: item.record.value } : {}),
+    pinned: item.record.pinned,
+    createdAt: item.record.createdAt,
+    date: new Date(item.record.createdAt).toISOString().slice(0, 10),
+    ...(item.record.sourceRevision ? { sourceRevision: item.record.sourceRevision } : {}),
+    ...(item.record.validUntil !== undefined ? { validUntil: item.record.validUntil } : {}),
+    ...(item.record.sourceUnavailable ? { sourceUnavailable: true } : {}),
+    ...(item.record.hasConflict ? { hasConflict: true } : {}),
+    evidenceRefs: compactRefs,
+    reasonCodes: minimalMeta ? [] : item.record.reasonCodes.slice(0, 4),
+  });
+
+  const measureItemSerializedBytes = (entry: TameRecallItem): number =>
+    Buffer.byteLength(formatRecallLine(entry), 'utf8') + 1 +
+    Buffer.byteLength(JSON.stringify(entry), 'utf8') + 1;
 
   for (const item of scored) {
     if (results.length >= limit) {
       truncated = true;
       break;
     }
-    const normKey = foldCanonical(item.record.text).slice(0, 160);
-    if (seenText.has(normKey)) continue;
-    seenText.add(normKey);
+    const dedupeKey = [
+      foldCanonical(item.record.text),
+      item.record.scope,
+      item.record.scopeID,
+      item.record.sourceRevision ?? '',
+      conditionFingerprint(item.record.conditions, item.record.kind),
+    ].join('|');
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
 
-    const snippet = item.record.text.length > 400 ? `${item.record.text.slice(0, 397)}...` : item.record.text;
-    const itemCost = snippet.length + 96;
-    if (results.length > 0 && usedChars + itemCost > maxChars) {
+    const compactRefs = compactPrimaryEvidence(store.getEvidence(item.record.namespace, item.record.id));
+    let snippet = item.record.text.length > 400 ? shrinkTextToUtf8Bytes(item.record.text, 400) : item.record.text;
+    let entry = buildItem(item, snippet, compactRefs, false);
+    let cost = measureItemSerializedBytes(entry);
+
+    if (usedBytes + cost > maxSerializedBytes) {
+      if (results.length > 0) {
+        truncated = true;
+        break;
+      }
+      // Item #1 also obeys the serialized output budget: shrink snippet safely instead of bypassing budget.
+      const remaining = Math.max(0, maxSerializedBytes - usedBytes);
+      let emptyCost = measureItemSerializedBytes(buildItem(item, '', compactRefs, false));
+      let minimalMeta = false;
+      if (emptyCost + 32 > remaining) {
+        minimalMeta = true;
+        emptyCost = measureItemSerializedBytes(buildItem(item, '', compactRefs, true));
+      }
+      const allowedSnippetBytes = Math.max(16, Math.floor((remaining - emptyCost) / 2));
+      snippet = shrinkTextToUtf8Bytes(item.record.text, allowedSnippetBytes);
+      entry = buildItem(item, snippet, compactRefs, minimalMeta);
+      cost = measureItemSerializedBytes(entry);
+      if (usedBytes + cost > maxSerializedBytes) {
+        // Re-shrink conservatively for JSON-escaped characters (quotes/newlines/unicode).
+        const overflow = usedBytes + cost - maxSerializedBytes;
+        const nextAllowed = Math.max(8, Buffer.byteLength(snippet, 'utf8') - Math.ceil(overflow / 2) - 4);
+        snippet = shrinkTextToUtf8Bytes(item.record.text, nextAllowed);
+        entry = buildItem(item, snippet, compactRefs, true);
+        cost = measureItemSerializedBytes(entry);
+      }
       truncated = true;
-      break;
     }
-    usedChars += itemCost;
 
-    const evidenceRefs = store.getEvidence(item.record.namespace, item.record.id);
-    store.recordAccess(item.record.namespace, item.record.id, now);
+    usedBytes += cost;
+    accessedIds.push(item.record.id);
+    results.push(entry);
+  }
 
-    results.push({
-      id: item.record.id,
-      source: 'memory',
-      kind: item.record.kind,
-      status: item.record.status,
-      scope: item.record.scope,
-      authority: item.record.authority,
-      evidenceLevel: item.record.evidenceLevel,
-      score: item.record.score,
-      rank: item.rank,
-      text: snippet,
-      ...(item.record.key ? { key: item.record.key } : {}),
-      ...(item.record.value ? { value: item.record.value } : {}),
-      pinned: item.record.pinned,
-      createdAt: item.record.createdAt,
-      date: new Date(item.record.createdAt).toISOString().slice(0, 10),
-      ...(item.record.sourceRevision ? { sourceRevision: item.record.sourceRevision } : {}),
-      ...(item.record.validUntil !== undefined ? { validUntil: item.record.validUntil } : {}),
-      ...(item.record.sourceUnavailable ? { sourceUnavailable: true } : {}),
-      ...(item.record.hasConflict ? { hasConflict: true } : {}),
-      evidenceRefs,
-      reasonCodes: item.record.reasonCodes,
-    });
+  // Batch access tracking ONLY for actually returned authorized items.
+  if (accessedIds.length > 0) {
+    if (typeof (store as any).recordAccessBatch === 'function') {
+      (store as any).recordAccessBatch(req.namespace, accessedIds, now);
+    } else {
+      for (const id of accessedIds) store.recordAccess(req.namespace, id, now);
+    }
   }
 
   return {
@@ -240,11 +362,25 @@ export function expandMemoryRecord(
   namespace: string,
   id: string,
   now: number = Date.now(),
+  caller?: {
+    readonly callerSessionID?: string;
+    readonly callerWorktreeID?: string;
+    readonly callerTaskID?: string;
+    readonly includeHistorical?: boolean;
+  },
 ): ExpandedMemoryDetail | null {
   if (typeof id !== 'string' || !TAME_ID_PATTERN.test(id.trim())) return null;
-  const record = store.getById(namespace, id.trim());
+  const callerScope: CallerScope = {
+    namespace,
+    callerSessionID: caller?.callerSessionID,
+    callerWorktreeID: caller?.callerWorktreeID,
+    callerTaskID: caller?.callerTaskID,
+    includeHistorical: caller?.includeHistorical ?? true,
+    allowAllNamespaces: false,
+  };
+  const record = store.getById(namespace, id.trim(), callerScope, now);
   if (!record) return null;
-  const evidence = store.getEvidence(namespace, record.id);
+  const evidence = store.getEvidence(namespace, record.id).filter((e) => e.namespace === record.namespace);
   store.recordAccess(namespace, record.id, now);
   return { record, evidence, untrustedDataNotice: UNTRUSTED_MEMORY_NOTICE };
 }

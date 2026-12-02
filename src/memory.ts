@@ -218,7 +218,8 @@ export async function setupMemory(ctx: any, opts: any, hooks?: any): Promise<() 
     await tame.registerHooks();
 
     const subTypes = tame.hasCapture() ? [...new Set([...EVENT_TYPES, ...tame.subscribedEvents()])] : [...EVENT_TYPES];
-    const subscription = await ctx.event.subscribe({ signal: abort.signal, types: subTypes });
+    const initialSub = await ctx.event.subscribe({ signal: abort.signal, types: subTypes });
+    tame.setStreamState({ connected: true });
     const handle = async (e: any) => {
       const type = e?.type;
       await tame.handleEvent(e);
@@ -259,13 +260,47 @@ export async function setupMemory(ctx: any, opts: any, hooks?: any): Promise<() 
         store.prune(project);
       }
     };
+    const waitAbortable = (ms: number): Promise<boolean> =>
+      new Promise((resolve) => {
+        if (abort.signal.aborted) { resolve(false); return; }
+        const onAbort = () => { clearTimeout(t); resolve(false); };
+        const t = setTimeout(() => {
+          abort.signal.removeEventListener('abort', onAbort);
+          resolve(!abort.signal.aborted);
+        }, ms);
+        if (typeof (t as any).unref === 'function') (t as any).unref();
+        abort.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+    // Bounded reconnect supervisor (T05/T21): on unexpected stream EOF/error while not disposed,
+    // mark gapUnknown + degraded and retry with exponential backoff (cancellable via abort.signal).
     (async () => {
-      try {
-        for await (const e of subscription) {
-          if (abort.signal.aborted) break;
-          try { await handle(e); } catch { /* never break the host */ }
+      let currentSub: any = initialSub;
+      let attempt = 0;
+      const MAX_RECONNECT_ATTEMPTS = 8;
+      while (!abort.signal.aborted) {
+        try {
+          for await (const e of currentSub) {
+            if (abort.signal.aborted) break;
+            attempt = 0;
+            try { await handle(e); } catch { /* never break the host */ }
+          }
+        } catch { /* stream threw; fall through to bounded reconnect */ }
+        if (abort.signal.aborted) break;
+        tame.setStreamState({ connected: false, gapUnknown: true, lastErrorCode: 'STREAM_EOF' });
+        if (attempt >= MAX_RECONNECT_ATTEMPTS) break;
+        const delayMs = Math.min(15_000, 100 * (2 ** attempt));
+        attempt += 1;
+        const shouldRetry = await waitAbortable(delayMs);
+        if (!shouldRetry || abort.signal.aborted) break;
+        try {
+          currentSub = await ctx.event.subscribe({ signal: abort.signal, types: subTypes });
+          tame.setStreamState({ connected: true });
+        } catch {
+          tame.setStreamState({ connected: false, gapUnknown: true, lastErrorCode: 'STREAM_RECONNECT_FAILED' });
+          currentSub = { async *[Symbol.asyncIterator]() {} };
         }
-      } catch { /* stream ended or aborted */ }
+      }
     })();
     return cleanup;
   } catch (error) {

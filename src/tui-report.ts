@@ -100,10 +100,16 @@ export function buildGainReport(raw: any, now: number = Date.now(), options: any
   }
   if (snap?.memory?.tame?.enabled === true) {
     const t = snap.memory.tame
+    const flags: string[] = []
+    if (t.gapUnknown) flags.push("gap")
+    if (t.budgetBlocked) flags.push("budget")
+    if (t.promptHookRegistered === false) flags.push("no-prompt-hook")
+    if (t.streamConnected === false) flags.push("stream-down")
+    const suffix = flags.length > 0 ? ` [${flags.join(", ")}]` : ""
     if (t.mode === "observe") {
-      lines.push(`TAME: observe (${t.health}) | ${fmtCount(t.accepted)} observed, ${fmtCount(t.candidates)} pending`)
+      lines.push(`TAME: observe (${t.health}) | ${fmtCount(t.accepted)} observed, ${fmtCount(t.candidates)} pending${suffix}`)
     } else {
-      lines.push(`TAME: ${t.mode} (${t.health}) | ${fmtCount(t.active)} active, ${fmtCount(t.candidates)} pending, ${fmtCount(t.conflicts)} conflicts`)
+      lines.push(`TAME: ${t.mode} (${t.health}) | ${fmtCount(t.active)} active, ${fmtCount(t.candidates)} pending, ${fmtCount(t.conflicts)} conflicts${suffix}`)
     }
   }
   lines.push("Tip: /trim minimal | normal | detail | toggle | flush")

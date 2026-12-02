@@ -13,7 +13,7 @@ export interface ScoringContext {
 export interface AdmissionFacts {
     readonly expectedNamespace: string;
     readonly exactMatchID?: string;
-    readonly relationKind: 'none' | 'same-typed-value' | 'authorized-typed-replacement' | 'contradiction-unproven' | 'near-duplicate';
+    readonly relationKind: 'none' | 'same-typed-value' | 'authorized-typed-replacement' | 'contradiction-unproven' | 'near-duplicate' | 'stale-older-event';
     readonly relationTargetID?: string;
     readonly canReserveBudget: boolean;
     readonly maxRecordBytes?: number;

@@ -5,6 +5,12 @@ export const TAME_SUBSCRIBED_EVENTS = Object.freeze([
     'session.tool.called',
     'session.tool.success',
     'session.tool.failed',
+    'session.execution.started',
+    'session.execution.succeeded',
+    'session.execution.failed',
+    'session.execution.interrupted',
+    'session.agent.selected',
+    'session.permissions',
     'session.forked',
     'session.deleted',
     'session.moved',
@@ -37,24 +43,34 @@ function hasParentRef(holder) {
  * plain strings, or text part arrays while skipping any synthetic/non-text parts.
  */
 function extractPromptText(prompt) {
-    if (typeof prompt === 'string')
-        return { text: prompt.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: false };
+    if (typeof prompt === 'string') {
+        return { text: prompt.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: false, truncated: prompt.length > MAX_ENVELOPE_TEXT };
+    }
     if (obj(prompt)) {
         if (typeof prompt.text === 'string') {
-            return { text: prompt.text.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: prompt.synthetic === true };
+            return {
+                text: prompt.text.slice(0, MAX_ENVELOPE_TEXT),
+                allSynthetic: prompt.synthetic === true,
+                truncated: prompt.text.length > MAX_ENVELOPE_TEXT,
+            };
         }
-        return { text: '', allSynthetic: false };
+        return { text: '', allSynthetic: false, truncated: false };
     }
     if (!Array.isArray(prompt))
-        return { text: '', allSynthetic: false };
+        return { text: '', allSynthetic: false, truncated: false };
     const parts = [];
     let chars = 0;
     let sawAnyText = false;
     let sawNonSynthetic = false;
+    let truncated = false;
     for (const item of prompt) {
-        if (chars >= MAX_ENVELOPE_TEXT)
+        if (chars >= MAX_ENVELOPE_TEXT) {
+            truncated = true;
             break;
+        }
         if (typeof item === 'string') {
+            if (item.length > MAX_ENVELOPE_TEXT - chars)
+                truncated = true;
             const s = item.slice(0, MAX_ENVELOPE_TEXT - chars);
             parts.push(s);
             chars += s.length;
@@ -66,34 +82,47 @@ function extractPromptText(prompt) {
             if (item.synthetic === true)
                 continue;
             sawNonSynthetic = true;
+            if (item.text.length > MAX_ENVELOPE_TEXT - chars)
+                truncated = true;
             const s = item.text.slice(0, MAX_ENVELOPE_TEXT - chars);
             parts.push(s);
             chars += s.length;
         }
     }
-    return { text: parts.join('\n'), allSynthetic: sawAnyText && !sawNonSynthetic };
+    return { text: parts.join('\n'), allSynthetic: sawAnyText && !sawNonSynthetic, truncated };
 }
 function extractToolText(content, error) {
     const parts = [];
+    let truncated = false;
     if (obj(error) && typeof error.message === 'string') {
+        if (error.message.length > 512)
+            truncated = true;
         parts.push(`error: ${error.message.slice(0, 512)}`);
     }
     if (typeof content === 'string') {
+        if (content.length > 8192)
+            truncated = true;
         parts.push(content.slice(0, 8192));
     }
     else if (Array.isArray(content)) {
         let chars = 0;
+        if (content.length > 16)
+            truncated = true;
         for (const p of content.slice(0, 16)) {
-            if (chars >= 8192)
+            if (chars >= 8192) {
+                truncated = true;
                 break;
+            }
             if (obj(p) && p.type === 'text' && typeof p.text === 'string') {
+                if (p.text.length > 8192 - chars)
+                    truncated = true;
                 const s = p.text.slice(0, 8192 - chars);
                 parts.push(s);
                 chars += s.length;
             }
         }
     }
-    return parts.join('\n').trim();
+    return { text: parts.join('\n').trim(), truncated };
 }
 export function createTameCapture(opts) {
     const maxItems = Math.max(4, Math.min(1024, opts.maxQueueItems ?? 128));
@@ -101,7 +130,8 @@ export function createTameCapture(opts) {
     const stagedPrompts = new Map();
     const stagedTools = new Map();
     const seenEventIds = new Set();
-    const lastRevisionBySession = new Map();
+    // Bind step.ended snapshots strictly to `${sessionID}:${assistantMessageID}` so stale snapshots never bleed across steps.
+    const revisionByMessage = new Map();
     const lastSeqBySession = new Map();
     const queue = [];
     let queueBytes = 0;
@@ -110,6 +140,8 @@ export function createTameCapture(opts) {
     let draining = false;
     let drainPromise = null;
     let disposed = false;
+    let capEventStream = false;
+    let capPromptHook = false;
     const rememberEventId = (id) => {
         if (seenEventIds.has(id))
             return false;
@@ -138,7 +170,10 @@ export function createTameCapture(opts) {
         return String(seq);
     };
     const purgeSessionState = (sid) => {
-        lastRevisionBySession.delete(sid);
+        for (const k of revisionByMessage.keys()) {
+            if (k.startsWith(`${sid}:`))
+                revisionByMessage.delete(k);
+        }
         lastSeqBySession.delete(sid);
         for (const k of stagedPrompts.keys()) {
             if (k.startsWith(`${sid}:`))
@@ -232,7 +267,7 @@ export function createTameCapture(opts) {
             if (input.sessionID.startsWith('ses_aut_') && opts.includeAutomations !== true)
                 return;
             const extracted = typeof input.text === 'string'
-                ? { text: input.text.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: false }
+                ? { text: input.text.slice(0, MAX_ENVELOPE_TEXT), allSynthetic: false, truncated: input.text.length > MAX_ENVELOPE_TEXT }
                 : extractPromptText(input.prompt);
             if (!extracted.text.trim())
                 return;
@@ -246,7 +281,7 @@ export function createTameCapture(opts) {
             if (stagedPrompts.size >= MAX_STAGED_PROMPTS) {
                 stagedPrompts.delete(stagedPrompts.keys().next().value);
             }
-            stagedPrompts.set(key, { text: extracted.text, synthetic, stagedAt: Date.now() });
+            stagedPrompts.set(key, { text: extracted.text, synthetic, truncated: extracted.truncated, stagedAt: Date.now() });
         },
         /** Correlate exact shell toolName, command, and exitCode from tool.execute.after. */
         observeToolAfter(input) {
@@ -283,7 +318,14 @@ export function createTameCapture(opts) {
             const observedAt = Date.now();
             const sourceTime = typeof e.created === 'number' && Number.isFinite(e.created) ? e.created : undefined;
             const eventID = typeof e.id === 'string' && e.id ? e.id : undefined;
-            if (type === 'session.deleted' || type === 'session.forked' || type === 'session.moved' || type === 'session.revert.committed') {
+            if (type === 'session.deleted' ||
+                type === 'session.forked' ||
+                type === 'session.moved' ||
+                type === 'session.revert.committed' ||
+                type === 'session.execution.failed' ||
+                type === 'session.execution.interrupted' ||
+                type === 'session.agent.selected' ||
+                type === 'session.permissions') {
                 if (eventID && !rememberEventId(eventID))
                     return;
                 if (type === 'session.deleted' || type === 'session.moved') {
@@ -298,9 +340,13 @@ export function createTameCapture(opts) {
                         ...(typeof p.parentID === 'string' ? { parentID: p.parentID } : {}),
                         ...(typeof p.to === 'string' ? { revertTo: p.to } : {}),
                         ...(typeof p.location?.directory === 'string' ? { movedToDirectory: p.location.directory } : {}),
+                        ...(typeof p.agent === 'string' ? { agent: p.agent } : {}),
                         observedAt,
                     });
                 }
+                return;
+            }
+            if (type === 'session.execution.started' || type === 'session.execution.succeeded') {
                 return;
             }
             if (!(await isSessionAllowed(sid, e)))
@@ -310,11 +356,13 @@ export function createTameCapture(opts) {
                 return;
             const sequence = trackSequence(sid, e);
             if (type === 'session.step.ended') {
-                if (typeof p.snapshot === 'string' && p.snapshot) {
-                    lastRevisionBySession.delete(sid);
-                    if (lastRevisionBySession.size >= 256)
-                        lastRevisionBySession.delete(lastRevisionBySession.keys().next().value);
-                    lastRevisionBySession.set(sid, p.snapshot);
+                const stepMsgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : '';
+                if (stepMsgID && typeof p.snapshot === 'string' && p.snapshot) {
+                    const revKey = `${sid}:${stepMsgID}`;
+                    revisionByMessage.delete(revKey);
+                    if (revisionByMessage.size >= 256)
+                        revisionByMessage.delete(revisionByMessage.keys().next().value);
+                    revisionByMessage.set(revKey, p.snapshot);
                 }
                 return;
             }
@@ -350,7 +398,12 @@ export function createTameCapture(opts) {
                     try {
                         const fb = await opts.resolveMessageFallback(sid, inboxID);
                         if (fb && typeof fb.text === 'string' && fb.text.trim()) {
-                            staged = { text: fb.text.slice(0, MAX_ENVELOPE_TEXT), synthetic: fb.synthetic === true, stagedAt: observedAt };
+                            staged = {
+                                text: fb.text.slice(0, MAX_ENVELOPE_TEXT),
+                                synthetic: fb.synthetic === true,
+                                truncated: fb.text.length > MAX_ENVELOPE_TEXT,
+                                stagedAt: observedAt,
+                            };
                         }
                     }
                     catch {
@@ -371,8 +424,8 @@ export function createTameCapture(opts) {
                     observedAt,
                     sourceTime,
                     content: staged.text,
+                    truncated: staged.truncated,
                     isSynthetic: staged.synthetic,
-                    sourceRevision: lastRevisionBySession.get(sid),
                     evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: inboxID, eventID }],
                 }, 3);
                 return;
@@ -382,6 +435,7 @@ export function createTameCapture(opts) {
                     return;
                 const msgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : undefined;
                 const ordinal = typeof p.ordinal === 'number' && Number.isInteger(p.ordinal) ? p.ordinal : 0;
+                const msgRev = msgID ? revisionByMessage.get(`${sid}:${msgID}`) : undefined;
                 enqueue({
                     namespace: opts.namespace,
                     projectID: opts.projectID,
@@ -395,7 +449,8 @@ export function createTameCapture(opts) {
                     observedAt,
                     sourceTime,
                     content: p.text.slice(0, MAX_ENVELOPE_TEXT),
-                    sourceRevision: lastRevisionBySession.get(sid),
+                    truncated: p.text.length > MAX_ENVELOPE_TEXT,
+                    sourceRevision: msgRev,
                     evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, partOrdinal: ordinal, eventID }],
                 }, 2);
                 return;
@@ -406,11 +461,13 @@ export function createTameCapture(opts) {
                 const toolMeta = callID ? stagedTools.get(`${sid}:${callID}`) : undefined;
                 if (callID)
                     stagedTools.delete(`${sid}:${callID}`);
-                const toolText = extractToolText(p.content, p.error);
-                if (!toolText)
+                const extractedTool = extractToolText(p.content, p.error);
+                if (!extractedTool.text)
                     return;
                 const status = type === 'session.tool.failed' ? 'error' : 'completed';
                 const exitCode = toolMeta?.exitCode ?? (typeof p.metadata?.exitCode === 'number' ? p.metadata.exitCode : typeof p.metadata?.exit === 'number' ? p.metadata.exit : undefined);
+                const executed = typeof p.executed === 'boolean' ? p.executed : undefined;
+                const msgRev = msgID ? revisionByMessage.get(`${sid}:${msgID}`) : undefined;
                 enqueue({
                     namespace: opts.namespace,
                     projectID: opts.projectID,
@@ -424,12 +481,14 @@ export function createTameCapture(opts) {
                     toolName: toolMeta?.toolName,
                     command: toolMeta?.command,
                     exitCode,
+                    executed,
+                    outputTruncated: extractedTool.truncated,
                     toolStatus: status,
                     observedAt,
                     sourceTime,
-                    content: toolText,
-                    sourceRevision: lastRevisionBySession.get(sid),
-                    evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, callID, eventID, sourceRevision: lastRevisionBySession.get(sid) }],
+                    content: extractedTool.text,
+                    sourceRevision: msgRev,
+                    evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, callID, eventID, ...(msgRev ? { sourceRevision: msgRev } : {}) }],
                 }, 1);
             }
         },
@@ -444,16 +503,22 @@ export function createTameCapture(opts) {
             stagedPrompts.clear();
             stagedTools.clear();
             seenEventIds.clear();
-            lastRevisionBySession.clear();
+            revisionByMessage.clear();
             lastSeqBySession.clear();
         },
         stats() {
             return { queued: queue.length, queueBytes, droppedCount, gapCount };
         },
+        setCapabilities(next) {
+            if (typeof next.eventStream === 'boolean')
+                capEventStream = next.eventStream;
+            if (typeof next.promptHook === 'boolean')
+                capPromptHook = next.promptHook;
+        },
         capabilities() {
             return {
-                eventStream: true,
-                promptHook: true,
+                eventStream: capEventStream,
+                promptHook: capPromptHook,
                 contextFallback: typeof opts.resolveMessageFallback === 'function',
                 fullHistoryApi: false,
             };

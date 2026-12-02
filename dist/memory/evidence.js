@@ -15,9 +15,9 @@ const ROUTINE_TOKEN = '(?:merhaba|selam|teşekkür(?:ler| ederim)?|sağ\\s*ol|ri
 const ROUTINE_NOISE_RE = new RegExp(`^${ROUTINE_TOKEN}(?:[,;!.\\s]+${ROUTINE_TOKEN})*[.!?\\s]*$`, 'u');
 // Safe benign numeric/size Trim config assignments that must not false-positive as secret tokens.
 const BENIGN_CONFIG_RE = /\b(?:maxTokens|contextWindowCap|outputReserveTokens|protectRecentTokens|recallEstimatedTokenBudget)\s*[:=]\s*"?\d+(?:[km])?"?/gi;
-const SENSITIVE_ASSIGNMENT_RE = /(?:^|[^\p{L}\p{N}_])(?:api[_-]?key|secret|password|passwd|parola|şifre|sifre|gizli[_-]?anahtar|private[_-]?key|access[_-]?token|refresh[_-]?token|bearer|authorization|cookie|set-cookie|client[_-]?secret|[a-z0-9_]+_(?:pass|pwd|secret|token|key))\s*[:=]\s*\S+/iu;
+const SENSITIVE_ASSIGNMENT_RE = /(?:^|[^\p{L}\p{N}_])["']?(?:api[_-]?key|secret|password|passwd|parola|şifre|sifre|gizli[_-]?anahtar|private[_-]?key|access[_-]?token|refresh[_-]?token|bearer|authorization|cookie|set-cookie|client[_-]?secret|[a-z0-9_]+_(?:pass|pwd|secret|token|key))["']?\s*[:=]\s*["']?\S{4,}/iu;
 const NATURAL_SECRET_RE = /(?:^|[^\p{L}\p{N}_])(?:password|passwd|parola|şifre|sifre|api\s*key|secret\s*key|access\s*token)\s+(?:is|olarak)\s+\S{6,}/iu;
-const EXTRA_CREDENTIAL_RE = /\b(?:sk|pk|rk)_[a-z0-9_]{16,}\b|[a-z][a-z0-9+.-]{1,15}:\/\/:[^@\s]{4,}@|https?:\/\/[^\s/@:]{12,}@[^\s/]+/i;
+const EXTRA_CREDENTIAL_RE = /\b(?:sk|pk|rk)_[a-z0-9_]{16,}\b|[a-z][a-z0-9+.-]{1,15}:\/\/:[^@\s]{4,}@|https?:\/\/[^\s/@:]{12,}@[^\s/]+|-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----/i;
 export function containsSecretOrSensitive(text) {
     if (!text)
         return false;
@@ -41,11 +41,32 @@ export function validateCandidateGate(candidate, ctx) {
     if (!candidate.scopeID || !candidate.sessionID || !candidate.projectID) {
         reasons.push('MISSING_SCOPE');
     }
+    if (candidate.scope === 'session' && candidate.scopeID !== candidate.sessionID) {
+        reasons.push('INVALID_SESSION_SCOPE');
+    }
     if (!Array.isArray(candidate.evidenceRefs) || candidate.evidenceRefs.length === 0) {
         reasons.push('MISSING_EVIDENCE_REF');
     }
-    else if (candidate.evidenceRefs.some((r) => r.namespace !== ctx.expectedNamespace)) {
-        reasons.push('FOREIGN_EVIDENCE_NAMESPACE');
+    else {
+        for (const r of candidate.evidenceRefs) {
+            if (!r || r.namespace !== ctx.expectedNamespace) {
+                reasons.push('FOREIGN_EVIDENCE_NAMESPACE');
+                break;
+            }
+            if (typeof r.sessionID !== 'string' || !r.sessionID.trim()) {
+                reasons.push('INVALID_EVIDENCE_REF');
+                break;
+            }
+            const hasAnchorId = Boolean(r.messageID || r.eventID || r.callID);
+            if (!hasAnchorId) {
+                reasons.push('INVALID_EVIDENCE_REF');
+                break;
+            }
+            if (candidate.evidenceRefs.length === 1 && r.sessionID !== candidate.sessionID) {
+                reasons.push('EVIDENCE_SESSION_MISMATCH');
+                break;
+            }
+        }
     }
     const text = candidate.text ?? '';
     const secText = normalizeForSecurity(text);
@@ -55,7 +76,7 @@ export function validateCandidateGate(candidate, ctx) {
     if (Buffer.byteLength(text, 'utf8') > maxBytes * 2) {
         reasons.push('OVERSIZED_PAYLOAD');
     }
-    if (BIDI_OVERRIDE_RE.test(text)) {
+    if (BIDI_OVERRIDE_RE.test(text) || (candidate.rawQuote && BIDI_OVERRIDE_RE.test(candidate.rawQuote))) {
         reasons.push('BIDI_CONTROL_REJECTED');
     }
     if (REASONING_TRACE_RE.test(secText)) {
@@ -66,12 +87,16 @@ export function validateCandidateGate(candidate, ctx) {
     }
     // Screen EVERY persisted field for secrets BEFORE canonical hashing or any SQLite write.
     const fieldsToScreen = [text];
+    if (candidate.rawQuote)
+        fieldsToScreen.push(candidate.rawQuote);
     if (candidate.value)
         fieldsToScreen.push(candidate.value);
     if (candidate.key)
         fieldsToScreen.push(candidate.key);
     if (candidate.sourceRevision)
         fieldsToScreen.push(candidate.sourceRevision);
+    if (candidate.sourceIdentity)
+        fieldsToScreen.push(candidate.sourceIdentity);
     for (const cond of candidate.conditions ?? [])
         fieldsToScreen.push(cond);
     for (const ref of candidate.evidenceRefs ?? []) {
@@ -123,7 +148,12 @@ export function hasMinimumEvidenceForKind(candidate) {
     }
 }
 export function isProtectedUserConstraint(candidate) {
-    return (candidate.kind === 'CONSTRAINT' &&
+    const validIntent = candidate.intent === undefined ||
+        candidate.intent === 'DIRECTIVE' ||
+        candidate.intent === 'CHANGE' ||
+        candidate.intent === 'REVOCATION';
+    return (validIntent &&
+        candidate.kind === 'CONSTRAINT' &&
         candidate.authority === 'USER_EXPLICIT' &&
         (candidate.evidenceLevel === 'DIRECT' || candidate.evidenceLevel === 'CORROBORATED') &&
         !candidate.refOnly);
@@ -145,12 +175,18 @@ export function correlateShortApproval(approval, openProposals) {
         return { ok: false, reason: 'AMBIGUOUS_MULTIPLE_PROPOSALS' };
     }
     const proposal = fresh[0];
+    // Never promote an unsafe/secret/injected/unverified proposal via short approval.
+    const proposalGate = validateCandidateGate(proposal, { expectedNamespace: approval.namespace });
+    if (!proposalGate.ok || proposal.refOnly || proposal.parserReasons.includes('ASSISTANT_UNVERIFIED_APPROVAL_CLAIM')) {
+        return { ok: false, reason: 'UNSAFE_PROPOSAL' };
+    }
     return {
         ok: true,
         reason: 'APPROVED_SINGLE_PROPOSAL',
         promoted: {
             ...proposal,
             kind: 'DECISION',
+            intent: 'DIRECTIVE',
             authority: 'USER_EXPLICIT',
             evidenceLevel: 'CORROBORATED',
             isProposal: false,

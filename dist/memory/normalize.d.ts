@@ -2,7 +2,7 @@
  * Multilingual (TR/EN/mixed) text normalization, CommonMark fence/blockquote isolation,
  * polarity detection, and condition/entity extraction for TAME.
  */
-import type { Polarity } from './types.ts';
+import type { IntentClass, Polarity } from './types.ts';
 export declare function normalizeText(raw: string): string;
 /** Pure Turkish lowercase helper (İ -> i, I -> ı). */
 export declare function turkishLower(raw: string): string;
@@ -19,11 +19,15 @@ export declare function foldLocaleSafe(raw: string): string;
  * without corrupting English technical identifiers (API/SQLITE/ID).
  */
 export declare function foldCanonical(raw: string): string;
+/** Mask inline backtick code spans and inline quoted strings so quoted examples never fire directive rules. */
+export declare function maskInlineQuotesAndCode(text: string): string;
 export declare function stripFencedCodeAndQuotes(text: string): {
     prose: string;
+    proseUnquoted: string;
     quotedSegments: string[];
     codeBlocks: string[];
 };
+export declare function classifyIntent(rawText: string, unquotedText?: string): IntentClass;
 export declare function detectPolarity(text: string): Polarity;
 export declare function extractConditions(text: string): string[];
 export declare function extractEntities(text: string): string[];
