@@ -10,8 +10,11 @@ export interface TameLifecycleEvent {
     readonly sessionID: string;
     readonly parentID?: string;
     readonly revertTo?: string;
+    readonly movedFromDirectory?: string;
     readonly movedToDirectory?: string;
     readonly agent?: string;
+    readonly sourceTime?: number;
+    readonly sequence?: string;
     readonly observedAt: number;
 }
 export interface TameCaptureOptions {
@@ -49,6 +52,8 @@ export declare function createTameCapture(opts: TameCaptureOptions): {
     forgetSession(sid: string): void;
     handleEvent(e: any): Promise<void>;
     flush(): Promise<void>;
+    markSessionMovedOut(sessionID: string, movedAt: number, sequence?: string): void;
+    clearSessionMovedOut(sessionID: string): void;
     dispose(): void;
     stats(): {
         queued: number;

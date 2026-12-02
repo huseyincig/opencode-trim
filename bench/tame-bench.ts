@@ -93,13 +93,14 @@ function env(
     sessionID: sid,
     eventID: `evt_${id}`,
     messageID: `msg_${id}`,
+    ...(kind === 'tool-evidence' ? { callID: `call_${id}` } : {}),
     sequence: String(ord),
     kind,
     role,
     observedAt: T0 + ord * 1000,
     sourceTime: T0 + ord * 1000,
     content,
-    evidenceRefs: [{ namespace: ns, sessionID: sid, messageID: `msg_${id}`, eventID: `evt_${id}` }],
+    evidenceRefs: [{ namespace: ns, sessionID: sid, messageID: `msg_${id}`, ...(kind === 'tool-evidence' ? { callID: `call_${id}` } : {}), eventID: `evt_${id}` }],
     ...extra,
   };
 }

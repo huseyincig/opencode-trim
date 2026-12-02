@@ -28,6 +28,8 @@ export declare function createTameRuntime(deps: TameRuntimeDeps): {
             dryRun?: boolean;
             disableNearDedup?: boolean;
         }): {
+            status: "committed" | "deferred" | "duplicate" | "closed";
+            committed: boolean;
             results: import("./schema.ts").TameIngestResult[];
             duplicateReceipt: boolean;
             deferred: boolean;
@@ -65,6 +67,7 @@ export declare function createTameRuntime(deps: TameRuntimeDeps): {
         getCursor: (namespace: string, sessionID: string, streamKind?: string) => import("./schema.ts").TameCursorState | null;
         hardDeleteRecord(namespace: string, id: string, now?: number): boolean;
         onSessionDeleted(namespace: string, sessionID: string): void;
+        onSessionMovedOut(namespace: string, sessionID: string): void;
         onSessionReverted(namespace: string, sessionID: string, revertToMessageID?: string, _now?: number): void;
         runMaintenance(namespace: string, now?: number): {
             expiredRecords: number;
@@ -90,6 +93,7 @@ export declare function createTameRuntime(deps: TameRuntimeDeps): {
     registerHooks(): Promise<void>;
     handleEvent(e: any): Promise<void>;
     forgetSession(sid: string): void;
+    flushRetries(now?: number): void;
     getStats(): TameStatsSnapshot;
     dispose(): Promise<void>;
     closeStore(): void;

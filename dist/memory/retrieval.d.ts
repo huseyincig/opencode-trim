@@ -35,6 +35,8 @@ export interface RecallRequest {
 export interface ExpandedMemoryDetail {
     readonly record: MemoryRecord;
     readonly evidence: readonly EvidenceRef[];
+    readonly truncated: boolean;
+    readonly omittedEvidenceCount: number;
     readonly untrustedDataNotice: string;
 }
 export declare function recallMemory(store: ReturnType<typeof openTameStore>, req: RecallRequest): TameRecallResult;
@@ -43,6 +45,7 @@ export declare function expandMemoryRecord(store: ReturnType<typeof openTameStor
     readonly callerWorktreeID?: string;
     readonly callerTaskID?: string;
     readonly includeHistorical?: boolean;
+    readonly tokenBudget?: number;
 }): ExpandedMemoryDetail | null;
 export declare function formatTameRecall(recall: TameRecallResult): string;
 export declare function formatExpandedDetail(detail: ExpandedMemoryDetail): string;

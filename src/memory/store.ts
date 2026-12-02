@@ -598,13 +598,15 @@ export function openTameStore(db: DatabaseSync, options: TameOptions, trustedNam
       dryRun?: boolean;
       disableNearDedup?: boolean;
     }): {
+      status: 'committed' | 'deferred' | 'duplicate' | 'closed';
+      committed: boolean;
       results: TameIngestResult[];
       duplicateReceipt: boolean;
       deferred: boolean;
       evictedCount: number;
     } {
       if (closed) {
-        return { results: [], duplicateReceipt: false, deferred: false, evictedCount: 0 };
+        return { status: 'closed', committed: false, results: [], duplicateReceipt: false, deferred: false, evictedCount: 0 };
       }
       const ns = trustedNamespace ?? input.namespace ?? '';
       const now = input.now ?? Date.now();
@@ -613,20 +615,20 @@ export function openTameStore(db: DatabaseSync, options: TameOptions, trustedNam
 
       if (input.dryRun === true) {
         if (checkReceiptStmt.get(ns, eventReceiptKey, TAME_POLICY_VERSION)) {
-          return { results: [], duplicateReceipt: true, deferred: false, evictedCount: 0 };
+          return { status: 'duplicate', committed: false, results: [], duplicateReceipt: true, deferred: false, evictedCount: 0 };
         }
         const results = input.candidates.map((c) =>
           this.ingestCandidate(c, { now, dryRun: true, disableNearDedup: input.disableNearDedup }),
         );
         const deferred = results.some((r) => r.decision.action === 'DEFER_BUDGET');
-        return { results, duplicateReceipt: false, deferred, evictedCount: 0 };
+        return { status: deferred ? 'deferred' : 'committed', committed: false, results, duplicateReceipt: false, deferred, evictedCount: 0 };
       }
 
       db.exec('BEGIN IMMEDIATE');
       try {
         if (checkReceiptStmt.get(ns, eventReceiptKey, TAME_POLICY_VERSION)) {
           db.exec('COMMIT');
-          return { results: [], duplicateReceipt: true, deferred: false, evictedCount: 0 };
+          return { status: 'duplicate', committed: false, results: [], duplicateReceipt: true, deferred: false, evictedCount: 0 };
         }
         const results: TameIngestResult[] = [];
         let totalEvicted = 0;
@@ -634,7 +636,7 @@ export function openTameStore(db: DatabaseSync, options: TameOptions, trustedNam
           const r = applyCandidateInTx(cand, ns, { now, disableNearDedup: input.disableNearDedup }, now);
           if (r.decision.action === 'DEFER_BUDGET') {
             db.exec('ROLLBACK');
-            return { results: [...results, r], duplicateReceipt: false, deferred: true, evictedCount: 0 };
+            return { status: 'deferred', committed: false, results: [...results, r], duplicateReceipt: false, deferred: true, evictedCount: 0 };
           }
           results.push(r);
           totalEvicted += r.evictedCount;
@@ -647,7 +649,7 @@ export function openTameStore(db: DatabaseSync, options: TameOptions, trustedNam
           runMaintenanceInternal(ns, now);
         }
         db.exec('COMMIT');
-        return { results, duplicateReceipt: false, deferred: false, evictedCount: totalEvicted };
+        return { status: 'committed', committed: true, results, duplicateReceipt: false, deferred: false, evictedCount: totalEvicted };
       } catch (err) {
         try { db.exec('ROLLBACK'); } catch {}
         throw err;
@@ -803,6 +805,27 @@ export function openTameStore(db: DatabaseSync, options: TameOptions, trustedNam
       try {
         deleteSessionAndTaskScopedStmt.run(namespace, sessionID, `task:${sessionID}`);
         // Mark session evidence unavailable (preserving source_identity for future hardDeleteRecord tombstones!).
+        markSessionEvidenceUnavailableStmt.run(namespace, sessionID);
+        markOrphanedSourceUnavailableStmt.run(namespace, sessionID, namespace, sessionID);
+        deleteSessionCandidatesStmt.run(namespace, sessionID);
+        deleteSessionCursorStmt.run(namespace, sessionID);
+        db.exec('COMMIT');
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    },
+
+    /**
+     * K02: Atomic cross-namespace session move-out lifecycle.
+     * Removes session/task-scoped records from the old namespace WITHOUT inserting privacy tombstones,
+     * marks moved-session evidence unavailable, re-evaluates multi-evidence project records, and clears volatile cursor/candidates.
+     */
+    onSessionMovedOut(namespace: string, sessionID: string): void {
+      if (closed) return;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        deleteSessionAndTaskScopedStmt.run(namespace, sessionID, `task:${sessionID}`);
         markSessionEvidenceUnavailableStmt.run(namespace, sessionID);
         markOrphanedSourceUnavailableStmt.run(namespace, sessionID, namespace, sessionID);
         deleteSessionCandidatesStmt.run(namespace, sessionID);

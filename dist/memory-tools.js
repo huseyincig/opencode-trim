@@ -207,13 +207,19 @@ export function buildHistorySearchToolSpec(deps) {
                     const detail = expandMemoryRecord(tameStore, tameNamespace, input.id.trim(), Date.now(), {
                         callerSessionID: callerSid ?? undefined,
                         includeHistorical: input.includeHistorical === true,
+                        tokenBudget: tameOpts?.recallEstimatedTokenBudget,
                     });
                     if (!detail) {
                         return { content: `Memory record ${input.id.trim()} not found in this project scope.`, output: { results: [], detail: null } };
                     }
                     return {
                         content: formatExpandedDetail(detail),
-                        output: { results: [], detail: detail.record, untrustedDataNotice: detail.untrustedDataNotice },
+                        output: {
+                            results: [],
+                            detail: detail.record,
+                            ...(detail.truncated ? { truncated: true } : {}),
+                            untrustedDataNotice: detail.untrustedDataNotice,
+                        },
                     };
                 }
                 catch {
@@ -336,8 +342,13 @@ export function buildHistorySearchToolSpec(deps) {
                     const textParts = [formatHistoryRows(results)];
                     if (rec.results.length > 0)
                         textParts.push('', formatTameRecall(rec));
+                    let combinedContent = textParts.join('\n');
+                    const maxCombinedChars = Math.max(8000, tameOpts.recallEstimatedTokenBudget * 4 + 4096);
+                    if (combinedContent.length > maxCombinedChars) {
+                        combinedContent = `${combinedContent.slice(0, maxCombinedChars - 48)}\n... [combined source="all" output truncated]`;
+                    }
                     return {
-                        content: textParts.join('\n'),
+                        content: combinedContent,
                         output: { results, memory: [...rec.results], untrustedDataNotice: rec.untrustedDataNotice },
                     };
                 }

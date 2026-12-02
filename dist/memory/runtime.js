@@ -15,6 +15,10 @@ const TAME_LIFECYCLE_EVENTS = new Set([
     'session.permissions',
 ]);
 const SESSION_INFO_TTL_MS = 30_000;
+const MAX_RETRY_ITEMS = 16;
+const MAX_RETRY_BYTES = 32_768;
+const RETRY_TTL_MS = 10 * 60_000;
+const MAX_RETRY_ATTEMPTS = 5;
 export function createTameRuntime(deps) {
     const { ctx, project, localDir, tameOpts, tameNamespace, sharedDb, hasAgentPolicy, isAgentAllowed, onSessionPurged, regs, isDisposed } = deps;
     let tameCapture = null;
@@ -25,14 +29,137 @@ export function createTameRuntime(deps) {
     let gapUnknown = false;
     let budgetBlocked = false;
     let lastErrorCode = null;
-    const tameCounters = { accepted: 0, rejected: 0, linked: 0, observedCandidates: 0 };
+    const tameCounters = { accepted: 0, rejected: 0, linked: 0, deferred: 0, retryDropped: 0, observedCandidates: 0 };
     const observeSeen = new Set();
     const openProposals = new Map();
     const sessionInfoCache = new Map();
     const sessionEpochs = new Map();
+    const retryQueue = [];
+    let retryQueueBytes = 0;
+    const purgeSessionRetries = (sid) => {
+        for (let i = retryQueue.length - 1; i >= 0; i--) {
+            if (retryQueue[i].sessionID === sid) {
+                retryQueueBytes = Math.max(0, retryQueueBytes - retryQueue[i].bytes);
+                retryQueue.splice(i, 1);
+            }
+        }
+        if (retryQueue.length === 0)
+            budgetBlocked = false;
+    };
+    const enqueueDeferredRetry = (entry, now) => {
+        if (retryQueue.some((r) => r.eventKey === entry.eventKey))
+            return;
+        const bytes = entry.candidates.reduce((sum, c) => sum + Buffer.byteLength(c.text, 'utf8') + 192, 128);
+        if (bytes > MAX_RETRY_BYTES) {
+            tameCounters.retryDropped += 1;
+            gapUnknown = true;
+            lastErrorCode = 'RETRY_DROPPED';
+            return;
+        }
+        while ((retryQueue.length >= MAX_RETRY_ITEMS || retryQueueBytes + bytes > MAX_RETRY_BYTES) && retryQueue.length > 0) {
+            const evicted = retryQueue.shift();
+            retryQueueBytes = Math.max(0, retryQueueBytes - evicted.bytes);
+            tameCounters.retryDropped += 1;
+            gapUnknown = true;
+            lastErrorCode = 'RETRY_DROPPED';
+        }
+        retryQueue.push({
+            ...entry,
+            bytes,
+            enqueuedAt: now,
+            attempts: 1,
+            nextRetryAt: now + 1000,
+        });
+        retryQueueBytes += bytes;
+    };
+    const applyCommittedCounts = (results) => {
+        for (const res of results) {
+            if (res.duplicateReceipt)
+                continue;
+            if (res.decision.action === 'ACCEPT_ACTIVE' || res.decision.action === 'SUPERSEDE_TYPED')
+                tameCounters.accepted += 1;
+            else if (res.decision.action === 'LINK_DUPLICATE')
+                tameCounters.linked += 1;
+            else if (res.decision.action === 'REJECT')
+                tameCounters.rejected += 1;
+        }
+    };
+    const flushRetriesInternal = (now = Date.now(), forceDue = false) => {
+        if (!tameStore || retryQueue.length === 0) {
+            if (retryQueue.length === 0)
+                budgetBlocked = false;
+            return;
+        }
+        let i = 0;
+        while (i < retryQueue.length) {
+            const item = retryQueue[i];
+            // Discard retries invalidated by session delete/move/revert (never resurrect!).
+            if ((sessionEpochs.get(item.sessionID) ?? 0) !== item.epoch) {
+                retryQueueBytes = Math.max(0, retryQueueBytes - item.bytes);
+                retryQueue.splice(i, 1);
+                continue;
+            }
+            if (now - item.enqueuedAt > RETRY_TTL_MS || item.attempts >= MAX_RETRY_ATTEMPTS) {
+                retryQueueBytes = Math.max(0, retryQueueBytes - item.bytes);
+                retryQueue.splice(i, 1);
+                tameCounters.retryDropped += 1;
+                gapUnknown = true;
+                lastErrorCode = 'RETRY_EXPIRED';
+                continue;
+            }
+            if (!forceDue && now < item.nextRetryAt) {
+                i += 1;
+                continue;
+            }
+            try {
+                const res = tameStore.ingestEnvelope({
+                    namespace: tameNamespace,
+                    sessionID: item.sessionID,
+                    eventKey: item.eventKey,
+                    eventID: item.eventID,
+                    sequence: item.sequence,
+                    candidates: item.candidates,
+                    now,
+                    dryRun: false,
+                });
+                if (res.committed) {
+                    applyCommittedCounts(res.results);
+                    retryQueueBytes = Math.max(0, retryQueueBytes - item.bytes);
+                    retryQueue.splice(i, 1);
+                    continue;
+                }
+                if (res.duplicateReceipt) {
+                    retryQueueBytes = Math.max(0, retryQueueBytes - item.bytes);
+                    retryQueue.splice(i, 1);
+                    continue;
+                }
+                if (res.deferred) {
+                    item.attempts += 1;
+                    item.nextRetryAt = now + Math.min(60_000, 1000 * (2 ** Math.min(6, item.attempts - 1)));
+                    budgetBlocked = true;
+                    lastErrorCode = 'ACTIVE_BUDGET_EXHAUSTED';
+                    i += 1;
+                    continue;
+                }
+                retryQueueBytes = Math.max(0, retryQueueBytes - item.bytes);
+                retryQueue.splice(i, 1);
+            }
+            catch {
+                tameDbError = true;
+                lastErrorCode = 'RETRY_TX_FAILED';
+                i += 1;
+            }
+        }
+        if (retryQueue.length === 0) {
+            budgetBlocked = false;
+            if (lastErrorCode === 'ACTIVE_BUDGET_EXHAUSTED')
+                lastErrorCode = null;
+        }
+    };
     const bumpSessionEpoch = (sid) => {
         const next = (sessionEpochs.get(sid) ?? 0) + 1;
         cacheSet(sessionEpochs, sid, next, 512);
+        purgeSessionRetries(sid);
         return next;
     };
     // T19: observe mode is strictly side-effect-free / counters-only (ZERO TAME DDL, ZERO DB reads/writes/maintenance).
@@ -240,6 +367,7 @@ export function createTameRuntime(deps) {
                         return;
                     }
                     const eventKey = envelope.eventID ?? `${envelope.sessionID}:${envelope.kind}:${envelope.messageID ?? ''}:${envelope.ordinal ?? envelope.callID ?? 0}`;
+                    const nowMs = Date.now();
                     try {
                         const envRes = tameStore.ingestEnvelope({
                             namespace: tameNamespace,
@@ -248,21 +376,32 @@ export function createTameRuntime(deps) {
                             eventID: envelope.eventID,
                             sequence: envelope.sequence,
                             candidates: resolvedCands,
+                            now: nowMs,
                             dryRun: false,
                         });
-                        if (envRes.deferred) {
+                        if (envRes.committed) {
+                            // If a newer event committed while an earlier deferred envelope for the same session is pending, flag gapUnknown honestly.
+                            if (retryQueue.some((r) => r.sessionID === envelope.sessionID)) {
+                                gapUnknown = true;
+                            }
+                            applyCommittedCounts(envRes.results);
+                            if (retryQueue.length > 0 && envRes.evictedCount > 0) {
+                                flushRetriesInternal(nowMs, false);
+                            }
+                        }
+                        else if (envRes.deferred) {
+                            // K04: Transaction rolled back -> NEVER count rolled-back decisions as accepted/linked!
+                            tameCounters.deferred += 1;
                             budgetBlocked = true;
                             lastErrorCode = 'ACTIVE_BUDGET_EXHAUSTED';
-                        }
-                        for (const res of envRes.results) {
-                            if (!res.duplicateReceipt) {
-                                if (res.decision.action === 'ACCEPT_ACTIVE' || res.decision.action === 'SUPERSEDE_TYPED')
-                                    tameCounters.accepted += 1;
-                                else if (res.decision.action === 'LINK_DUPLICATE')
-                                    tameCounters.linked += 1;
-                                else if (res.decision.action === 'REJECT')
-                                    tameCounters.rejected += 1;
-                            }
+                            enqueueDeferredRetry({
+                                eventKey,
+                                eventID: envelope.eventID,
+                                sequence: envelope.sequence,
+                                sessionID: envelope.sessionID,
+                                epoch: startEpoch,
+                                candidates: resolvedCands,
+                            }, nowMs);
                         }
                     }
                     catch {
@@ -273,7 +412,6 @@ export function createTameRuntime(deps) {
                 onLifecycle: async (ev) => {
                     openProposals.delete(ev.sessionID);
                     if (ev.type === 'session.deleted' ||
-                        ev.type === 'session.moved' ||
                         ev.type === 'session.revert.committed') {
                         bumpSessionEpoch(ev.sessionID);
                     }
@@ -283,11 +421,39 @@ export function createTameRuntime(deps) {
                         ev.type === 'session.permissions') {
                         sessionInfoCache.delete(ev.sessionID);
                     }
+                    if (ev.type === 'session.moved') {
+                        const srcDir = canonDir(ev.movedFromDirectory);
+                        const dstDir = canonDir(ev.movedToDirectory);
+                        if (srcDir === localDir && dstDir === localDir) {
+                            // Same-namespace move: volatile caches cleared above, durable records stay intact.
+                            return;
+                        }
+                        bumpSessionEpoch(ev.sessionID);
+                        if (srcDir === localDir && dstDir && dstDir !== localDir) {
+                            tameCapture?.markSessionMovedOut(ev.sessionID, ev.sourceTime ?? ev.observedAt, ev.sequence);
+                            if (tameStore) {
+                                try {
+                                    tameStore.onSessionMovedOut(tameNamespace, ev.sessionID);
+                                    flushRetriesInternal(ev.observedAt, false);
+                                }
+                                catch {
+                                    tameDbError = true;
+                                    lastErrorCode = 'MOVE_FAILED';
+                                }
+                            }
+                        }
+                        else if (dstDir === localDir && srcDir && srcDir !== localDir) {
+                            // Incoming move into this namespace: never copy old namespace memory; lift any prior local move-out fence.
+                            tameCapture?.clearSessionMovedOut(ev.sessionID);
+                        }
+                        return;
+                    }
                     if (!tameStore)
                         return;
                     if (ev.type === 'session.deleted') {
                         try {
                             tameStore.onSessionDeleted(tameNamespace, ev.sessionID);
+                            flushRetriesInternal(ev.observedAt, false);
                         }
                         catch {
                             tameDbError = true;
@@ -297,6 +463,7 @@ export function createTameRuntime(deps) {
                     else if (ev.type === 'session.revert.committed') {
                         try {
                             tameStore.onSessionReverted(tameNamespace, ev.sessionID, ev.revertTo, ev.observedAt);
+                            flushRetriesInternal(ev.observedAt, false);
                         }
                         catch {
                             tameDbError = true;
@@ -433,6 +600,9 @@ export function createTameRuntime(deps) {
                 }
             }
         },
+        flushRetries(now = Date.now()) {
+            flushRetriesInternal(now, false);
+        },
         getStats() {
             if (!tameOpts) {
                 return {
@@ -453,7 +623,7 @@ export function createTameRuntime(deps) {
                 } })()
                 : null;
             const capStats = tameCapture?.stats() ?? { droppedCount: 0, gapCount: 0 };
-            const isDegraded = (!isObserve && (tameDbError || !tameStore || budgetBlocked)) ||
+            const isDegraded = (!isObserve && (tameDbError || !tameStore || budgetBlocked || retryQueue.length > 0)) ||
                 !promptHookRegistered ||
                 !streamConnected ||
                 gapUnknown ||
@@ -467,6 +637,9 @@ export function createTameRuntime(deps) {
                 accepted: tameCounters.accepted,
                 rejected: tameCounters.rejected,
                 linked: tameCounters.linked,
+                deferred: tameCounters.deferred,
+                retryPending: retryQueue.length,
+                retryDropped: tameCounters.retryDropped,
                 conflicts: dbStats?.conflicts ?? 0,
                 sourceUnavailable: dbStats?.sourceUnavailable ?? 0,
                 queueDropped: capStats.droppedCount,
@@ -491,6 +664,12 @@ export function createTameRuntime(deps) {
                 }
                 catch { }
                 tameCapture = null;
+            }
+            if (retryQueue.length > 0) {
+                tameCounters.retryDropped += retryQueue.length;
+                retryQueue.length = 0;
+                retryQueueBytes = 0;
+                gapUnknown = true;
             }
             openProposals.clear();
             sessionInfoCache.clear();

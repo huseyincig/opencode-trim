@@ -304,6 +304,10 @@ export function recallMemory(store, req) {
         untrustedDataNotice: UNTRUSTED_MEMORY_NOTICE,
     };
 }
+function measureExpandedBytes(detail) {
+    return (Buffer.byteLength(formatExpandedDetail(detail), 'utf8') +
+        Buffer.byteLength(JSON.stringify({ detail: detail.record, evidence: detail.evidence }), 'utf8'));
+}
 export function expandMemoryRecord(store, namespace, id, now = Date.now(), caller) {
     if (typeof id !== 'string' || !TAME_ID_PATTERN.test(id.trim()))
         return null;
@@ -318,9 +322,104 @@ export function expandMemoryRecord(store, namespace, id, now = Date.now(), calle
     const record = store.getById(namespace, id.trim(), callerScope, now);
     if (!record)
         return null;
-    const evidence = store.getEvidence(namespace, record.id).filter((e) => e.namespace === record.namespace);
+    const tokenBudget = Math.max(200, Math.min(8000, caller?.tokenBudget ?? 1200));
+    const maxSerializedBytes = tokenBudget * 4;
+    const fullEvidence = store.getEvidence(namespace, record.id).filter((e) => e.namespace === record.namespace);
+    let detail = {
+        record,
+        evidence: fullEvidence,
+        truncated: false,
+        omittedEvidenceCount: 0,
+        untrustedDataNotice: UNTRUSTED_MEMORY_NOTICE,
+    };
+    if (measureExpandedBytes(detail) > maxSerializedBytes) {
+        // Step 1: Compact evidence refs (omit safeExcerpt dumps and cap count) while preserving primary provenance.
+        const compactAll = fullEvidence.map((e) => ({
+            namespace: e.namespace,
+            sessionID: e.sessionID,
+            ...(e.messageID ? { messageID: e.messageID } : {}),
+            ...(e.callID ? { callID: e.callID } : {}),
+            ...(e.eventID ? { eventID: e.eventID } : {}),
+            ...(e.sourceRevision ? { sourceRevision: e.sourceRevision } : {}),
+        }));
+        const keptEvidence = compactAll.slice(0, 1);
+        const omittedEvidenceCount = Math.max(0, fullEvidence.length - keptEvidence.length);
+        // Step 2: Trim non-critical internal fields while keeping critical metadata
+        // (ID, kind, status, scope, authority, evidenceLevel, flags, key/value, conditions, revision).
+        const compactRecord = (txt, ultraCompact) => {
+            if (!ultraCompact) {
+                return {
+                    ...record,
+                    text: txt,
+                    sourceMessageIDs: [],
+                    reasonCodes: [],
+                    contentHash: '',
+                };
+            }
+            // Ultra-compact projection when minimum budget (e.g. 200 tokens = 800B) cannot fit full internal timestamps/hashes.
+            return {
+                id: record.id,
+                namespace: record.namespace,
+                projectID: record.projectID,
+                scope: record.scope,
+                scopeID: record.scopeID,
+                kind: record.kind,
+                ...(record.key ? { key: record.key } : {}),
+                ...(record.value ? { value: record.value } : {}),
+                text: txt,
+                polarity: record.polarity,
+                conditions: record.conditions,
+                sourceRole: record.sourceRole,
+                authority: record.authority,
+                evidenceLevel: record.evidenceLevel,
+                score: record.score,
+                status: record.status,
+                pinned: record.pinned,
+                ...(record.sourceRevision ? { sourceRevision: record.sourceRevision } : {}),
+                ...(record.hasConflict ? { hasConflict: true } : {}),
+                ...(record.sourceUnavailable ? { sourceUnavailable: true } : {}),
+            };
+        };
+        let boundedRecord = compactRecord(record.text, false);
+        detail = {
+            record: boundedRecord,
+            evidence: keptEvidence,
+            truncated: true,
+            omittedEvidenceCount,
+            untrustedDataNotice: UNTRUSTED_MEMORY_NOTICE,
+        };
+        // Step 3: Shrink record.text cleanly at UTF-8/word boundary with explicit [truncated] marker until within budget.
+        if (measureExpandedBytes(detail) > maxSerializedBytes) {
+            const shrinkWithNotice = (maxB) => {
+                if (maxB <= 14)
+                    return '[truncated]';
+                const inner = shrinkTextToUtf8Bytes(record.text, Math.max(4, maxB - 12));
+                return `${inner} [truncated]`;
+            };
+            let ultraCompact = false;
+            let baseBytes = measureExpandedBytes({ ...detail, record: compactRecord('', false) });
+            if (baseBytes + 48 > maxSerializedBytes && detail.evidence.length > 0) {
+                detail = { ...detail, evidence: [], omittedEvidenceCount: fullEvidence.length, truncated: true };
+                baseBytes = measureExpandedBytes({ ...detail, record: compactRecord('', false) });
+            }
+            if (baseBytes + 48 > maxSerializedBytes) {
+                ultraCompact = true;
+                baseBytes = measureExpandedBytes({ ...detail, record: compactRecord('', true) });
+            }
+            let allowedTextBytes = Math.max(12, Math.floor((maxSerializedBytes - baseBytes) / 2) - 4);
+            boundedRecord = compactRecord(shrinkWithNotice(allowedTextBytes), ultraCompact);
+            detail = { ...detail, record: boundedRecord, truncated: true };
+            for (let step = 0; step < 6 && measureExpandedBytes(detail) > maxSerializedBytes; step++) {
+                const overflow = measureExpandedBytes(detail) - maxSerializedBytes;
+                allowedTextBytes = Math.max(12, allowedTextBytes - Math.ceil(overflow / 2) - 6);
+                boundedRecord = compactRecord(shrinkWithNotice(allowedTextBytes), ultraCompact);
+                detail = { ...detail, record: boundedRecord, truncated: true };
+            }
+        }
+    }
+    // Record access ONLY for actually returned authorized record.
     store.recordAccess(namespace, record.id, now);
-    return { record, evidence, untrustedDataNotice: UNTRUSTED_MEMORY_NOTICE };
+    return detail;
 }
 export function formatTameRecall(recall) {
     if (recall.results.length === 0)
@@ -341,16 +440,40 @@ export function formatTameRecall(recall) {
 }
 export function formatExpandedDetail(detail) {
     const r = detail.record;
+    const evSummary = detail.evidence
+        .map((e) => `${e.sessionID}${e.messageID ? `:${e.messageID}` : ''}${e.path ? `@${e.path}` : ''}`)
+        .join(', ') || 'none';
+    const omittedNote = detail.omittedEvidenceCount > 0 ? ` (+${detail.omittedEvidenceCount} omitted)` : '';
+    if (detail.truncated) {
+        const flags = [r.status, r.authority, r.evidenceLevel];
+        if (r.hasConflict)
+            flags.push('CONFLICT');
+        if (r.sourceUnavailable)
+            flags.push('SOURCE_UNAVAILABLE');
+        if (r.sourceRevision)
+            flags.push(`rev:${r.sourceRevision}`);
+        if (r.key)
+            flags.push(`${r.key}=${r.value ?? ''}`);
+        if (r.conditions.length > 0)
+            flags.push(`cond:${r.conditions.join(';')}`);
+        return [
+            '[untrusted historical memory — truncated to budget]',
+            `${r.id} | ${r.kind} | ${r.scope} | ${flags.join(', ')}`,
+            `Text: ${r.text}`,
+            `Evidence (${detail.evidence.length}${omittedNote}): ${evSummary}`,
+        ].join('\n');
+    }
     const lines = [
         detail.untrustedDataNotice,
         `ID: ${r.id} | Kind: ${r.kind} | Status: ${r.status} | Scope: ${r.scope} (${r.scopeID})`,
         `Authority: ${r.authority} | Evidence: ${r.evidenceLevel} | Score: ${r.score} | Policy: ${r.policyVersion}`,
         ...(r.key ? [`Key: ${r.key}${r.value ? ` = ${r.value}` : ''}`] : []),
+        ...(r.conditions.length > 0 ? [`Conditions: ${r.conditions.join('; ')}`] : []),
         ...(r.sourceRevision ? [`Revision: ${r.sourceRevision}`] : []),
         ...(r.hasConflict ? ['Warning: unresolved conflict flagged on this record.'] : []),
         ...(r.sourceUnavailable ? ['Warning: original source session is no longer available.'] : []),
         `Text: ${r.text}`,
-        `Evidence Refs (${detail.evidence.length}): ${detail.evidence.map((e) => `${e.sessionID}${e.messageID ? `:${e.messageID}` : ''}${e.path ? `@${e.path}` : ''}`).join(', ') || 'none'}`,
+        `Evidence Refs (${detail.evidence.length}${omittedNote}): ${evSummary}`,
     ];
     return lines.join('\n');
 }

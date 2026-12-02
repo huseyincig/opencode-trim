@@ -37,8 +37,11 @@ export interface TameLifecycleEvent {
   readonly sessionID: string;
   readonly parentID?: string;
   readonly revertTo?: string;
+  readonly movedFromDirectory?: string;
   readonly movedToDirectory?: string;
   readonly agent?: string;
+  readonly sourceTime?: number;
+  readonly sequence?: string;
   readonly observedAt: number;
 }
 
@@ -79,6 +82,9 @@ const MAX_STAGED_PROMPTS = 128;
 const MAX_STAGED_TOOLS = 256;
 const MAX_SEEN_EVENT_IDS = 1024;
 const MAX_ENVELOPE_TEXT = 65_536;
+const MAX_PENDING_STEP_BUCKETS = 32;
+const MAX_PENDING_STEP_BYTES = 131_072;
+const PENDING_STEP_TTL_MS = 120_000;
 const SYNTHETIC_SOURCES = new Set(['subagent', 'automation', 'system', 'compaction', 'plugin']);
 
 function obj(v: unknown): v is Record<string, any> {
@@ -180,6 +186,14 @@ export function createTameCapture(opts: TameCaptureOptions) {
   // Bind step.ended snapshots strictly to `${sessionID}:${assistantMessageID}` so stale snapshots never bleed across steps.
   const revisionByMessage = new Map<string, string>();
   const lastSeqBySession = new Map<string, number>();
+  // K02: Fence moved-out sessions so late pre-move events cannot resurrect deleted session records.
+  const movedOutFence = new Map<string, { movedAt: number; movedSeq?: bigint }>();
+  // K03: Bounded execution & step correlation so tool.success -> step.ended attaches the matching snapshot
+  // and aborted assistant-text from failed/interrupted executions is discarded while completed tool evidence survives.
+  const activeExecution = new Set<string>();
+  const pendingStepEnvelopes = new Map<string, { sessionID: string; envelopes: CaptureEnvelope[]; bytes: number; stagedAt: number }>();
+  const pendingExecAssistant = new Map<string, { envelopes: CaptureEnvelope[]; bytes: number; stagedAt: number }>();
+  let pendingStageBytes = 0;
   const queue: QueueItem[] = [];
   let queueBytes = 0;
   let droppedCount = 0;
@@ -216,7 +230,85 @@ export function createTameCapture(opts: TameCaptureOptions) {
     return String(seq);
   };
 
+  const attachSnapshot = (env: CaptureEnvelope, snapshot: string | undefined): CaptureEnvelope => {
+    if (!snapshot) return env;
+    return {
+      ...env,
+      sourceRevision: snapshot,
+      evidenceRefs: env.evidenceRefs.map((r) => ({ ...r, sourceRevision: snapshot })),
+    };
+  };
+
+  const clearSessionStagedSteps = (sid: string, mode: 'discard-all' | 'flush-all' | 'flush-tools-only'): void => {
+    for (const [k, bucket] of [...pendingStepEnvelopes.entries()]) {
+      if (bucket.sessionID !== sid) continue;
+      pendingStepEnvelopes.delete(k);
+      pendingStageBytes = Math.max(0, pendingStageBytes - bucket.bytes);
+      if (mode === 'discard-all') continue;
+      const snap = revisionByMessage.get(k);
+      for (const env of bucket.envelopes) {
+        if (mode === 'flush-tools-only' && env.kind !== 'tool-evidence') continue;
+        enqueue(attachSnapshot(env, snap), env.kind === 'tool-evidence' ? 1 : 2);
+      }
+    }
+    const execBucket = pendingExecAssistant.get(sid);
+    if (execBucket) {
+      pendingExecAssistant.delete(sid);
+      pendingStageBytes = Math.max(0, pendingStageBytes - execBucket.bytes);
+      if (mode === 'flush-all') {
+        for (const env of execBucket.envelopes) {
+          enqueue(env, 2);
+        }
+      }
+    }
+  };
+
+  const stageStepEnvelope = (stepKey: string, sid: string, env: CaptureEnvelope, now: number): void => {
+    const bytes = Buffer.byteLength(env.content ?? '', 'utf8') + 256;
+    // Prune expired buckets first
+    for (const [k, b] of [...pendingStepEnvelopes.entries()]) {
+      if (now - b.stagedAt > PENDING_STEP_TTL_MS) {
+        pendingStepEnvelopes.delete(k);
+        pendingStageBytes = Math.max(0, pendingStageBytes - b.bytes);
+        for (const item of b.envelopes) {
+          if (item.kind === 'tool-evidence') enqueue(item, 1);
+        }
+      }
+    }
+    while ((pendingStepEnvelopes.size >= MAX_PENDING_STEP_BUCKETS || pendingStageBytes + bytes > MAX_PENDING_STEP_BYTES) && pendingStepEnvelopes.size > 0) {
+      const oldestKey = pendingStepEnvelopes.keys().next().value as string;
+      const oldest = pendingStepEnvelopes.get(oldestKey)!;
+      pendingStepEnvelopes.delete(oldestKey);
+      pendingStageBytes = Math.max(0, pendingStageBytes - oldest.bytes);
+      for (const item of oldest.envelopes) {
+        if (item.kind === 'tool-evidence') enqueue(item, 1);
+      }
+    }
+    const cur = pendingStepEnvelopes.get(stepKey) ?? { sessionID: sid, envelopes: [], bytes: 0, stagedAt: now };
+    cur.envelopes.push(env);
+    cur.bytes += bytes;
+    pendingStepEnvelopes.delete(stepKey);
+    pendingStepEnvelopes.set(stepKey, cur);
+    pendingStageBytes += bytes;
+  };
+
+  const stageExecAssistant = (sid: string, env: CaptureEnvelope, now: number): void => {
+    const bytes = Buffer.byteLength(env.content ?? '', 'utf8') + 256;
+    if (pendingStageBytes + bytes > MAX_PENDING_STEP_BYTES) {
+      droppedCount += 1;
+      return;
+    }
+    const cur = pendingExecAssistant.get(sid) ?? { envelopes: [], bytes: 0, stagedAt: now };
+    cur.envelopes.push(env);
+    cur.bytes += bytes;
+    pendingExecAssistant.delete(sid);
+    pendingExecAssistant.set(sid, cur);
+    pendingStageBytes += bytes;
+  };
+
   const purgeSessionState = (sid: string): void => {
+    activeExecution.delete(sid);
+    clearSessionStagedSteps(sid, 'discard-all');
     for (const k of revisionByMessage.keys()) {
       if (k.startsWith(`${sid}:`)) revisionByMessage.delete(k);
     }
@@ -368,9 +460,21 @@ export function createTameCapture(opts: TameCaptureOptions) {
         type === 'session.permissions'
       ) {
         if (eventID && !rememberEventId(eventID)) return;
-        if (type === 'session.deleted' || type === 'session.moved') {
+        const movedFromDirectory = typeof e.location?.directory === 'string' ? e.location.directory : undefined;
+        const movedToDirectory = typeof p.location?.directory === 'string' ? p.location.directory : undefined;
+        const isSameDirMove =
+          type === 'session.moved' &&
+          Boolean(movedFromDirectory && movedToDirectory && movedFromDirectory === movedToDirectory);
+        const seqVal = typeof e?.durable?.seq === 'number' && Number.isSafeInteger(e.durable.seq) && e.durable.seq >= 0
+          ? String(e.durable.seq)
+          : undefined;
+        if (type === 'session.deleted' || (type === 'session.moved' && !isSameDirMove)) {
           purgeSessionState(sid);
           if (drainPromise) await drainPromise;
+        } else if (type === 'session.execution.failed' || type === 'session.execution.interrupted') {
+          // K03: Discard uncompleted assistant claims from aborted execution, while flushing genuinely completed tool evidence!
+          activeExecution.delete(sid);
+          clearSessionStagedSteps(sid, 'flush-tools-only');
         }
         if (opts.onLifecycle) {
           await opts.onLifecycle({
@@ -378,15 +482,39 @@ export function createTameCapture(opts: TameCaptureOptions) {
             sessionID: sid,
             ...(typeof p.parentID === 'string' ? { parentID: p.parentID } : {}),
             ...(typeof p.to === 'string' ? { revertTo: p.to } : {}),
-            ...(typeof p.location?.directory === 'string' ? { movedToDirectory: p.location.directory } : {}),
+            ...(movedFromDirectory ? { movedFromDirectory } : {}),
+            ...(movedToDirectory ? { movedToDirectory } : {}),
             ...(typeof p.agent === 'string' ? { agent: p.agent } : {}),
+            ...(sourceTime !== undefined ? { sourceTime } : {}),
+            ...(seqVal !== undefined ? { sequence: seqVal } : {}),
             observedAt,
           });
         }
         return;
       }
-      if (type === 'session.execution.started' || type === 'session.execution.succeeded') {
+      if (type === 'session.execution.started') {
+        // Flush any orphaned prior-execution tool evidence before tracking the new execution.
+        clearSessionStagedSteps(sid, 'flush-tools-only');
+        activeExecution.add(sid);
         return;
+      }
+      if (type === 'session.execution.succeeded') {
+        activeExecution.delete(sid);
+        clearSessionStagedSteps(sid, 'flush-all');
+        return;
+      }
+
+      // K02: Reject late pre-move events for sessions that have left this namespace.
+      const fence = movedOutFence.get(sid);
+      if (fence) {
+        const evSeq = typeof e?.durable?.seq === 'number' && Number.isSafeInteger(e.durable.seq) && e.durable.seq >= 0
+          ? BigInt(e.durable.seq)
+          : undefined;
+        const isOlderBySeq = fence.movedSeq !== undefined && evSeq !== undefined && evSeq <= fence.movedSeq;
+        const isOlderByTime = sourceTime !== undefined && sourceTime <= fence.movedAt;
+        if (isOlderBySeq || isOlderByTime || (evSeq === undefined && sourceTime === undefined)) {
+          return;
+        }
       }
 
       if (!(await isSessionAllowed(sid, e))) return;
@@ -398,11 +526,30 @@ export function createTameCapture(opts: TameCaptureOptions) {
 
       if (type === 'session.step.ended') {
         const stepMsgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : '';
-        if (stepMsgID && typeof p.snapshot === 'string' && p.snapshot) {
+        const snap = typeof p.snapshot === 'string' && p.snapshot ? p.snapshot : undefined;
+        if (stepMsgID) {
           const revKey = `${sid}:${stepMsgID}`;
-          revisionByMessage.delete(revKey);
-          if (revisionByMessage.size >= 256) revisionByMessage.delete(revisionByMessage.keys().next().value as string);
-          revisionByMessage.set(revKey, p.snapshot);
+          if (snap) {
+            revisionByMessage.delete(revKey);
+            if (revisionByMessage.size >= 256) revisionByMessage.delete(revisionByMessage.keys().next().value as string);
+            revisionByMessage.set(revKey, snap);
+          }
+          // K03: Correlate any staged envelopes from this exact (sessionID, assistantMessageID) with this step's snapshot.
+          const pending = pendingStepEnvelopes.get(revKey);
+          if (pending) {
+            pendingStepEnvelopes.delete(revKey);
+            pendingStageBytes = Math.max(0, pendingStageBytes - pending.bytes);
+            for (const env of pending.envelopes) {
+              const correlated = attachSnapshot(env, snap);
+              if (correlated.kind === 'tool-evidence') {
+                enqueue(correlated, 1);
+              } else if (activeExecution.has(sid)) {
+                stageExecAssistant(sid, correlated, observedAt);
+              } else {
+                enqueue(correlated, 2);
+              }
+            }
+          }
         }
         return;
       }
@@ -477,27 +624,31 @@ export function createTameCapture(opts: TameCaptureOptions) {
         if (typeof p.text !== 'string' || !p.text.trim()) return;
         const msgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : undefined;
         const ordinal = typeof p.ordinal === 'number' && Number.isInteger(p.ordinal) ? p.ordinal : 0;
-        const msgRev = msgID ? revisionByMessage.get(`${sid}:${msgID}`) : undefined;
-        enqueue(
-          {
-            namespace: opts.namespace,
-            projectID: opts.projectID,
-            sessionID: sid,
-            eventID,
-            sequence,
-            messageID: msgID,
-            ordinal,
-            kind: 'assistant-text',
-            role: 'assistant',
-            observedAt,
-            sourceTime,
-            content: p.text.slice(0, MAX_ENVELOPE_TEXT),
-            truncated: p.text.length > MAX_ENVELOPE_TEXT,
-            sourceRevision: msgRev,
-            evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, partOrdinal: ordinal, eventID }],
-          },
-          2,
-        );
+        const stepKey = msgID ? `${sid}:${msgID}` : undefined;
+        const msgRev = stepKey ? revisionByMessage.get(stepKey) : undefined;
+        const env: CaptureEnvelope = {
+          namespace: opts.namespace,
+          projectID: opts.projectID,
+          sessionID: sid,
+          eventID,
+          sequence,
+          messageID: msgID,
+          ordinal,
+          kind: 'assistant-text',
+          role: 'assistant',
+          observedAt,
+          sourceTime,
+          content: p.text.slice(0, MAX_ENVELOPE_TEXT),
+          truncated: p.text.length > MAX_ENVELOPE_TEXT,
+          sourceRevision: msgRev,
+          evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, partOrdinal: ordinal, eventID, ...(msgRev ? { sourceRevision: msgRev } : {}) }],
+        };
+        if (activeExecution.has(sid)) {
+          if (stepKey && !msgRev) stageStepEnvelope(stepKey, sid, env, observedAt);
+          else stageExecAssistant(sid, env, observedAt);
+        } else {
+          enqueue(env, 2);
+        }
         return;
       }
 
@@ -511,37 +662,53 @@ export function createTameCapture(opts: TameCaptureOptions) {
         const status: 'completed' | 'error' = type === 'session.tool.failed' ? 'error' : 'completed';
         const exitCode = toolMeta?.exitCode ?? (typeof p.metadata?.exitCode === 'number' ? p.metadata.exitCode : typeof p.metadata?.exit === 'number' ? p.metadata.exit : undefined);
         const executed = typeof p.executed === 'boolean' ? p.executed : undefined;
-        const msgRev = msgID ? revisionByMessage.get(`${sid}:${msgID}`) : undefined;
-        enqueue(
-          {
-            namespace: opts.namespace,
-            projectID: opts.projectID,
-            sessionID: sid,
-            eventID,
-            sequence,
-            messageID: msgID,
-            callID,
-            kind: 'tool-evidence',
-            role: 'tool',
-            toolName: toolMeta?.toolName,
-            command: toolMeta?.command,
-            exitCode,
-            executed,
-            outputTruncated: extractedTool.truncated,
-            toolStatus: status,
-            observedAt,
-            sourceTime,
-            content: extractedTool.text,
-            sourceRevision: msgRev,
-            evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, callID, eventID, ...(msgRev ? { sourceRevision: msgRev } : {}) }],
-          },
-          1,
-        );
+        const stepKey = msgID ? `${sid}:${msgID}` : undefined;
+        const msgRev = stepKey ? revisionByMessage.get(stepKey) : undefined;
+        const env: CaptureEnvelope = {
+          namespace: opts.namespace,
+          projectID: opts.projectID,
+          sessionID: sid,
+          eventID,
+          sequence,
+          messageID: msgID,
+          callID,
+          kind: 'tool-evidence',
+          role: 'tool',
+          toolName: toolMeta?.toolName,
+          command: toolMeta?.command,
+          exitCode,
+          executed,
+          outputTruncated: extractedTool.truncated,
+          toolStatus: status,
+          observedAt,
+          sourceTime,
+          content: extractedTool.text,
+          sourceRevision: msgRev,
+          evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, callID, eventID, ...(msgRev ? { sourceRevision: msgRev } : {}) }],
+        };
+        if (activeExecution.has(sid) && stepKey && !msgRev) {
+          stageStepEnvelope(stepKey, sid, env, observedAt);
+        } else {
+          enqueue(env, 1);
+        }
       }
     },
 
     async flush(): Promise<void> {
       if (drainPromise) await drainPromise;
+    },
+
+    markSessionMovedOut(sessionID: string, movedAt: number, sequence?: string): void {
+      if (!sessionID) return;
+      const movedSeq = sequence && /^\d+$/.test(sequence) ? BigInt(sequence) : undefined;
+      movedOutFence.delete(sessionID);
+      if (movedOutFence.size >= 256) movedOutFence.delete(movedOutFence.keys().next().value as string);
+      movedOutFence.set(sessionID, { movedAt, movedSeq });
+      purgeSessionState(sessionID);
+    },
+
+    clearSessionMovedOut(sessionID: string): void {
+      movedOutFence.delete(sessionID);
     },
 
     dispose(): void {
@@ -553,6 +720,11 @@ export function createTameCapture(opts: TameCaptureOptions) {
       seenEventIds.clear();
       revisionByMessage.clear();
       lastSeqBySession.clear();
+      movedOutFence.clear();
+      activeExecution.clear();
+      pendingStepEnvelopes.clear();
+      pendingExecAssistant.clear();
+      pendingStageBytes = 0;
     },
 
     stats(): { queued: number; queueBytes: number; droppedCount: number; gapCount: number } {

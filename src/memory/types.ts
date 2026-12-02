@@ -3,7 +3,7 @@
  */
 
 export const TAME_POLICY_VERSION = 'tame-v1';
-export const TAME_SCHEMA_VERSION = 2;
+export const TAME_SCHEMA_VERSION = 3;
 
 export type MemoryKind =
   | 'CONSTRAINT'
@@ -259,6 +259,9 @@ export interface TameStatsSnapshot {
   readonly accepted: number;
   readonly rejected: number;
   readonly linked: number;
+  readonly deferred?: number;
+  readonly retryPending?: number;
+  readonly retryDropped?: number;
   readonly conflicts: number;
   readonly sourceUnavailable: number;
   readonly queueDropped: number;

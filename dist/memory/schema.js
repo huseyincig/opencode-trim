@@ -4,6 +4,21 @@
 import { randomBytes } from 'node:crypto';
 import { TAME_SCHEMA_VERSION, } from "./types.js";
 import { foldLocaleSafe } from "./normalize.js";
+import { conditionFingerprint } from "./dedupe.js";
+const MIGRATION_AUTH_RANK = {
+    HOST_POLICY: 6,
+    USER_EXPLICIT: 5,
+    VERIFIED_ARTIFACT: 4,
+    AGENT_PROPOSAL: 2,
+    AGENT_OBSERVATION: 1,
+    UNTRUSTED_EXTERNAL: 0,
+};
+const MIGRATION_EVID_RANK = {
+    DIRECT: 4,
+    CORROBORATED: 3,
+    REPORTED: 2,
+    UNKNOWN: 1,
+};
 export const DAY_MS = 86_400_000;
 export function makeRecordId() {
     return `mem_${randomBytes(12).toString('hex')}`;
@@ -229,7 +244,10 @@ export function initTameSchema(db) {
         INSERT INTO tame_fts(rowid, text, typed_key) VALUES (new.rowid, new.text, COALESCE(new.typed_key, ''));
       END;
     `);
-        // Ordered additive schema version check + migration (v1 -> v2: cond_fp conditional slot index).
+        // Ordered additive schema version check + migration:
+        //   v1 -> v2: cond_fp + unavailable columns & conditional typed index
+        //   v1/v2 -> v3: backfill cond_fp from conditions_json via canonical conditionFingerprint(),
+        //                quarantine malformed conditions_json, resolve duplicate active typed slots deterministically.
         const existingVerRow = db.prepare(`SELECT version FROM tame_schema WHERE id = 1`).get();
         const existingVer = existingVerRow ? Number(existingVerRow.version) : 0;
         if (existingVer > TAME_SCHEMA_VERSION) {
@@ -243,8 +261,74 @@ export function initTameSchema(db) {
         if (!evCols.some((c) => c.name === 'unavailable')) {
             db.exec(`ALTER TABLE tame_evidence ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0`);
         }
-        if (existingVer < 2) {
+        if (existingVer < 3) {
             db.exec(`DROP INDEX IF EXISTS tame_active_typed_idx`);
+            const allRows = db.prepare(`SELECT namespace, id, kind, conditions_json, cond_fp, status, scope_kind, scope_id, typed_key, safe_value, authority, evidence_level, updated_at FROM tame_memory`).all();
+            const updateFpStmt = db.prepare(`UPDATE tame_memory SET cond_fp = ? WHERE namespace = ? AND id = ?`);
+            const quarantineBadCondStmt = db.prepare(`UPDATE tame_memory SET status = 'QUARANTINED', cond_fp = '__malformed__' WHERE namespace = ? AND id = ?`);
+            const activeBySlot = new Map();
+            for (const row of allRows) {
+                let parsed;
+                let validConds = false;
+                try {
+                    parsed = JSON.parse(String(row.conditions_json ?? '[]'));
+                    if (Array.isArray(parsed) && parsed.every((x) => typeof x === 'string')) {
+                        validConds = true;
+                    }
+                }
+                catch {
+                    validConds = false;
+                }
+                if (!validConds) {
+                    quarantineBadCondStmt.run(row.namespace, row.id);
+                    continue;
+                }
+                const computedFp = conditionFingerprint(parsed, String(row.kind));
+                if (String(row.cond_fp ?? '') !== computedFp) {
+                    updateFpStmt.run(computedFp, row.namespace, row.id);
+                }
+                if (row.status === 'ACTIVE' && row.typed_key !== null && row.typed_key !== undefined) {
+                    const slotKey = `${row.namespace}\0${row.scope_kind}\0${row.scope_id}\0${row.kind}\0${row.typed_key}\0${computedFp}`;
+                    const list = activeBySlot.get(slotKey) ?? [];
+                    list.push(row);
+                    activeBySlot.set(slotKey, list);
+                }
+            }
+            // Resolve any duplicate active rows in the same (namespace, scope, kind, typed_key, cond_fp) slot deterministically.
+            const retireDupStmt = db.prepare(`UPDATE tame_memory SET status = 'SUPERSEDED' WHERE namespace = ? AND id = ?`);
+            const conflictDupStmt = db.prepare(`UPDATE tame_memory SET status = 'QUARANTINED', has_conflict = 1 WHERE namespace = ? AND id = ?`);
+            const markWinnerConflictStmt = db.prepare(`UPDATE tame_memory SET has_conflict = 1 WHERE namespace = ? AND id = ?`);
+            for (const group of activeBySlot.values()) {
+                if (group.length <= 1)
+                    continue;
+                group.sort((a, b) => {
+                    const aa = MIGRATION_AUTH_RANK[String(a.authority)] ?? 0;
+                    const ba = MIGRATION_AUTH_RANK[String(b.authority)] ?? 0;
+                    if (ba !== aa)
+                        return ba - aa;
+                    const ae = MIGRATION_EVID_RANK[String(a.evidence_level)] ?? 0;
+                    const be = MIGRATION_EVID_RANK[String(b.evidence_level)] ?? 0;
+                    if (be !== ae)
+                        return be - ae;
+                    const ut = Number(b.updated_at ?? 0) - Number(a.updated_at ?? 0);
+                    if (ut !== 0)
+                        return ut;
+                    return String(b.id).localeCompare(String(a.id));
+                });
+                const winner = group[0];
+                const winnerRank = MIGRATION_AUTH_RANK[String(winner.authority)] ?? 0;
+                for (let i = 1; i < group.length; i++) {
+                    const loser = group[i];
+                    const loserRank = MIGRATION_AUTH_RANK[String(loser.authority)] ?? 0;
+                    if (loserRank === winnerRank && String(loser.safe_value ?? '') !== String(winner.safe_value ?? '')) {
+                        conflictDupStmt.run(loser.namespace, loser.id);
+                        markWinnerConflictStmt.run(winner.namespace, winner.id);
+                    }
+                    else {
+                        retireDupStmt.run(loser.namespace, loser.id);
+                    }
+                }
+            }
         }
         db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS tame_active_typed_idx

@@ -2,7 +2,7 @@
  * Provider- and host-SDK-independent contracts for TAME (Trim Adaptive Memory Engine).
  */
 export declare const TAME_POLICY_VERSION = "tame-v1";
-export declare const TAME_SCHEMA_VERSION = 2;
+export declare const TAME_SCHEMA_VERSION = 3;
 export type MemoryKind = 'CONSTRAINT' | 'DECISION' | 'PREFERENCE' | 'ARCHITECTURE' | 'LESSON' | 'FAILURE' | 'VERIFICATION' | 'WORKING_STATE' | 'REFERENCE' | 'OBSERVATION';
 export type MemoryScope = 'session' | 'task' | 'project' | 'worktree';
 export type SourceRole = 'user' | 'assistant' | 'tool';
@@ -183,6 +183,9 @@ export interface TameStatsSnapshot {
     readonly accepted: number;
     readonly rejected: number;
     readonly linked: number;
+    readonly deferred?: number;
+    readonly retryPending?: number;
+    readonly retryDropped?: number;
     readonly conflicts: number;
     readonly sourceUnavailable: number;
     readonly queueDropped: number;

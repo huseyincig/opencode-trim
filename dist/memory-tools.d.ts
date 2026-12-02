@@ -265,15 +265,16 @@ export declare function buildHistorySearchToolSpec(deps: MemoryToolDeps): {
         output: {
             results: never[];
             detail: null;
-            untrustedDataNotice?: undefined;
             memory?: undefined;
+            untrustedDataNotice?: undefined;
         };
     } | {
         content: string;
         output: {
+            untrustedDataNotice: string;
+            truncated?: boolean | undefined;
             results: never[];
             detail: import("./memory/types.ts").MemoryRecord;
-            untrustedDataNotice: string;
             memory?: undefined;
         };
     } | {
@@ -297,8 +298,8 @@ export declare function buildHistorySearchToolSpec(deps: MemoryToolDeps): {
         output: {
             results: any;
             detail?: undefined;
-            untrustedDataNotice?: undefined;
             memory?: undefined;
+            untrustedDataNotice?: undefined;
         };
     }>;
 };

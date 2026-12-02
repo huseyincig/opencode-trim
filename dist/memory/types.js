@@ -2,7 +2,7 @@
  * Provider- and host-SDK-independent contracts for TAME (Trim Adaptive Memory Engine).
  */
 export const TAME_POLICY_VERSION = 'tame-v1';
-export const TAME_SCHEMA_VERSION = 2;
+export const TAME_SCHEMA_VERSION = 3;
 export const TAME_DEFAULTS = Object.freeze({
     enabled: false,
     mode: 'observe',

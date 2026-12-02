@@ -69,7 +69,9 @@ const SHELL_TOOL_NAMES = new Set(['shell', 'bash']);
 const UNSAFE_RUNNER_SHELL_META_RE = /[|&;<>`]|(?:\$\()/;
 const RECOGNIZED_VERIFICATION_RUNNER_RE =
   /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(?:(?:npx|pnpx|bunx|uv\s+run|poetry\s+run)\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|typecheck|build|lint)\b|node\s+--test\b|(?:vitest|jest|pytest|mocha|ava|tap|tsc|eslint|biome|ruff|mypy|oxlint)\b|cargo\s+(?:test|check)\b|go\s+test\b|dotnet\s+test\b|mvn\s+test\b|gradle\s+test\b)/i;
-const FAKE_RUNNER_OUTPUT_RE = /\b(?:Bail out!|AssertionError|UNHANDLED|FATAL ERROR)\b/i;
+const FAKE_RUNNER_OUTPUT_RE = /\b(?:Bail out!|bailing out|AssertionError|UNHANDLED|FATAL ERROR|aborted|timed out|timeout|SIGKILL|SIGTERM|interrupted)\b/i;
+const FULL_ZERO_FAIL_SUMMARY_RE =
+  /(?:^=+\s+\d+\s+passed(?:,\s+\d+\s+(?:skipped|xfailed|warnings?|deselected))*\s+in\s+\d+(?:\.\d+)?s\s*=+$|^test result:\s*ok\.\s+\d+\s+passed;\s+0\s+failed\b|^Tests\s+\d+\s+passed\s+\(\d+\)$)/i;
 const APPROVAL_EXCEPTION_RE = /(?:açik\s+onay\s+olmadan|acik\s+onay\s+olmadan|onay\s+olmadan|onaysiz|without\s+(?:explicit\s+)?approval|only\s+with\s+(?:explicit\s+)?approval)/u;
 
 function isSafeVerificationRunner(cmd: string): boolean {
@@ -198,12 +200,16 @@ function splitUnits(prose: string, maxBytes: number): Array<{ text: string; refO
 }
 
 function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): ExtractedCandidate[] {
-  // Strictly allow VERIFIED_ARTIFACT extraction ONLY from verified shell execution tools.
-  // Never promote webfetch, read, grep, trim_history_search, trim_expand, or uncorrelated tools!
+  // Strictly allow VERIFIED_ARTIFACT extraction ONLY from verified, actually executed shell tools
+  // correlated to a real callID in the same session.
   const toolName = typeof envelope.toolName === 'string' ? envelope.toolName.trim().toLowerCase() : '';
   if (!SHELL_TOOL_NAMES.has(toolName)) return [];
-  if (envelope.executed === false) return [];
+  if (envelope.executed !== true) return [];
   if (envelope.rawSecretFlag === true) return [];
+  const hasCorrelatedCall =
+    (typeof envelope.callID === 'string' && envelope.callID.trim().length > 0) ||
+    envelope.evidenceRefs.some((r) => r.sessionID === envelope.sessionID && typeof r.callID === 'string' && r.callID.trim().length > 0);
+  if (!hasCorrelatedCall) return [];
 
   const raw = typeof envelope.content === 'string' ? envelope.content.slice(0, MAX_EXTRACT_INPUT_CHARS) : '';
   const cmd = typeof envelope.command === 'string' ? normalizeText(envelope.command).slice(0, 200) : '';
@@ -215,19 +221,29 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
   let testsCount: string | undefined;
   let passCount: string | undefined;
   let failCount: string | undefined;
+  let skippedCount: string | undefined;
+  let todoCount: string | undefined;
   let cancelledCount: string | undefined;
   let firstErrorLine: string | undefined;
   let hasBailoutOrError = false;
+  let hasFullZeroFailSummary = false;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 60); i--) {
     const l = lines[i].trim();
     if (!l) continue;
     if (FAKE_RUNNER_OUTPUT_RE.test(l)) hasBailoutOrError = true;
+    if (FULL_ZERO_FAIL_SUMMARY_RE.test(l) && !/\b(?:fail|failed|error|errors)\b/i.test(l.replace(/\b0\s+failed\b/i, ''))) {
+      hasFullZeroFailSummary = true;
+    }
     const mTests = /(?:ℹ\s*)?tests\s+(\d+)/i.exec(l);
     if (mTests && !testsCount) testsCount = mTests[1];
     const mPass = /(?:ℹ\s*)?(?:pass|passed)\s+(\d+)|(\d+)\s+pass(?:ed|ing)\b/i.exec(l);
     if (mPass && !passCount) passCount = mPass[1] ?? mPass[2];
     const mFail = /(?:ℹ\s*)?(?:fail|failed)\s+(\d+)|(\d+)\s+fail(?:ed|ing)\b/i.exec(l);
     if (mFail && !failCount) failCount = mFail[1] ?? mFail[2];
+    const mSkip = /(?:ℹ\s*)?(?:skipped|skip)\s+(\d+)|(\d+)\s+skipped\b/i.exec(l);
+    if (mSkip && !skippedCount) skippedCount = mSkip[1] ?? mSkip[2];
+    const mTodo = /(?:ℹ\s*)?todo\s+(\d+)/i.exec(l);
+    if (mTodo && !todoCount) todoCount = mTodo[1];
     const mCancel = /(?:ℹ\s*)?cancelled\s+(\d+)/i.exec(l);
     if (mCancel && !cancelledCount) cancelledCount = mCancel[1];
     if (!firstErrorLine && /\b(?:error|TS\d{4}|ERR_[A-Z0-9_]+|FAIL|AssertionError|permission denied)\b/i.test(l)) {
@@ -238,8 +254,8 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
     }
   }
 
-  // Require real error status or non-zero exit code for verified FAILURE (never trust text alone on exit 0).
-  const isFailed = envelope.toolStatus === 'error' || (typeof envelope.exitCode === 'number' && envelope.exitCode !== 0);
+  // Require real executed non-zero shell exitCode for verified FAILURE (never promote unexecuted or tool-wrapper errors).
+  const isFailed = typeof envelope.exitCode === 'number' && Number.isFinite(envelope.exitCode) && envelope.exitCode !== 0;
   const cmdKey = verificationCommandKey(cmd);
   if (isFailed) {
     const summary = normalizeText(
@@ -273,15 +289,24 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
   }
 
   // Strict ExecutionProof for VERIFICATION:
-  // requires completed status, explicit exitCode === 0, non-truncated output, safe recognized runner command,
-  // explicit pass count (>0), explicit fail=0 (or clean runner pass summary with zero fail/bailout/cancelled).
+  // requires executed===true, completed status, explicit exitCode===0, non-truncated output, safe recognized runner command,
+  // explicit pass>0, explicit fail===0 (OR verified full zero-fail runner summary line), consistent totals, and zero cancel/bailout.
   const hasExplicitZeroExit = envelope.exitCode === 0;
-  const hasExplicitPass = passCount !== undefined && Number(passCount) > 0;
+  const passNum = passCount !== undefined ? Number(passCount) : 0;
+  const testsNum = testsCount !== undefined ? Number(testsCount) : undefined;
+  const skipNum = skippedCount !== undefined ? Number(skippedCount) : 0;
+  const todoNum = todoCount !== undefined ? Number(todoCount) : 0;
+  const hasExplicitZeroFail =
+    (failCount !== undefined && Number(failCount) === 0) ||
+    (failCount === undefined && hasFullZeroFailSummary && !firstErrorLine);
+  const totalsConsistent =
+    testsNum === undefined ||
+    (passNum > 0 && passNum <= testsNum && passNum + skipNum + todoNum === testsNum);
   const hasConsistentCounts =
-    hasExplicitPass &&
-    (failCount === undefined ? !firstErrorLine : Number(failCount) === 0) &&
+    passNum > 0 &&
+    hasExplicitZeroFail &&
     (cancelledCount === undefined || Number(cancelledCount) === 0) &&
-    (testsCount === undefined || Number(passCount) <= Number(testsCount)) &&
+    totalsConsistent &&
     !hasBailoutOrError;
 
   if (

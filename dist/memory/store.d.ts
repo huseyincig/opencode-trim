@@ -26,6 +26,8 @@ export declare function openTameStore(db: DatabaseSync, options: TameOptions, tr
         dryRun?: boolean;
         disableNearDedup?: boolean;
     }): {
+        status: "committed" | "deferred" | "duplicate" | "closed";
+        committed: boolean;
         results: TameIngestResult[];
         duplicateReceipt: boolean;
         deferred: boolean;
@@ -63,6 +65,12 @@ export declare function openTameStore(db: DatabaseSync, options: TameOptions, tr
     getCursor: (namespace: string, sessionID: string, streamKind?: string) => TameCursorState | null;
     hardDeleteRecord(namespace: string, id: string, now?: number): boolean;
     onSessionDeleted(namespace: string, sessionID: string): void;
+    /**
+     * K02: Atomic cross-namespace session move-out lifecycle.
+     * Removes session/task-scoped records from the old namespace WITHOUT inserting privacy tombstones,
+     * marks moved-session evidence unavailable, re-evaluates multi-evidence project records, and clears volatile cursor/candidates.
+     */
+    onSessionMovedOut(namespace: string, sessionID: string): void;
     onSessionReverted(namespace: string, sessionID: string, revertToMessageID?: string, _now?: number): void;
     runMaintenance(namespace: string, now?: number): {
         expiredRecords: number;
