@@ -6,16 +6,20 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root: string = join(dirname(fileURLToPath(import.meta.url)), "..");
-const list = (dir: string, ext: string): string[] =>
-  existsSync(join(root, dir))
-    ? readdirSync(join(root, dir))
-        .filter((f: string) => f.endsWith(ext))
-        .sort()
-        .map((f: string) => join(dir, f))
-    : [];
-const tsFiles: string[] = ["index.ts", ...list("src", ".ts"), ...list(join("src", "families"), ".ts")];
-const distFiles: string[] = [...list("dist", ".js"), ...list(join("dist", "families"), ".js")];
-const meshFiles: string[] = list("mesh", ".js");
+const walk = (dir: string, ext: string): string[] => {
+  const abs = join(root, dir);
+  if (!existsSync(abs)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const rel = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walk(rel, ext));
+    else if (entry.name.endsWith(ext)) out.push(rel);
+  }
+  return out;
+};
+const tsFiles: string[] = ["index.ts", ...walk("src", ".ts")];
+const distFiles: string[] = walk("dist", ".js");
+const meshFiles: string[] = walk("mesh", ".js");
 const files: string[] = [...tsFiles, ...distFiles, ...meshFiles];
 
 for (const file of files) {

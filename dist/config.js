@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { TAME_DEFAULTS } from "./memory/types.js";
 /** Strict, bounded configuration. The plugin does not create config files. */
 export const DEFAULTS = Object.freeze({
     enabled: true,
@@ -58,7 +59,68 @@ function validateTui(input) {
         throw new TypeError('opencode-trim: tui.enabled must be boolean');
     return Object.freeze({ enabled: t.enabled });
 }
-const MEMORY_KEYS = ['enabled', 'agentAllowlist', 'agentDenylist', 'retentionDays', 'recentWork', 'dbPath', 'allowCrossProjectSearch'];
+const TAME_KEYS = [
+    'enabled', 'mode', 'includeSubagents', 'includeAutomations', 'allowCrossProjectSearch',
+    'activeBudgetBytes', 'candidateBudgetBytes', 'recordTargetBytes', 'candidateTtlHours',
+    'observationRetentionDays', 'lessonRetentionDays', 'acceptThreshold', 'holdThreshold',
+    'recallLimit', 'recallEstimatedTokenBudget', 'autoInject',
+];
+function validateTame(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input))
+        throw new TypeError('opencode-trim: memory.tame must be an object');
+    const unknown = Object.keys(input).filter(k => !TAME_KEYS.includes(k));
+    if (unknown.length)
+        throw new Error(`opencode-trim: unknown memory.tame options: ${unknown.join(', ')}`);
+    const t = { ...TAME_DEFAULTS, ...input };
+    for (const b of ['enabled', 'includeSubagents', 'includeAutomations', 'allowCrossProjectSearch']) {
+        if (typeof t[b] !== 'boolean')
+            throw new TypeError(`opencode-trim: memory.tame.${b} must be boolean`);
+    }
+    if (t.autoInject !== false)
+        throw new TypeError('opencode-trim: memory.tame.autoInject must be false in v1');
+    if (t.mode !== 'observe' && t.mode !== 'active')
+        throw new TypeError('opencode-trim: memory.tame.mode must be "observe" or "active"');
+    const bounds = {
+        activeBudgetBytes: [16_384, 67_108_864],
+        candidateBudgetBytes: [4_096, 8_388_608],
+        recordTargetBytes: [256, 4_096],
+        candidateTtlHours: [1, 720],
+        observationRetentionDays: [1, 365],
+        lessonRetentionDays: [1, 3650],
+        acceptThreshold: [1, 100],
+        holdThreshold: [0, 99],
+        recallLimit: [1, 20],
+        recallEstimatedTokenBudget: [200, 8_000],
+    };
+    for (const [k, [lo, hi]] of Object.entries(bounds)) {
+        const v = t[k];
+        if (!Number.isSafeInteger(v) || v < lo || v > hi) {
+            throw new TypeError(`opencode-trim: memory.tame.${k} outside ${lo}..${hi}`);
+        }
+    }
+    if (t.holdThreshold >= t.acceptThreshold) {
+        throw new RangeError('opencode-trim: memory.tame.holdThreshold must be strictly less than acceptThreshold');
+    }
+    return Object.freeze({
+        enabled: t.enabled,
+        mode: t.mode,
+        includeSubagents: t.includeSubagents,
+        includeAutomations: t.includeAutomations,
+        allowCrossProjectSearch: t.allowCrossProjectSearch,
+        activeBudgetBytes: t.activeBudgetBytes,
+        candidateBudgetBytes: t.candidateBudgetBytes,
+        recordTargetBytes: t.recordTargetBytes,
+        candidateTtlHours: t.candidateTtlHours,
+        observationRetentionDays: t.observationRetentionDays,
+        lessonRetentionDays: t.lessonRetentionDays,
+        acceptThreshold: t.acceptThreshold,
+        holdThreshold: t.holdThreshold,
+        recallLimit: t.recallLimit,
+        recallEstimatedTokenBudget: t.recallEstimatedTokenBudget,
+        autoInject: false,
+    });
+}
+const MEMORY_KEYS = ['enabled', 'agentAllowlist', 'agentDenylist', 'retentionDays', 'recentWork', 'dbPath', 'allowCrossProjectSearch', 'tame'];
 function validateMemory(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input))
         throw new TypeError('opencode-trim: memory must be an object');
@@ -88,6 +150,8 @@ function validateMemory(input) {
         out.recentWork = input.recentWork;
     if (m.dbPath !== undefined)
         out.dbPath = m.dbPath;
+    if (input.tame !== undefined)
+        out.tame = validateTame(input.tame);
     return Object.freeze(out);
 }
 const ranges = {

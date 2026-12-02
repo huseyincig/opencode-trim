@@ -1,3 +1,4 @@
+import { type TameOptions } from './memory/types.ts';
 export interface FilterRule {
     readonly program: string;
     readonly dropPrefixes: readonly string[];
@@ -11,6 +12,7 @@ export interface TrimMemoryOptions {
     readonly allowCrossProjectSearch: boolean;
     recentWork?: boolean;
     dbPath?: string;
+    tame?: TameOptions;
 }
 export type SubagentPruneMode = 'never' | 'emergency' | 'always';
 export interface TrimTuiOptions {

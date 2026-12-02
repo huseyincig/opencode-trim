@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { TAME_DEFAULTS, type TameOptions } from './memory/types.ts';
 
 export interface FilterRule {
   readonly program: string;
@@ -13,6 +14,7 @@ export interface TrimMemoryOptions {
   readonly allowCrossProjectSearch: boolean;
   recentWork?: boolean;
   dbPath?: string;
+  tame?: TameOptions;
 }
 export type SubagentPruneMode = 'never' | 'emergency' | 'always';
 export interface TrimTuiOptions {
@@ -124,7 +126,63 @@ function validateTui(input: any): TrimTuiOptions {
   if (typeof t.enabled !== 'boolean') throw new TypeError('opencode-trim: tui.enabled must be boolean');
   return Object.freeze({ enabled: t.enabled });
 }
-const MEMORY_KEYS = ['enabled', 'agentAllowlist', 'agentDenylist', 'retentionDays', 'recentWork', 'dbPath', 'allowCrossProjectSearch'];
+const TAME_KEYS = [
+  'enabled', 'mode', 'includeSubagents', 'includeAutomations', 'allowCrossProjectSearch',
+  'activeBudgetBytes', 'candidateBudgetBytes', 'recordTargetBytes', 'candidateTtlHours',
+  'observationRetentionDays', 'lessonRetentionDays', 'acceptThreshold', 'holdThreshold',
+  'recallLimit', 'recallEstimatedTokenBudget', 'autoInject',
+];
+function validateTame(input: any): TameOptions {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('opencode-trim: memory.tame must be an object');
+  const unknown = Object.keys(input).filter(k => !TAME_KEYS.includes(k));
+  if (unknown.length) throw new Error(`opencode-trim: unknown memory.tame options: ${unknown.join(', ')}`);
+  const t = { ...TAME_DEFAULTS, ...input };
+  for (const b of ['enabled', 'includeSubagents', 'includeAutomations', 'allowCrossProjectSearch'] as const) {
+    if (typeof t[b] !== 'boolean') throw new TypeError(`opencode-trim: memory.tame.${b} must be boolean`);
+  }
+  if (t.autoInject !== false) throw new TypeError('opencode-trim: memory.tame.autoInject must be false in v1');
+  if (t.mode !== 'observe' && t.mode !== 'active') throw new TypeError('opencode-trim: memory.tame.mode must be "observe" or "active"');
+  const bounds: Record<string, [number, number]> = {
+    activeBudgetBytes: [16_384, 67_108_864],
+    candidateBudgetBytes: [4_096, 8_388_608],
+    recordTargetBytes: [256, 4_096],
+    candidateTtlHours: [1, 720],
+    observationRetentionDays: [1, 365],
+    lessonRetentionDays: [1, 3650],
+    acceptThreshold: [1, 100],
+    holdThreshold: [0, 99],
+    recallLimit: [1, 20],
+    recallEstimatedTokenBudget: [200, 8_000],
+  };
+  for (const [k, [lo, hi]] of Object.entries(bounds)) {
+    const v = (t as any)[k];
+    if (!Number.isSafeInteger(v) || v < lo || v > hi) {
+      throw new TypeError(`opencode-trim: memory.tame.${k} outside ${lo}..${hi}`);
+    }
+  }
+  if (t.holdThreshold >= t.acceptThreshold) {
+    throw new RangeError('opencode-trim: memory.tame.holdThreshold must be strictly less than acceptThreshold');
+  }
+  return Object.freeze({
+    enabled: t.enabled,
+    mode: t.mode,
+    includeSubagents: t.includeSubagents,
+    includeAutomations: t.includeAutomations,
+    allowCrossProjectSearch: t.allowCrossProjectSearch,
+    activeBudgetBytes: t.activeBudgetBytes,
+    candidateBudgetBytes: t.candidateBudgetBytes,
+    recordTargetBytes: t.recordTargetBytes,
+    candidateTtlHours: t.candidateTtlHours,
+    observationRetentionDays: t.observationRetentionDays,
+    lessonRetentionDays: t.lessonRetentionDays,
+    acceptThreshold: t.acceptThreshold,
+    holdThreshold: t.holdThreshold,
+    recallLimit: t.recallLimit,
+    recallEstimatedTokenBudget: t.recallEstimatedTokenBudget,
+    autoInject: false as const,
+  });
+}
+const MEMORY_KEYS = ['enabled', 'agentAllowlist', 'agentDenylist', 'retentionDays', 'recentWork', 'dbPath', 'allowCrossProjectSearch', 'tame'];
 function validateMemory(input: any): TrimMemoryOptions {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('opencode-trim: memory must be an object');
   const unknown = Object.keys(input).filter(k => !MEMORY_KEYS.includes(k));
@@ -144,9 +202,10 @@ function validateMemory(input: any): TrimMemoryOptions {
     throw new TypeError('opencode-trim: memory.dbPath must be a non-empty string');
   if (m.dbPath !== undefined && m.dbPath !== ':memory:' && !isAbsolute(m.dbPath))
     throw new TypeError('opencode-trim: memory.dbPath must be an absolute path or ":memory:"');
-  const out: { enabled: boolean; agentAllowlist: readonly string[]; agentDenylist: readonly string[]; retentionDays: number; allowCrossProjectSearch: boolean; recentWork?: boolean; dbPath?: string } = { enabled: m.enabled, agentAllowlist: Object.freeze([...new Set<string>(m.agentAllowlist)]), agentDenylist: Object.freeze([...new Set<string>(m.agentDenylist)]), retentionDays: m.retentionDays, allowCrossProjectSearch: m.allowCrossProjectSearch };
+  const out: TrimMemoryOptions = { enabled: m.enabled, agentAllowlist: Object.freeze([...new Set<string>(m.agentAllowlist)]), agentDenylist: Object.freeze([...new Set<string>(m.agentDenylist)]), retentionDays: m.retentionDays, allowCrossProjectSearch: m.allowCrossProjectSearch };
   if (input.recentWork !== undefined) out.recentWork = input.recentWork;
   if (m.dbPath !== undefined) out.dbPath = m.dbPath;
+  if (input.tame !== undefined) out.tame = validateTame(input.tame);
   return Object.freeze(out);
 }
 const ranges = {

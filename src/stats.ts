@@ -153,6 +153,26 @@ export function createTrimStats({
           if ('sessionPruneSavedChars' in m) memory.sessionPruneSavedChars = intOf(m.sessionPruneSavedChars);
           if ('sessionPruneDrops' in m) memory.sessionPruneDrops = intOf(m.sessionPruneDrops);
           if ('sessionLastSystemChars' in m) memory.sessionLastSystemChars = intOf(m.sessionLastSystemChars);
+          if (m.tame && typeof m.tame === 'object' && m.tame.enabled === true) {
+            const tm = m.tame;
+            const mode = tm.mode === 'active' || tm.mode === 'observe' ? tm.mode : 'off';
+            const health = tm.health === 'healthy' || tm.health === 'degraded' ? tm.health : 'off';
+            memory.tame = {
+              enabled: true,
+              mode,
+              health,
+              active: intOf(tm.active) ?? 0,
+              candidates: intOf(tm.candidates) ?? 0,
+              accepted: intOf(tm.accepted) ?? 0,
+              rejected: intOf(tm.rejected) ?? 0,
+              linked: intOf(tm.linked) ?? 0,
+              conflicts: intOf(tm.conflicts) ?? 0,
+              sourceUnavailable: intOf(tm.sourceUnavailable) ?? 0,
+              queueDropped: intOf(tm.queueDropped) ?? 0,
+              gaps: intOf(tm.gaps) ?? 0,
+              logicalBytes: intOf(tm.logicalBytes) ?? 0,
+            };
+          }
         }
       } catch { /* provider failure leaves nulls */ }
     }
