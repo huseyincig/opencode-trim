@@ -65,8 +65,27 @@ const FAKE_APPROVAL_RE =
 const SAFE_CONFIG_KEY_RE =
   /\b(maxTokens|pruneAt|contextWindowCap|cacheTtlMs|pruneSubagents|autoCompact|retentionDays|allowCrossProjectSearch|pruneDelegationBriefs)\s*[:=]\s*("?[A-Za-z0-9_./%-]{1,32}"?)(?=$|[\s,.;)!?])/u;
 
+const FINAL_REPORT_HEADING_RE =
+  /^#{2,3}\s+(?:(?:resmi\s+)?(?:oda\s+)?karar\w*|uygulama|sonuç|sonuc|özet|ozet|değişiklikler|degisiklikler|bulgular|doğrulama|dogrulama|mimari|etki|kapsam|summary|implementation|changes|decision\w*|findings|verification|results?|outcome|architecture|root\s+cause|deliverables|audit|[a-z]\d+(?:\s*[-–—:/]\s*\S+)|(?:phase|wave|sprint|cluster)\s+\d+)/iu;
+
+const FINAL_REPORT_COMPLETION_RE =
+  /(?:^|[^\p{L}\p{N}_])(tamamlandi|uygulandi|çözüldü|cozuldu|kapatildi|completed|finished|implemented|resolved|fixed|settled)(?=$|[^\p{L}\p{N}_])/u;
+
+const TRANSIENT_PROGRESS_RE =
+  /(?:^|[^\p{L}\p{N}_])(beklemeye\s+devam|çaliştiriyorum|calistiriyorum|çalişiyor|calisiyor|başlatiyorum|baslatiyorum|doğruluyorum|dogruluyorum|oluşturuyorum|olusturuyorum|okuyorum|inceliyorum|bekliyorum|waiting\s+for|running\s+in\s+parallel|starting\s+now|checking\s+now|verifying\s+now)(?=$|[^\p{L}\p{N}_])/u;
+
+const REPORT_LESSON_SIGNAL_RE =
+  /(?:^|[^\p{L}\p{N}_])(bulgular|karar|counterexample|falsif|unresolved|root\s+cause|kök\s+neden|findings|audit|lesson|ders)(?=$|[^\p{L}\p{N}_])/u;
+
+const REPORT_IMPL_SIGNAL_RE =
+  /(?:^|[^\p{L}\p{N}_])(uygulama|implementation|changes|değişiklikler|degisiklikler|implemented|uygulandi)(?=$|[^\p{L}\p{N}_])/u;
+
 const SHELL_TOOL_NAMES = new Set(['shell', 'bash']);
 const UNSAFE_RUNNER_SHELL_META_RE = /[|&;<>`]|(?:\$\()/;
+const HARMLESS_STDERR_MERGE_RE = /\s+2>&1(?=\s|$|\|)/g;
+const SAFE_TRAILING_PIPE_FILTER_RE =
+  /^(?:tail(?:\s+(?:-n\s*\d+|-\d+))?|grep(?:\s+(?:-[EFiwoq]+|--extended-regexp|--fixed-strings|--ignore-case))*\s+(?:'[^']{1,240}'|"[^"]{1,240}"|[^\s|&;<>`$()]{1,120})|rg(?:\s+(?:-[Fiwoq]+|--fixed-strings|--ignore-case))*\s+(?:'[^']{1,240}'|"[^"]{1,240}"|[^\s|&;<>`$()]{1,120}))$/;
+const INVERTED_FILTER_FLAG_RE = /(?:^|\s)(?:-[A-Za-z]*v[A-Za-z]*|--invert-match)(?=\s|$)/;
 const RECOGNIZED_VERIFICATION_RUNNER_RE =
   /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(?:(?:npx|pnpx|bunx|uv\s+run|poetry\s+run)\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|typecheck|build|lint)\b|node\s+--test\b|(?:vitest|jest|pytest|mocha|ava|tap|tsc|eslint|biome|ruff|mypy|oxlint)\b|cargo\s+(?:test|check)\b|go\s+test\b|dotnet\s+test\b|mvn\s+test\b|gradle\s+test\b)/i;
 const FAKE_RUNNER_OUTPUT_RE = /\b(?:Bail out!|bailing out|AssertionError|UNHANDLED|FATAL ERROR|aborted|timed out|timeout|SIGKILL|SIGTERM|interrupted)\b/i;
@@ -74,10 +93,26 @@ const FULL_ZERO_FAIL_SUMMARY_RE =
   /(?:^=+\s+\d+\s+passed(?:,\s+\d+\s+(?:skipped|xfailed|warnings?|deselected))*\s+in\s+\d+(?:\.\d+)?s\s*=+$|^test result:\s*ok\.\s+\d+\s+passed;\s+0\s+failed\b|^Tests\s+\d+\s+passed\s+\(\d+\)$)/i;
 const APPROVAL_EXCEPTION_RE = /(?:açik\s+onay\s+olmadan|acik\s+onay\s+olmadan|onay\s+olmadan|onaysiz|without\s+(?:explicit\s+)?approval|only\s+with\s+(?:explicit\s+)?approval)/u;
 
-function isSafeVerificationRunner(cmd: string): boolean {
-  const trimmed = cmd.trim();
-  if (!trimmed || UNSAFE_RUNNER_SHELL_META_RE.test(trimmed)) return false;
-  return RECOGNIZED_VERIFICATION_RUNNER_RE.test(trimmed);
+function parseVerificationRunner(cmd: string): { safe: boolean; piped: boolean; baseCmd: string } {
+  const cleaned = cmd.replace(HARMLESS_STDERR_MERGE_RE, '').trim();
+  if (!cleaned) return { safe: false, piped: false, baseCmd: '' };
+  const pipeIdx = cleaned.indexOf('|');
+  if (pipeIdx === -1) {
+    if (UNSAFE_RUNNER_SHELL_META_RE.test(cleaned)) return { safe: false, piped: false, baseCmd: '' };
+    return { safe: RECOGNIZED_VERIFICATION_RUNNER_RE.test(cleaned), piped: false, baseCmd: cleaned };
+  }
+  // Allow at most ONE trailing read-only filter pipe (tail or non-inverted grep/rg; never head or multi-pipe).
+  const upstream = cleaned.slice(0, pipeIdx).trim();
+  const filter = cleaned.slice(pipeIdx + 1).trim();
+  if (!upstream || !filter) return { safe: false, piped: true, baseCmd: '' };
+  if (UNSAFE_RUNNER_SHELL_META_RE.test(upstream)) return { safe: false, piped: true, baseCmd: '' };
+  // Single-quoted literal regex args in grep/rg (e.g. grep -E 'pass|fail') cannot expand or chain in POSIX sh;
+  // still reject any unquoted metacharacters or additional pipes outside single quotes.
+  const filterUnquoted = filter.replace(/'[^']{0,240}'/g, "''");
+  if (UNSAFE_RUNNER_SHELL_META_RE.test(filterUnquoted)) return { safe: false, piped: true, baseCmd: '' };
+  if (INVERTED_FILTER_FLAG_RE.test(filterUnquoted)) return { safe: false, piped: true, baseCmd: '' };
+  if (!SAFE_TRAILING_PIPE_FILTER_RE.test(filter)) return { safe: false, piped: true, baseCmd: '' };
+  return { safe: RECOGNIZED_VERIFICATION_RUNNER_RE.test(upstream), piped: true, baseCmd: upstream };
 }
 
 /** Full canonical command digest avoids collisions between long commands differing past 64 chars. */
@@ -153,13 +188,145 @@ function inferTypedKeyValue(
 
 function inferScope(text: string, sessionID: string, projectID: string): { scope: MemoryScope; scopeID: string } {
   const lower = foldCanonical(text);
-  if (/(?:bu\s+sprintte|bu\s+görevde|sadece\s+bu\s+işte|for\s+this\s+(?:task|sprint))/.test(lower)) {
+  if (
+    /(?:bu\s+(?:sprintte|sprint['’]?te|görevde|gorevde|dalgada)|sadece\s+bu\s+(?:işte|iste|sprintte)|(?:for|in)\s+this\s+(?:task|sprint|wave|micro-sprint|pass))/.test(lower) ||
+    /(?:do\s+not|don['’]t|never)\s+touch\s+(?:[dwp]\d+(?:\s*[,/]\s*[dwp]\d+)+|(?:cluster|wave|sprint|phase)\s+[a-z0-9_-]+)/.test(lower)
+  ) {
     return { scope: 'task', scopeID: `task:${sessionID}` };
   }
-  if (/(?:bu\s+oturumda|for\s+this\s+session)/.test(lower)) {
+  if (/(?:bu\s+oturumda|for\s+this\s+session|in\s+this\s+session)/.test(lower)) {
     return { scope: 'session', scopeID: sessionID };
   }
   return { scope: 'project', scopeID: projectID };
+}
+
+function clipClean(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const cut = text.slice(0, Math.max(16, maxChars - 1));
+  const lastSpace = cut.lastIndexOf(' ');
+  const clean = lastSpace > Math.floor(maxChars * 0.6) ? cut.slice(0, lastSpace) : cut;
+  return `${clean.replace(/[,;:(\-–—]+$/, '').trim()}…`;
+}
+
+/**
+ * Extracts a compact, high-signal structured end-of-work report candidate from assistant prose.
+ * Remains strictly REPORTED here; promotion to CORROBORATED occurs only in runtime.ts when
+ * real completed session tool executions and session.execution.succeeded corroborate the turn.
+ */
+function extractFinalReportCandidate(
+  prose: string,
+  envelope: CaptureEnvelope,
+  baseSrcId: string,
+  targetBytes: number,
+): ExtractedCandidate | null {
+  if (envelope.kind !== 'assistant-text' || envelope.role !== 'assistant' || envelope.isSynthetic) return null;
+  if (prose.length < 240) return null;
+  const fullFolded = foldCanonical(prose);
+  if (FAKE_APPROVAL_RE.test(fullFolded)) return null;
+
+  const rawLines = prose.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (rawLines.length < 3) return null;
+
+  const matchedHeadings: number[] = [];
+  let bulletCount = 0;
+  for (let i = 0; i < rawLines.length; i++) {
+    if (FINAL_REPORT_HEADING_RE.test(rawLines[i])) matchedHeadings.push(i);
+    if (/^(?:[-*•]|\d+[.)])\s+/.test(rawLines[i])) bulletCount += 1;
+  }
+
+  const openingLine = rawLines.find((l) => !/^#{1,6}\s+/.test(l)) ?? '';
+  const openingFolded = foldCanonical(openingLine);
+  const hasCompletionOpening = FINAL_REPORT_COMPLETION_RE.test(openingFolded);
+  const entities = extractEntities(prose.slice(0, 4096));
+
+  // Reject transient progress chatter when there are no structured report headings.
+  if (matchedHeadings.length === 0) {
+    if (!hasCompletionOpening) return null;
+    if (TRANSIENT_PROGRESS_RE.test(openingFolded)) return null;
+    if (bulletCount < 2 && entities.length < 2) return null;
+  } else if (bulletCount < 1 && rawLines.length < 4) {
+    return null;
+  }
+
+  const maxSummaryBytes = Math.min(1050, Math.max(384, targetBytes));
+  const summaryParts: string[] = [];
+  let usedBytes = 0;
+  const pushPart = (part: string): boolean => {
+    const clean = normalizeText(part);
+    if (!clean) return true;
+    const sep = summaryParts.length > 0 ? ' | ' : '';
+    const need = Buffer.byteLength(sep + clean, 'utf8');
+    if (usedBytes + need > maxSummaryBytes) return false;
+    summaryParts.push(clean);
+    usedBytes += need;
+    return true;
+  };
+
+  if (openingLine && !openingLine.endsWith('?')) {
+    pushPart(clipClean(openingLine, 240));
+  }
+
+  if (matchedHeadings.length > 0) {
+    let sectionsAdded = 0;
+    for (let hIdx = 0; hIdx < matchedHeadings.length && sectionsAdded < 4; hIdx++) {
+      const start = matchedHeadings[hIdx];
+      const end = hIdx + 1 < matchedHeadings.length ? matchedHeadings[hIdx + 1] : rawLines.length;
+      const title = clipClean(rawLines[start].replace(/^#{1,6}\s+/, '').trim(), 90);
+      const secBullets: string[] = [];
+      for (let j = start + 1; j < end && secBullets.length < 2; j++) {
+        const line = rawLines[j];
+        if (/^#{1,6}\s+/.test(line)) break;
+        const stripped = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
+        if (stripped.length < 12) continue;
+        secBullets.push(clipClean(stripped, 180));
+      }
+      if (secBullets.length > 0) {
+        if (!pushPart(`[${title}] ${secBullets.join('; ')}`)) break;
+        sectionsAdded += 1;
+      }
+    }
+  } else {
+    let added = 0;
+    for (const line of rawLines) {
+      if (line === openingLine || /^#{1,6}\s+/.test(line)) continue;
+      const stripped = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
+      if (stripped.length < 16) continue;
+      if (!pushPart(clipClean(stripped, 200))) break;
+      added += 1;
+      if (added >= 4) break;
+    }
+  }
+
+  const summary = normalizeText(summaryParts.join(' | '));
+  if (summary.length < 48) return null;
+
+  const isLessonReport = REPORT_LESSON_SIGNAL_RE.test(fullFolded) && !REPORT_IMPL_SIGNAL_RE.test(fullFolded);
+  const kind: MemoryKind = isLessonReport ? 'LESSON' : 'ARCHITECTURE';
+  const unquoted = normalizeText(maskInlineQuotesAndCode(summary));
+
+  return {
+    namespace: envelope.namespace,
+    projectID: envelope.projectID,
+    sessionID: envelope.sessionID,
+    scope: 'project',
+    scopeID: envelope.projectID,
+    kind,
+    intent: 'REPORT',
+    text: summary,
+    rawQuote: summary.slice(0, 240),
+    polarity: detectPolarity(unquoted),
+    conditions: extractConditions(unquoted),
+    entities: extractEntities(summary),
+    sourceRole: 'assistant',
+    authority: 'AGENT_OBSERVATION',
+    evidenceLevel: 'REPORTED',
+    observedAt: envelope.observedAt,
+    sourceTime: envelope.sourceTime,
+    sourceRevision: envelope.sourceRevision,
+    sourceIdentity: `${baseSrcId}:report`,
+    evidenceRefs: envelope.evidenceRefs,
+    parserReasons: ['ASSISTANT_FINAL_REPORT'],
+  };
 }
 
 function splitUnits(prose: string, maxBytes: number): Array<{ text: string; refOnly: boolean }> {
@@ -236,9 +403,9 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
     }
     const mTests = /(?:ℹ\s*)?tests\s+(\d+)/i.exec(l);
     if (mTests && !testsCount) testsCount = mTests[1];
-    const mPass = /(?:ℹ\s*)?(?:pass|passed)\s+(\d+)|(\d+)\s+pass(?:ed|ing)\b/i.exec(l);
+    const mPass = /(?:ℹ\s*)?(?:pass|passed)\s+(\d+)|(\d+)\s+pass(?:ed|ing)?\b/i.exec(l);
     if (mPass && !passCount) passCount = mPass[1] ?? mPass[2];
-    const mFail = /(?:ℹ\s*)?(?:fail|failed)\s+(\d+)|(\d+)\s+fail(?:ed|ing)\b/i.exec(l);
+    const mFail = /(?:ℹ\s*)?(?:fail|failed)\s+(\d+)|(\d+)\s+fail(?:ed|ing)?\b/i.exec(l);
     if (mFail && !failCount) failCount = mFail[1] ?? mFail[2];
     const mSkip = /(?:ℹ\s*)?(?:skipped|skip)\s+(\d+)|(\d+)\s+skipped\b/i.exec(l);
     if (mSkip && !skippedCount) skippedCount = mSkip[1] ?? mSkip[2];
@@ -246,7 +413,8 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
     if (mTodo && !todoCount) todoCount = mTodo[1];
     const mCancel = /(?:ℹ\s*)?cancelled\s+(\d+)/i.exec(l);
     if (mCancel && !cancelledCount) cancelledCount = mCancel[1];
-    if (!firstErrorLine && /\b(?:error|TS\d{4}|ERR_[A-Z0-9_]+|FAIL|AssertionError|permission denied)\b/i.test(l)) {
+    const isZeroFailCountLine = /^(?:ℹ\s*)?(?:fail(?:ed)?\s+0|0\s+fail(?:ed)?)\b/i.test(l) || FULL_ZERO_FAIL_SUMMARY_RE.test(l);
+    if (!firstErrorLine && !isZeroFailCountLine && /\b(?:error|TS\d{4}|ERR_[A-Z0-9_]+|FAIL|AssertionError|permission denied)\b/i.test(l)) {
       // Scrub secrets BEFORE truncating so truncation can never split a secret/JWT/URL credential.
       const scrubbed = redactSecrets(l);
       if (scrubbed !== l) return [];
@@ -256,7 +424,8 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
 
   // Require real executed non-zero shell exitCode for verified FAILURE (never promote unexecuted or tool-wrapper errors).
   const isFailed = typeof envelope.exitCode === 'number' && Number.isFinite(envelope.exitCode) && envelope.exitCode !== 0;
-  const cmdKey = verificationCommandKey(cmd);
+  const runner = parseVerificationRunner(cmd);
+  const cmdKey = verificationCommandKey(runner.baseCmd || cmd);
   if (isFailed) {
     const summary = normalizeText(
       `Tool failure${cmd ? ` (${cmd})` : ''}${typeof envelope.exitCode === 'number' ? ` exit=${envelope.exitCode}` : ''}${firstErrorLine ? `: ${firstErrorLine}` : ''}`,
@@ -296,9 +465,10 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
   const testsNum = testsCount !== undefined ? Number(testsCount) : undefined;
   const skipNum = skippedCount !== undefined ? Number(skippedCount) : 0;
   const todoNum = todoCount !== undefined ? Number(todoCount) : 0;
-  const hasExplicitZeroFail =
-    (failCount !== undefined && Number(failCount) === 0) ||
-    (failCount === undefined && hasFullZeroFailSummary && !firstErrorLine);
+  const hasExplicitZeroFail = runner.piped
+    ? failCount !== undefined && Number(failCount) === 0 && !firstErrorLine
+    : (failCount !== undefined && Number(failCount) === 0) ||
+      (failCount === undefined && hasFullZeroFailSummary && !firstErrorLine);
   const totalsConsistent =
     testsNum === undefined ||
     (passNum > 0 && passNum <= testsNum && passNum + skipNum + todoNum === testsNum);
@@ -313,7 +483,7 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
     envelope.toolStatus === 'completed' &&
     hasExplicitZeroExit &&
     envelope.outputTruncated !== true &&
-    isSafeVerificationRunner(cmd) &&
+    runner.safe &&
     hasConsistentCounts
   ) {
     const summary = normalizeText(
@@ -404,6 +574,11 @@ export function extractCandidates(
         parserReasons: ['USER_SHORT_APPROVAL'],
       },
     ];
+  }
+
+  const reportCandidate = extractFinalReportCandidate(prose, envelope, baseSrcId, targetBytes);
+  if (reportCandidate) {
+    return [reportCandidate];
   }
 
   const units = splitUnits(prose, targetBytes);

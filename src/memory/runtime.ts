@@ -1,4 +1,5 @@
 import {
+  type EvidenceRef,
   type ExtractedCandidate,
   type TameOptions,
   type TameStatsSnapshot,
@@ -21,6 +22,9 @@ const TAME_LIFECYCLE_EVENTS = new Set([
   'session.permissions',
 ]);
 const SESSION_INFO_TTL_MS = 30_000;
+const RECENT_TOOL_TTL_MS = 30 * 60_000;
+const MAX_RECENT_TOOL_SESSIONS = 64;
+const MAX_RECENT_TOOL_REFS = 4;
 const MAX_RETRY_ITEMS = 16;
 const MAX_RETRY_BYTES = 32_768;
 const RETRY_TTL_MS = 10 * 60_000;
@@ -73,6 +77,7 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
   const tameCounters = { accepted: 0, rejected: 0, linked: 0, deferred: 0, retryDropped: 0, observedCandidates: 0 };
   const observeSeen = new Set<string>();
   const openProposals = new Map<string, ExtractedCandidate[]>();
+  const recentToolEvidence = new Map<string, { refs: EvidenceRef[]; updatedAt: number }>();
   const sessionInfoCache = new Map<string, CachedSessionInfo>();
   const sessionEpochs = new Map<string, number>();
   const retryQueue: DeferredEnvelopeRetry[] = [];
@@ -326,6 +331,31 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
           if (typeof envelope.content === 'string' && (envelope.content.includes('<recent_work>') || envelope.content.includes('[opencode-trim: historical memory records'))) {
             return;
           }
+          // Track real completed tool executions per session so final end-of-work reports can be genuinely corroborated.
+          if (
+            envelope.kind === 'tool-evidence' &&
+            envelope.toolStatus === 'completed' &&
+            envelope.executed === true &&
+            envelope.namespace === tameNamespace
+          ) {
+            const validRefs = envelope.evidenceRefs.filter(
+              (r) => r && r.namespace === tameNamespace && r.sessionID === envelope.sessionID && typeof r.callID === 'string' && r.callID.trim().length > 0,
+            );
+            if (validRefs.length > 0) {
+              const nowTool = envelope.observedAt || Date.now();
+              const prev = recentToolEvidence.get(envelope.sessionID);
+              const merged = prev && nowTool - prev.updatedAt <= RECENT_TOOL_TTL_MS ? [...prev.refs] : [];
+              for (const ref of validRefs) {
+                if (!merged.some((x) => x.callID === ref.callID)) merged.push(ref);
+              }
+              while (merged.length > MAX_RECENT_TOOL_REFS) merged.shift();
+              recentToolEvidence.delete(envelope.sessionID);
+              if (recentToolEvidence.size >= MAX_RECENT_TOOL_SESSIONS) {
+                recentToolEvidence.delete(recentToolEvidence.keys().next().value as string);
+              }
+              recentToolEvidence.set(envelope.sessionID, { refs: merged, updatedAt: nowTool });
+            }
+          }
           const cands = extractCandidates(envelope, { recordTargetBytes: tameOpts.recordTargetBytes });
           // Epoch fence: if session was deleted/moved/reverted during extraction, drop stale envelope.
           if ((sessionEpochs.get(envelope.sessionID) ?? 0) !== startEpoch) return;
@@ -336,6 +366,16 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
           } else if (envelope.kind === 'assistant-text' && !hasProposal) {
             openProposals.delete(envelope.sessionID);
           }
+          const toolCorroboration =
+            envelope.kind === 'assistant-text' &&
+            envelope.executionOutcome === 'succeeded' &&
+            envelope.namespace === tameNamespace
+              ? (() => {
+                  const rec = recentToolEvidence.get(envelope.sessionID);
+                  if (!rec || (envelope.observedAt || Date.now()) - rec.updatedAt > RECENT_TOOL_TTL_MS) return null;
+                  return rec.refs.length > 0 ? rec.refs : null;
+                })()
+              : null;
           const resolvedCands: ExtractedCandidate[] = [];
           for (const rawCand of cands) {
             let cand = rawCand;
@@ -353,6 +393,27 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
                 cand = corr.promoted;
                 openProposals.delete(cand.sessionID);
               }
+            } else if (
+              toolCorroboration &&
+              cand.authority === 'AGENT_OBSERVATION' &&
+              cand.evidenceLevel === 'REPORTED' &&
+              (cand.kind === 'ARCHITECTURE' || cand.kind === 'LESSON') &&
+              !cand.refOnly &&
+              !cand.parserReasons.includes('ASSISTANT_UNVERIFIED_APPROVAL_CLAIM') &&
+              (cand.parserReasons.includes('ASSISTANT_FINAL_REPORT') ||
+                cand.parserReasons.includes('ASSISTANT_ARCH_SIGNAL') ||
+                cand.parserReasons.includes('ASSISTANT_LESSON_SIGNAL'))
+            ) {
+              const mergedRefs = [...cand.evidenceRefs];
+              for (const tr of toolCorroboration) {
+                if (!mergedRefs.some((r) => r.callID && r.callID === tr.callID)) mergedRefs.push(tr);
+              }
+              cand = {
+                ...cand,
+                evidenceLevel: 'CORROBORATED',
+                evidenceRefs: mergedRefs,
+                parserReasons: [...cand.parserReasons, 'SESSION_TOOL_CORROBORATED'],
+              };
             }
             resolvedCands.push(cand);
           }
@@ -424,6 +485,7 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
             ev.type === 'session.deleted' ||
             ev.type === 'session.revert.committed'
           ) {
+            recentToolEvidence.delete(ev.sessionID);
             bumpSessionEpoch(ev.sessionID);
           }
           if (
@@ -442,6 +504,7 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
               return;
             }
             bumpSessionEpoch(ev.sessionID);
+            recentToolEvidence.delete(ev.sessionID);
             if (srcDir === localDir && dstDir && dstDir !== localDir) {
               tameCapture?.markSessionMovedOut(ev.sessionID, ev.sourceTime ?? ev.observedAt, ev.sequence);
               if (tameStore) {
@@ -568,12 +631,17 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
 
     forgetSession(sid: string): void {
       openProposals.delete(sid);
+      recentToolEvidence.delete(sid);
       sessionInfoCache.delete(sid);
       bumpSessionEpoch(sid);
       try { tameCapture?.forgetSession(sid); } catch {}
       if (tameStore) {
         try { tameStore.onSessionDeleted(tameNamespace, sid); } catch { tameDbError = true; lastErrorCode = 'DELETE_FAILED'; }
       }
+    },
+
+    async flushCapture(): Promise<void> {
+      if (tameCapture) await tameCapture.flush();
     },
 
     flushRetries(now: number = Date.now()): void {
@@ -638,6 +706,7 @@ export function createTameRuntime(deps: TameRuntimeDeps) {
         gapUnknown = true;
       }
       openProposals.clear();
+      recentToolEvidence.clear();
       sessionInfoCache.clear();
     },
 

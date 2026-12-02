@@ -1,4 +1,4 @@
-import { type ExtractedCandidate, type TameOptions, type TameStatsSnapshot } from './types.ts';
+import { type EvidenceRef, type ExtractedCandidate, type TameOptions, type TameStatsSnapshot } from './types.ts';
 export interface TameRuntimeDeps {
     readonly ctx: any;
     readonly project: string;
@@ -37,7 +37,7 @@ export declare function createTameRuntime(deps: TameRuntimeDeps): {
         };
         ingestCandidate(rawCandidate: ExtractedCandidate, ingestOpts?: import("./schema.ts").TameIngestOptions): import("./schema.ts").TameIngestResult;
         getById: (namespace: string, id: string, caller?: import("./types.ts").CallerScope, now?: number) => import("./types.ts").MemoryRecord | null;
-        getEvidence: (namespace: string, memoryID: string) => import("./types.ts").EvidenceRef[];
+        getEvidence: (namespace: string, memoryID: string) => EvidenceRef[];
         searchFts: (namespace: string, query: string, opts?: {
             limit?: number;
             kind?: import("./types.ts").MemoryKind;
@@ -93,6 +93,7 @@ export declare function createTameRuntime(deps: TameRuntimeDeps): {
     registerHooks(): Promise<void>;
     handleEvent(e: any): Promise<void>;
     forgetSession(sid: string): void;
+    flushCapture(): Promise<void>;
     flushRetries(now?: number): void;
     getStats(): TameStatsSnapshot;
     dispose(): Promise<void>;

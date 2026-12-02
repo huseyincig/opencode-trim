@@ -250,7 +250,12 @@ export function createTameCapture(opts: TameCaptureOptions) {
       const snap = revisionByMessage.get(k);
       for (const env of bucket.envelopes) {
         if (mode === 'flush-tools-only' && env.kind !== 'tool-evidence') continue;
-        enqueue(attachSnapshot(env, snap), env.kind === 'tool-evidence' ? 1 : 2);
+        const withSnap = attachSnapshot(env, snap);
+        const flushed =
+          mode === 'flush-all' && withSnap.kind === 'assistant-text'
+            ? { ...withSnap, executionOutcome: 'succeeded' as const }
+            : withSnap;
+        enqueue(flushed, flushed.kind === 'tool-evidence' ? 1 : 2);
       }
     }
     const execBucket = pendingExecAssistant.get(sid);
@@ -259,7 +264,10 @@ export function createTameCapture(opts: TameCaptureOptions) {
       pendingStageBytes = Math.max(0, pendingStageBytes - execBucket.bytes);
       if (mode === 'flush-all') {
         for (const env of execBucket.envelopes) {
-          enqueue(env, 2);
+          enqueue(
+            env.kind === 'assistant-text' ? { ...env, executionOutcome: 'succeeded' as const } : env,
+            2,
+          );
         }
       }
     }

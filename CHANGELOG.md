@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14.1 — 2026-12-02
+
+- **Corroborated End-of-Work Report Capture for TAME (`src/memory/extract.ts`, `src/memory/capture.ts`, `src/memory/runtime.ts`)**:
+  - Added bilingual (EN/TR) structured end-of-work report extraction (`extractFinalReportCandidate()` + word-boundary `clipClean()`, capped `<= 1,050 B`) recognizing completion reports and structured `##` report sections while ignoring transient progress chatter and preserving stateless `evidenceLevel: "REPORTED"` and `FAKE_APPROVAL_RE` fail-closed rejection.
+  - Stamped `executionOutcome: "succeeded"` exclusively when `session.execution.succeeded` flushes staged `assistant-text` envelopes (`src/memory/capture.ts`), keeping `execution.failed` and `execution.interrupted` assistant outputs strictly discarded.
+  - Added bounded per-session `recentToolEvidence` tracking (`<= 64` sessions, `30m` TTL, cleared on `session.deleted`/`moved`/`revert`) in `src/memory/runtime.ts`: elevates `ASSISTANT_FINAL_REPORT` / `ARCHITECTURE` / `LESSON` candidates to `CORROBORATED` with real correlated `callID` evidence references **only** when real `executed === true` completed tool runs and `executionOutcome === "succeeded"` corroborate the turn (uncorroborated reports with zero tool runs remain strictly rejected).
+- **Realistic `VERIFICATION` Runner Parsing & `bun test` Support (`src/memory/extract.ts`)**:
+  - Replaced rigid metacharacter rejection with `parseVerificationRunner()` allowing harmless `2>&1` stderr merges and at most one trailing read-only filter (`| tail` or non-inverted `| grep` / `| rg` with explicit `fail 0` proof), while continuing to reject `| head`, `grep -v` / `--invert-match`, multi-pipes, and `;`/`&&` chains fail-closed.
+  - Fixed `mPass`/`mFail` and `firstErrorLine` matching so `bun test` (`N pass` / `0 fail`) and `node --test` (`ℹ fail 0`) summary lines parse accurately without misclassifying zero-fail summaries as error lines.
+- **Task-Scoped Sprint Constraints (`src/memory/extract.ts`)**:
+  - Extended `inferScope()` to classify temporary sprint/wave constraints (`"in this sprint"`, `"bu sprintte"`, `"Do not touch D1/D2/..."`) as `scope: "task"` while keeping durable project rules (`"Do not commit, push, tag..."`, `"Never weaken fail-closed security..."`) at `scope: "project"`.
+- **Verification:** **`756 / 756`** tests passing across **61 suites** (`npm run check` — strict `tsc --noEmit`, `dist/` + TUI emit, 201-file syntax + 17-file canonical mesh SHA-256 verification, +6 new TDD tests in `test/tame-report-corroboration.test.ts`, `npm run bench`, `npm run pack:dry`, plus read-only 43-message live V2 session replay capturing `5/5` real end-of-work reports with `0` progress chatter false positives).
+
 ## 0.14.0 — 2026-12-02
 
 - **Optional Selective Memory Engine — TAME (`memory.tame`, `src/memory/*`, `src/memory-tools.ts`, `src/memory-helpers.ts`)**:

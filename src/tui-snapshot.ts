@@ -3,7 +3,7 @@
 export const STORAGE_KEY = "opencode-trim.tui"
 export const FRESH_RUNNING_MS = 15_000
 export const FRESH_IDLE_MS = 300_000
-export const TRIM_VERSION = "0.14.0"
+export const TRIM_VERSION = "0.14.1"
 
 export type TrimViewMode = "collapsed" | "default" | "expanded"
 export type HealthState = "healthy" | "caution" | "critical" | "idle"
