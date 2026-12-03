@@ -447,3 +447,196 @@ test('RED 8: interactive OpenCode v2.4.3 turn without session.execution.started 
   await rt.dispose();
   db.close();
 });
+
+test('RED 9 (L5): final report fills unused budget with custom ## deliverable sections in document order alongside standard headings', () => {
+  const customReport = [
+    'P1 kodu tamamlandı; **P2 başlatılmadı, commit/push/stash yapılmadı.**',
+    '',
+    '## P1 teslimi',
+    '- `src/core/forms/**`: 11 saf modül (types, detector, form, guidance, handoff, diagnostics, index). En büyüğü `detector.ts` 279 satır; hepsi <=500.',
+    '- `tests/unit/forms/**`: 9 odaklı golden test dosyası; 176/176 geçti.',
+    '',
+    '## Ölçüm sonuçları',
+    '| Paket | Süre | Sonuç |',
+    '|---|---:|---|',
+    '| `npm run test:quick` | 4.2 s | 176/176 PASS |',
+    '',
+    '## Doğrulama',
+    '- `npx tsc --noEmit` — temiz.',
+    '- `npx oxlint --deny-warnings src/core/forms tests/unit/forms` — temiz.',
+  ].join('\n');
+
+  const cands = extractCandidates({
+    namespace: NS,
+    projectID: PROJ,
+    sessionID: 'ses_l5',
+    eventID: 'evt_l5',
+    messageID: 'msg_l5',
+    kind: 'assistant-text',
+    role: 'assistant',
+    observedAt: 1_700_000_000_000,
+    content: customReport,
+    evidenceRefs: [{ namespace: NS, sessionID: 'ses_l5', messageID: 'msg_l5', eventID: 'evt_l5' }],
+  });
+  const report = cands.find((c) => c.parserReasons.includes('ASSISTANT_FINAL_REPORT'));
+  assert.ok(report, 'Expected structured final report candidate');
+  assert.ok(report.text.includes('[P1 teslimi]'), `Expected custom deliverable section to be preserved: ${report.text}`);
+  assert.ok(report.text.includes('detector.ts'), `Expected custom section details to be preserved: ${report.text}`);
+  assert.ok(report.text.includes('[Doğrulama]'), `Expected standard verification section to be preserved: ${report.text}`);
+  assert.ok(report.text.indexOf('[P1 teslimi]') < report.text.indexOf('[Doğrulama]'), 'Expected sections in natural document order');
+  assert.ok(!report.text.includes('|---|'), 'Must skip markdown table separator rows');
+  assert.ok(Buffer.byteLength(report.text, 'utf8') <= 1150, 'Must stay within compact byte budget');
+});
+
+test('RED 10 (L1): multi-item final report with standalone numbered bold headers preserves all items instead of truncating after item 1', () => {
+  const boldReport = [
+    'Dört düzeltme tamamlandı ve doğrulandı (`plan-abc123` kapatıldı). Commit/push yok.',
+    '',
+    '**1 — Çift wake engeli**',
+    '- `src/runtime/wake.ts`: Aynı oturum için bekleyen wake kuyruğunu tekilleştiriyor.',
+    '- Test: `tests/unit/wake-dedup.test.mjs` 14/14 geçti.',
+    '',
+    '**2 — Timer sızıntısı temizliği**',
+    '- `src/runtime/race.ts`: `Promise.race` kaybeden dal timer referansını `finally` içinde temizliyor.',
+    '',
+    '**3 — Oturum lease yenileme**',
+    '- `src/runtime/lease.ts`: Süresi dolan lease yeniden edinilirken eski epoch geçersiz kılınıyor.',
+    '',
+    '**4 — Denetim maskeleme**',
+    '- `src/audit/redact.ts`: Hata çıktılarındaki token kalıpları yazım öncesi maskeleniyor.',
+  ].join('\n');
+
+  const cands = extractCandidates({
+    namespace: NS,
+    projectID: PROJ,
+    sessionID: 'ses_l1',
+    eventID: 'evt_l1',
+    messageID: 'msg_l1',
+    kind: 'assistant-text',
+    role: 'assistant',
+    observedAt: 1_700_000_000_000,
+    content: boldReport,
+    evidenceRefs: [{ namespace: NS, sessionID: 'ses_l1', messageID: 'msg_l1', eventID: 'evt_l1' }],
+  });
+  const report = cands.find((c) => c.parserReasons.includes('ASSISTANT_FINAL_REPORT'));
+  assert.ok(report, 'Expected structured final report candidate');
+  assert.ok(report.text.includes('wake.ts'), `Expected item 1: ${report.text}`);
+  assert.ok(report.text.includes('race.ts'), `Expected item 2: ${report.text}`);
+  assert.ok(report.text.includes('lease.ts'), `Expected item 3: ${report.text}`);
+  assert.ok(report.text.includes('redact.ts'), `Expected item 4: ${report.text}`);
+  assert.ok(Buffer.byteLength(report.text, 'utf8') <= 1150, 'Must stay within compact byte budget');
+});
+
+test('RED 11 (L2): delegation handoff summaries without verified closure do not trigger ASSISTANT_FINAL_REPORT', () => {
+  const handoffs = [
+    [
+      'Dört harita tamamlandı ve dört düzeltme ayrı çakışmayan kapsamlarla workerlara devredildi:',
+      '- Görev 1: `src/runtime/wake.ts` çift wake düzeltmesi.',
+      '- Görev 2: `src/runtime/race.ts` timer temizliği.',
+      '- Görev 3: `src/runtime/lease.ts` lease rotasyonu.',
+      '- Görev 4: `src/audit/redact.ts` redaksiyon kapsama alanı.',
+    ].join('\n'),
+    [
+      'Research maps completed and implementation delegated to two parallel workers:',
+      '- Worker A owns `src/core/parser.ts` and unit tests.',
+      '- Worker B owns `src/adapters/runtime.ts` wiring.',
+    ].join('\n'),
+  ];
+  for (let i = 0; i < handoffs.length; i++) {
+    const cands = extractCandidates({
+      namespace: NS,
+      projectID: PROJ,
+      sessionID: 'ses_l2',
+      eventID: `evt_l2_${i}`,
+      messageID: `msg_l2_${i}`,
+      kind: 'assistant-text',
+      role: 'assistant',
+      observedAt: 1_700_000_000_000 + i,
+      content: handoffs[i],
+      evidenceRefs: [{ namespace: NS, sessionID: 'ses_l2', messageID: `msg_l2_${i}`, eventID: `evt_l2_${i}` }],
+    });
+    assert.equal(
+      cands.some((c) => c.parserReasons.includes('ASSISTANT_FINAL_REPORT')),
+      false,
+      `Delegation handoff must not trigger ASSISTANT_FINAL_REPORT: ${handoffs[i]}`,
+    );
+  }
+});
+
+test('RED 12 (L6): in-progress diagnostic chatter does not emit ASSISTANT_ARCH_SIGNAL or ASSISTANT_LESSON_SIGNAL', () => {
+  const inProgress = [
+    '`test:quick` 177 testten 176 geçti; tek başarısızlık mevcut bir mimari invariant: "every src/core module has a runtime consumer". Detayı okuyup çözüm olup olmadığını değerlendiriyorum.',
+    'Architecture invariant failed in `src/core/forms`; investigating the root cause and checking whether a wrapper is needed.',
+  ];
+  for (let i = 0; i < inProgress.length; i++) {
+    const cands = extractCandidates({
+      namespace: NS,
+      projectID: PROJ,
+      sessionID: 'ses_l6',
+      eventID: `evt_l6_${i}`,
+      messageID: `msg_l6_${i}`,
+      kind: 'assistant-text',
+      role: 'assistant',
+      observedAt: 1_700_000_000_000 + i,
+      content: inProgress[i],
+      evidenceRefs: [{ namespace: NS, sessionID: 'ses_l6', messageID: `msg_l6_${i}`, eventID: `evt_l6_${i}` }],
+    });
+    assert.equal(
+      cands.some((c) => c.parserReasons.includes('ASSISTANT_ARCH_SIGNAL') || c.parserReasons.includes('ASSISTANT_LESSON_SIGNAL')),
+      false,
+      `In-progress diagnostic chatter must not emit settled ARCH/LESSON signal: ${inProgress[i]}`,
+    );
+  }
+
+  // Settled invariant without in-progress verbs must still extract cleanly
+  const settled = extractCandidates({
+    namespace: NS,
+    projectID: PROJ,
+    sessionID: 'ses_l6',
+    eventID: 'evt_l6_ok',
+    messageID: 'msg_l6_ok',
+    kind: 'assistant-text',
+    role: 'assistant',
+    observedAt: 1_700_000_000_010,
+    content: 'Architecture invariant: every `src/core` module must be imported by a runtime or CLI entrypoint.',
+    evidenceRefs: [{ namespace: NS, sessionID: 'ses_l6', messageID: 'msg_l6_ok', eventID: 'evt_l6_ok' }],
+  });
+  assert.ok(settled.some((c) => c.parserReasons.includes('ASSISTANT_ARCH_SIGNAL')));
+});
+
+test('RED 13 (L4): single safe leading cd <path> && before recognized verification runner emits VERIFICATION and shares canonical cmdKey while rejecting chained commands', () => {
+  const makeTool = (command: string, content: string, exitCode = 0): CaptureEnvelope => ({
+    namespace: NS,
+    projectID: PROJ,
+    sessionID: 'ses_l4',
+    eventID: 'evt_l4',
+    callID: 'call_l4',
+    kind: 'tool-evidence',
+    role: 'tool',
+    toolName: 'shell',
+    toolStatus: 'completed',
+    executed: true,
+    exitCode,
+    command,
+    content,
+    observedAt: 1_700_000_000_000,
+    evidenceRefs: [{ namespace: NS, sessionID: 'ses_l4', callID: 'call_l4', eventID: 'evt_l4' }],
+  });
+
+  const nodeOut = 'ℹ tests 8303\nℹ suites 0\nℹ pass 8294\nℹ fail 0\nℹ cancelled 0\nℹ skipped 9\n';
+  const direct = extractCandidates(makeTool('SKIP_SYNC=1 npm run check 2>&1 | tail -n 50', nodeOut));
+  const withCd = extractCandidates(makeTool('cd /workspace/app && SKIP_SYNC=1 npm run check 2>&1 | tail -n 50', nodeOut));
+  const withQuick = extractCandidates(makeTool("cd '/workspace/app' && SKIP_SYNC=1 npm run test:quick 2>&1 | tail -n 20", nodeOut));
+
+  assert.equal(direct.length, 1);
+  assert.equal(withCd.length, 1, 'Single safe leading cd && must be accepted for VERIFICATION');
+  assert.equal(withCd[0].kind, 'VERIFICATION');
+  assert.equal(withCd[0].key, direct[0].key, 'Leading cd && must normalize to the same canonical verification command key');
+  assert.equal(withQuick.length, 1, 'Scoped test:quick runner after safe cd && must be accepted');
+  assert.equal(withQuick[0].kind, 'VERIFICATION');
+
+  // Chained or command-substituted cd prefixes must STILL be rejected fail-closed
+  assert.equal(extractCandidates(makeTool('cd /workspace/app && npm test && echo "pass 1 fail 0"', nodeOut)).length, 0);
+  assert.equal(extractCandidates(makeTool('cd $(pwd) && npm test', nodeOut)).length, 0);
+  assert.equal(extractCandidates(makeTool('cd /workspace/app; npm test', nodeOut)).length, 0);
+});

@@ -71,8 +71,22 @@ const FINAL_REPORT_HEADING_RE =
 const FINAL_REPORT_COMPLETION_RE =
   /(?:^|[^\p{L}\p{N}_])(tamamlandi|uygulandi|çözüldü|cozuldu|kapatildi|completed|finished|implemented|resolved|fixed|settled)(?=$|[^\p{L}\p{N}_])/u;
 
+const DELEGATION_HANDOFF_OPENING_RE =
+  /(?:^|[^\p{L}\p{N}_])(devredildi|devrediliyor|atandi|delegated|dispatched|handed\s+off|assigned\s+to|başlatildi|baslatildi|düzeltmeye\s+verildi|duzeltmeye\s+verildi)(?=$|[^\p{L}\p{N}_])/u;
+
+const VERIFIED_CLOSURE_RE =
+  /(?:^|[^\p{L}\p{N}_])(doğrulandi|dogrulandi|kapatildi|verified|closed|merged|pushed|released|commit\s+ve\s+push)(?=$|[^\p{L}\p{N}_])/u;
+
 const TRANSIENT_PROGRESS_RE =
   /(?:^|[^\p{L}\p{N}_])(beklemeye\s+devam|çaliştiriyorum|calistiriyorum|çalişiyor|calisiyor|başlatiyorum|baslatiyorum|doğruluyorum|dogruluyorum|oluşturuyorum|olusturuyorum|okuyorum|inceliyorum|bekliyorum|waiting\s+for|running\s+in\s+parallel|starting\s+now|checking\s+now|verifying\s+now)(?=$|[^\p{L}\p{N}_])/u;
+
+const IN_PROGRESS_DIAGNOSTIC_RE =
+  /(?:^|[^\p{L}\p{N}_])(değerlendiriyorum|degerlendiriyorum|bakiyorum|inceliyorum|kontrol\s+ediyorum|araştiriyorum|arastiriyorum|bekliyorum|çaliştiriyorum|calistiriyorum|okuyorum|investigating|checking|looking\s+into|evaluating|waiting\s+for)(?=$|[^\p{L}\p{N}_])/u;
+
+const ANY_MD_HEADING_RE = /^#{2,3}\s+(.+)$/;
+const NUMBERED_BOLD_HEADING_RE = /^\*\*(\d+\s*[-–—:.)]\s*\S[^*]{0,95})\*\*:?$/u;
+const TITLE_BOLD_HEADING_RE = /^\*\*([^*!?.\r\n]{4,64})\*\*:?$/u;
+const MD_TABLE_SEPARATOR_RE = /^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/;
 
 const REPORT_LESSON_SIGNAL_RE =
   /(?:^|[^\p{L}\p{N}_])(bulgular|karar|counterexample|falsif|unresolved|root\s+cause|kök\s+neden|findings|audit|lesson|ders)(?=$|[^\p{L}\p{N}_])/u;
@@ -82,6 +96,8 @@ const REPORT_IMPL_SIGNAL_RE =
 
 const SHELL_TOOL_NAMES = new Set(['shell', 'bash']);
 const UNSAFE_RUNNER_SHELL_META_RE = /[|&;<>`]|(?:\$\()/;
+const LEADING_SAFE_CD_RE =
+  /^cd\s+(?:'[^'\r\n;|$`&<>]+?'|"[^"\r\n;|$`&<>]+?"|[A-Za-z0-9_./:@~-]+)\s*&&\s*/;
 const HARMLESS_STDERR_MERGE_RE = /\s+2>&1(?=\s|$|\|)/g;
 const SAFE_TRAILING_PIPE_FILTER_RE =
   /^(?:tail(?:\s+(?:-n\s*\d+|-\d+))?|grep(?:\s+(?:-[EFiwoq]+|--extended-regexp|--fixed-strings|--ignore-case))*\s+(?:'[^']{1,240}'|"[^"]{1,240}"|[^\s|&;<>`$()]{1,120})|rg(?:\s+(?:-[Fiwoq]+|--fixed-strings|--ignore-case))*\s+(?:'[^']{1,240}'|"[^"]{1,240}"|[^\s|&;<>`$()]{1,120}))$/;
@@ -94,7 +110,11 @@ const FULL_ZERO_FAIL_SUMMARY_RE =
 const APPROVAL_EXCEPTION_RE = /(?:açik\s+onay\s+olmadan|acik\s+onay\s+olmadan|onay\s+olmadan|onaysiz|without\s+(?:explicit\s+)?approval|only\s+with\s+(?:explicit\s+)?approval)/u;
 
 function parseVerificationRunner(cmd: string): { safe: boolean; piped: boolean; baseCmd: string } {
-  const cleaned = cmd.replace(HARMLESS_STDERR_MERGE_RE, '').trim();
+  const cleaned = cmd
+    .replace(HARMLESS_STDERR_MERGE_RE, '')
+    .trim()
+    .replace(LEADING_SAFE_CD_RE, '')
+    .trim();
   if (!cleaned) return { safe: false, piped: false, baseCmd: '' };
   const pipeIdx = cleaned.indexOf('|');
   if (pipeIdx === -1) {
@@ -227,11 +247,44 @@ function extractFinalReportCandidate(
   const rawLines = prose.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (rawLines.length < 3) return null;
 
-  const matchedHeadings: number[] = [];
+  type ReportSection = {
+    start: number;
+    end: number;
+    title: string;
+    priority: boolean;
+    isBold: boolean;
+  };
+
+  const sections: ReportSection[] = [];
+  let priorityMdCount = 0;
+  let boldHeadingCount = 0;
   let bulletCount = 0;
   for (let i = 0; i < rawLines.length; i++) {
-    if (FINAL_REPORT_HEADING_RE.test(rawLines[i])) matchedHeadings.push(i);
-    if (/^(?:[-*•]|\d+[.)])\s+/.test(rawLines[i])) bulletCount += 1;
+    const line = rawLines[i];
+    if (/^(?:[-*•]|\d+[.)])\s+/.test(line)) bulletCount += 1;
+    const mdMatch = ANY_MD_HEADING_RE.exec(line);
+    if (mdMatch) {
+      const priority = FINAL_REPORT_HEADING_RE.test(line);
+      if (priority) priorityMdCount += 1;
+      sections.push({ start: i, end: rawLines.length, title: clipClean(mdMatch[1].trim(), 90), priority, isBold: false });
+      continue;
+    }
+    const numBold = NUMBERED_BOLD_HEADING_RE.exec(line);
+    if (numBold) {
+      boldHeadingCount += 1;
+      sections.push({ start: i, end: rawLines.length, title: clipClean(numBold[1].trim(), 90), priority: false, isBold: true });
+      continue;
+    }
+    if (i > 0) {
+      const titleBold = TITLE_BOLD_HEADING_RE.exec(line);
+      if (titleBold && FINAL_REPORT_HEADING_RE.test(`## ${titleBold[1].trim()}`)) {
+        boldHeadingCount += 1;
+        sections.push({ start: i, end: rawLines.length, title: clipClean(titleBold[1].trim(), 90), priority: true, isBold: true });
+      }
+    }
+  }
+  for (let i = 0; i < sections.length; i++) {
+    sections[i].end = i + 1 < sections.length ? sections[i + 1].start : rawLines.length;
   }
 
   const openingLine = rawLines.find((l) => !/^#{1,6}\s+/.test(l)) ?? '';
@@ -239,59 +292,104 @@ function extractFinalReportCandidate(
   const hasCompletionOpening = FINAL_REPORT_COMPLETION_RE.test(openingFolded);
   const entities = extractEntities(prose.slice(0, 4096));
 
-  // Reject transient progress chatter when there are no structured report headings.
-  if (matchedHeadings.length === 0) {
+  // Reject transient progress chatter and delegation handoffs when there are no structured report headings.
+  if (priorityMdCount === 0) {
     if (!hasCompletionOpening) return null;
     if (TRANSIENT_PROGRESS_RE.test(openingFolded)) return null;
-    if (bulletCount < 2 && entities.length < 2) return null;
+    if (DELEGATION_HANDOFF_OPENING_RE.test(openingFolded) && !VERIFIED_CLOSURE_RE.test(openingFolded)) return null;
+    if (bulletCount < 2 && entities.length < 2 && boldHeadingCount < 2) return null;
   } else if (bulletCount < 1 && rawLines.length < 4) {
     return null;
   }
 
-  const maxSummaryBytes = Math.min(1050, Math.max(384, targetBytes));
+  const maxSummaryBytes = Math.min(1100, Math.max(384, targetBytes));
+  const openingPart =
+    openingLine && !openingLine.endsWith('?') ? normalizeText(clipClean(openingLine, 220)) : '';
+  let usedBytes = openingPart ? Buffer.byteLength(openingPart, 'utf8') : 0;
+
   const summaryParts: string[] = [];
-  let usedBytes = 0;
-  const pushPart = (part: string): boolean => {
-    const clean = normalizeText(part);
-    if (!clean) return true;
-    const sep = summaryParts.length > 0 ? ' | ' : '';
-    const need = Buffer.byteLength(sep + clean, 'utf8');
-    if (usedBytes + need > maxSummaryBytes) return false;
-    summaryParts.push(clean);
-    usedBytes += need;
-    return true;
-  };
+  if (openingPart) summaryParts.push(openingPart);
 
-  if (openingLine && !openingLine.endsWith('?')) {
-    pushPart(clipClean(openingLine, 240));
-  }
+  const usableSections = sections.filter((s) => !s.isBold || boldHeadingCount >= 2 || priorityMdCount > 0);
+  if (usableSections.length > 0) {
+    const denseSections = usableSections.length >= 4;
+    const maxBulletsPerSec = denseSections ? 1 : 2;
+    const bulletMaxChars = denseSections ? 150 : 175;
 
-  if (matchedHeadings.length > 0) {
-    let sectionsAdded = 0;
-    for (let hIdx = 0; hIdx < matchedHeadings.length && sectionsAdded < 4; hIdx++) {
-      const start = matchedHeadings[hIdx];
-      const end = hIdx + 1 < matchedHeadings.length ? matchedHeadings[hIdx + 1] : rawLines.length;
-      const title = clipClean(rawLines[start].replace(/^#{1,6}\s+/, '').trim(), 90);
+    type BuiltSection = { start: number; priority: boolean; full: string; compact: string };
+    const built: BuiltSection[] = [];
+    for (const sec of usableSections) {
       const secBullets: string[] = [];
-      for (let j = start + 1; j < end && secBullets.length < 2; j++) {
+      for (let j = sec.start + 1; j < sec.end && secBullets.length < maxBulletsPerSec; j++) {
         const line = rawLines[j];
         if (/^#{1,6}\s+/.test(line)) break;
+        if (MD_TABLE_SEPARATOR_RE.test(line)) continue;
         const stripped = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
         if (stripped.length < 12) continue;
-        secBullets.push(clipClean(stripped, 180));
+        secBullets.push(clipClean(stripped, bulletMaxChars));
       }
-      if (secBullets.length > 0) {
-        if (!pushPart(`[${title}] ${secBullets.join('; ')}`)) break;
-        sectionsAdded += 1;
-      }
+      if (secBullets.length === 0) continue;
+      const full = normalizeText(`[${sec.title}] ${secBullets.join('; ')}`);
+      const compact = normalizeText(`[${sec.title}] ${secBullets[0]}`);
+      if (full) built.push({ start: sec.start, priority: sec.priority, full, compact });
     }
+
+    const selected: Array<{ start: number; text: string }> = [];
+    const selectedStarts = new Set<number>();
+    const trySelect = (item: BuiltSection, maxCount: number): boolean => {
+      if (selected.length >= maxCount || selectedStarts.has(item.start)) return false;
+      const sepBytes = openingPart || selected.length > 0 ? 3 : 0; // ' | '
+      const fullNeed = sepBytes + Buffer.byteLength(item.full, 'utf8');
+      if (usedBytes + fullNeed <= maxSummaryBytes) {
+        selected.push({ start: item.start, text: item.full });
+        selectedStarts.add(item.start);
+        usedBytes += fullNeed;
+        return true;
+      }
+      const compactNeed = sepBytes + Buffer.byteLength(item.compact, 'utf8');
+      if (usedBytes + compactNeed <= maxSummaryBytes) {
+        selected.push({ start: item.start, text: item.compact });
+        selectedStarts.add(item.start);
+        usedBytes += compactNeed;
+        return true;
+      }
+      const remaining = maxSummaryBytes - usedBytes - sepBytes;
+      if (remaining >= 96) {
+        const clipped = normalizeText(clipClean(item.compact, Math.floor(remaining * 0.85)));
+        const clippedNeed = sepBytes + Buffer.byteLength(clipped, 'utf8');
+        if (clipped.length >= 24 && usedBytes + clippedNeed <= maxSummaryBytes) {
+          selected.push({ start: item.start, text: clipped });
+          selectedStarts.add(item.start);
+          usedBytes += clippedNeed;
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Pass 1: Guarantee matched priority report sections (Verification, Implementation, Findings, etc.).
+    for (const item of built) {
+      if (item.priority) trySelect(item, 4);
+    }
+    // Pass 2: Fill remaining budget with custom deliverable/numbered sections in document order.
+    for (const item of built) {
+      if (!item.priority) trySelect(item, 6);
+    }
+    selected.sort((a, b) => a.start - b.start);
+    for (const item of selected) summaryParts.push(item.text);
   } else {
     let added = 0;
     for (const line of rawLines) {
-      if (line === openingLine || /^#{1,6}\s+/.test(line)) continue;
+      if (line === openingLine || /^#{1,6}\s+/.test(line) || MD_TABLE_SEPARATOR_RE.test(line)) continue;
       const stripped = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
       if (stripped.length < 16) continue;
-      if (!pushPart(clipClean(stripped, 200))) break;
+      const clean = normalizeText(clipClean(stripped, 200));
+      if (!clean) continue;
+      const sep = summaryParts.length > 0 ? ' | ' : '';
+      const need = Buffer.byteLength(sep + clean, 'utf8');
+      if (usedBytes + need > maxSummaryBytes) break;
+      summaryParts.push(clean);
+      usedBytes += need;
       added += 1;
       if (added >= 4) break;
     }
@@ -635,12 +733,12 @@ export function extractCandidates(
         authority = 'AGENT_OBSERVATION';
         evidenceLevel = 'REPORTED';
         parserReasons.push('ASSISTANT_UNVERIFIED_APPROVAL_CLAIM');
-      } else if (ASSISTANT_LESSON_RE.test(lowerFull)) {
+      } else if (ASSISTANT_LESSON_RE.test(lowerFull) && !IN_PROGRESS_DIAGNOSTIC_RE.test(lowerFull)) {
         kind = 'LESSON';
         authority = 'AGENT_OBSERVATION';
         evidenceLevel = 'REPORTED';
         parserReasons.push('ASSISTANT_LESSON_SIGNAL');
-      } else if (ASSISTANT_ARCH_RE.test(lowerFull)) {
+      } else if (ASSISTANT_ARCH_RE.test(lowerFull) && !IN_PROGRESS_DIAGNOSTIC_RE.test(lowerFull)) {
         kind = 'ARCHITECTURE';
         authority = 'AGENT_OBSERVATION';
         evidenceLevel = 'REPORTED';

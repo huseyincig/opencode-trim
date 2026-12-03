@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.4 — 2026-12-03
+
+- **TAME End-of-Work Report Summary Fidelity & Noise Hardening (`src/memory/extract.ts`)**:
+  - **Two-Pass Budget-Filling Section Extractor (`extractFinalReportCandidate`):** Guarantees priority report sections (`Verification`, `Implementation`, `Architecture`, `Findings`, etc.) in Pass 1, then fills remaining compact UTF-8 summary budget (`<= 1,100 B`) with custom `##` deliverable sections (e.g. `## P1 deliverables`, `## 1. Scoped runner`, `## Before → After`) in natural document order while skipping Markdown table separator rows (`|---|`).
+  - **Multi-Item Bold Section Headers:** Recognizes standalone numbered (`**1 — ...**` .. `**4 — ...**`) and titled bold headers with adaptive 1-bullet compaction on dense (4+ section) reports so multi-item completions preserve every item instead of truncating after item 1.
+  - **Delegation Handoff & In-Progress Diagnostic Guards:** Excludes delegation/dispatch openings (`delegated`, `dispatched`, `devredildi`, `başlatıldı`) from `ASSISTANT_FINAL_REPORT` unless paired with verified closure (`verified`, `closed`, `doğrulandı`, `kapatıldı`), and blocks active in-progress investigation phrasing (`investigating`, `checking`, `değerlendiriyorum`, `inceliyorum`) from emitting settled `ASSISTANT_ARCH_SIGNAL` / `ASSISTANT_LESSON_SIGNAL` records.
+  - **Canonical `cd <path> &&` Verification Runner Normalization (`parseVerificationRunner`):** Strips at most one safe leading `cd <simple-path> &&` prefix before recognized verification runners (`npm run check`, `npm run test:quick`, `bun test`, etc.) so `cd`-prefixed verification runs produce `VERIFICATION` proofs sharing the same canonical `verificationCommandKey` as direct runs (enabling clean `FAILURE` supersession), while continuing to reject chained `&&`, `;`, and `$(...)` fail-closed.
+- **Verification:** **`763 / 763`** tests passing across **61 suites** (`npm run check`, `npm run bench`, `npm run pack:dry`, +`RED 9`–`RED 13` in `test/tame-report-corroboration.test.ts`), plus read-only replay of **391** live OpenCode `v2.4.4` assistant messages capturing **`10 / 10` (`100%`)** end-of-work reports with **`0`** false positives.
+
 ## 0.14.3 — 2026-12-03
 
 - **Hotfix: Interactive OpenCode V2 Turn Corroboration & Per-Turn Reset (`src/memory/runtime.ts`)**:
