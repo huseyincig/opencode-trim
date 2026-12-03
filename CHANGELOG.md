@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.3 — 2026-12-03
+
+- **Hotfix: Interactive OpenCode V2 Turn Corroboration & Per-Turn Reset (`src/memory/runtime.ts`)**:
+  - **Root Cause:** In live interactive OpenCode V2 (`v2.4.3`–`v2.4.4`) turns, `session.text.ended` is emitted directly without an active `session.execution.started` staging fence, leaving `envelope.executionOutcome` `undefined`. Gating `toolCorroboration` strictly on `envelope.executionOutcome === "succeeded"` rejected genuine tool-backed end-of-work reports even after `recentToolEvidence` was populated.
+  - **Fix:** Allowed current-turn `recentToolEvidence` corroboration whenever `envelope.executionOutcome !== "failed" && envelope.executionOutcome !== "interrupted"`, cleared `recentToolEvidence` on every non-synthetic `user-delivered` prompt so pure-chat follow-up turns can never borrow prior-turn tool evidence, and added `session.execution.started`/`session.execution.succeeded` to `TAME_LIFECYCLE_EVENTS`.
+- **Verification:** **`758 / 758`** tests passing across **61 suites** (`npm run check`, `npm run bench`, `npm run pack:dry`, +`RED 8` in `test/tame-report-corroboration.test.ts`), plus **real isolated `opencode v2.4.4 --standalone` host E2E verification** (zero mocked events): captured both `VERIFICATION` (`npm test`, `tests=1 pass=1 fail=0`, `DIRECT`) and `ARCHITECTURE` (`Task DEMO-01 completed.`, `CORROBORATED`, `score=81`, backed by 3 real correlated tool `call_id` rows in `tame_evidence`) with `0` rejected reports and `0` interim chatter noise.
+
 ## 0.14.2 — 2026-12-02
 
 - **Hotfix: OpenCode V2 `session.tool.success` Local-Execution Semantics (`src/memory/capture.ts`)**:

@@ -9,6 +9,8 @@ const TAME_LIFECYCLE_EVENTS = new Set([
     'session.moved',
     'session.revert.committed',
     'session.forked',
+    'session.execution.started',
+    'session.execution.succeeded',
     'session.execution.failed',
     'session.execution.interrupted',
     'session.agent.selected',
@@ -315,6 +317,11 @@ export function createTameRuntime(deps) {
                     if (typeof envelope.content === 'string' && (envelope.content.includes('<recent_work>') || envelope.content.includes('[opencode-trim: historical memory records'))) {
                         return;
                     }
+                    if (envelope.kind === 'user-delivered' && !envelope.isSynthetic) {
+                        // Reset per-turn tool corroboration on every genuine new user turn so
+                        // subsequent pure-chat turns cannot borrow tool executions from prior turns.
+                        recentToolEvidence.delete(envelope.sessionID);
+                    }
                     // Track real completed tool executions per session so final end-of-work reports can be genuinely corroborated.
                     if (envelope.kind === 'tool-evidence' &&
                         envelope.toolStatus === 'completed' &&
@@ -351,7 +358,8 @@ export function createTameRuntime(deps) {
                         openProposals.delete(envelope.sessionID);
                     }
                     const toolCorroboration = envelope.kind === 'assistant-text' &&
-                        envelope.executionOutcome === 'succeeded' &&
+                        envelope.executionOutcome !== 'failed' &&
+                        envelope.executionOutcome !== 'interrupted' &&
                         envelope.namespace === tameNamespace
                         ? (() => {
                             const rec = recentToolEvidence.get(envelope.sessionID);

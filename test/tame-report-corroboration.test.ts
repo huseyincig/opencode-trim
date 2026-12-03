@@ -368,3 +368,82 @@ test('RED 7: real OpenCode v2.4.3 local session.tool.success (p.executed=false) 
   await rt.dispose();
   db.close();
 });
+
+test('RED 8: interactive OpenCode v2.4.3 turn without session.execution.started corroborates final report from current-turn tools and resets corroboration on next user turn', async () => {
+  const db = new DatabaseSync(':memory:');
+  const activeOpts = { ...TAME_DEFAULTS, enabled: true, mode: 'active' as const };
+  const loc = { directory: PROJ };
+  const rt = createTameRuntime({
+    ctx: {
+      location: loc,
+      session: {
+        get: async () => ({ location: loc }),
+        context: async () => ({
+          messages: [
+            { id: 'u1', role: 'user', text: 'Implement round badge fix and verify.' },
+            { id: 'u2', role: 'user', text: 'Summarize a hypothetical architecture without running any tools.' },
+          ],
+        }),
+      },
+    },
+    tameOpts: activeOpts,
+    tameNamespace: NS,
+    sharedDb: db,
+    project: PROJ,
+    localDir: PROJ,
+    isAgentAllowed: () => true,
+    hasAgentPolicy: false,
+    onSessionPurged: () => {},
+    regs: [],
+    isDisposed: () => false,
+  });
+  await rt.registerHooks();
+
+  const sid = 'ses_interactive_v243';
+  // Turn 1: NO session.execution.started / succeeded emitted (matches live v2.4.3 interactive TUI turn)
+  await rt.handleEvent({ type: 'session.inbox.delivered', id: 'i1', location: loc, durable: { seq: 1 }, data: { sessionID: sid, inboxID: 'u1' } });
+  await rt.handleEvent({
+    type: 'session.tool.called',
+    id: 'i2',
+    location: loc,
+    durable: { seq: 2 },
+    data: { sessionID: sid, assistantMessageID: 'm1', id: 'call_turn1', name: 'read', input: { filePath: 'src/auth/rotation.ts' } },
+  });
+  await rt.handleEvent({
+    type: 'session.tool.success',
+    id: 'i3',
+    location: loc,
+    durable: { seq: 3 },
+    data: { sessionID: sid, assistantMessageID: 'm1', id: 'call_turn1', executed: false, content: [{ type: 'text', text: 'export function rotate() {}' }] },
+  });
+  await rt.handleEvent({
+    type: 'session.text.ended',
+    id: 'i4',
+    location: loc,
+    durable: { seq: 4 },
+    data: { sessionID: sid, assistantMessageID: 'm2', ordinal: 0, text: SAMPLE_EN_REPORT },
+  });
+  await rt.flushCapture();
+
+  const afterTurn1 = db.prepare('SELECT id, kind, evidence_level, status FROM tame_memory WHERE session_id = ?').all(sid) as any[];
+  assert.equal(afterTurn1.length, 1, 'Expected corroborated final report in interactive turn without session.execution.started');
+  assert.equal(afterTurn1[0].evidence_level, 'CORROBORATED');
+  assert.equal(afterTurn1[0].status, 'ACTIVE');
+
+  // Turn 2: New user prompt clears prior turn tool corroboration -> pure chat report with ZERO tools MUST be rejected!
+  await rt.handleEvent({ type: 'session.inbox.delivered', id: 'i5', location: loc, durable: { seq: 5 }, data: { sessionID: sid, inboxID: 'u2' } });
+  await rt.handleEvent({
+    type: 'session.text.ended',
+    id: 'i6',
+    location: loc,
+    durable: { seq: 6 },
+    data: { sessionID: sid, assistantMessageID: 'm3', ordinal: 0, text: SAMPLE_TR_REPORT },
+  });
+  await rt.flushCapture();
+
+  const afterTurn2 = db.prepare('SELECT COUNT(*) as c FROM tame_memory WHERE session_id = ?').get(sid) as { c: number };
+  assert.equal(afterTurn2.c, 1, 'Turn 2 without tools must NOT borrow Turn 1 tool corroboration');
+
+  await rt.dispose();
+  db.close();
+});
