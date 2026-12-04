@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { openMemoryStore } from '../src/memory-store.ts';
 import { openTameStore } from '../src/memory/store.ts';
-import { recallMemory, expandMemoryRecord, UNTRUSTED_MEMORY_NOTICE } from '../src/memory/retrieval.ts';
+import { recallMemory, expandMemoryRecord, formatTameRecall, UNTRUSTED_MEMORY_NOTICE } from '../src/memory/retrieval.ts';
 import { parseOptions } from '../src/config.ts';
 import { setupMemory, TOOL_NAME } from '../src/memory.ts';
 import { TAME_DEFAULTS, type ExtractedCandidate } from '../src/memory/types.ts';
@@ -184,9 +185,15 @@ test('F06: setupMemory with memory.tame active captures without compaction, keep
     const historyTool = tools.get(TOOL_NAME);
     assert.ok(historyTool);
 
-    // Backwards-compatible default call (compaction archive only -> empty because no compaction happened)
-    const legacyRes = await historyTool.execute({ query: 'commit push' }, { location: { directory: '/tmp/trim-f06-proj' }, sessionID: 'ses_live' });
-    assert.equal(legacyRes.output.results.length, 0);
+    // Default call: when TAME is active, omitted `source` searches both compaction archive and TAME ("all");
+    // when TAME is observe/off, omitted `source` stays compaction-only.
+    const defaultRes = await historyTool.execute({ query: 'commit push' }, { location: { directory: '/tmp/trim-f06-proj' }, sessionID: 'ses_live' });
+    assert.equal(defaultRes.output.results.length, 0);
+
+    // Explicit compaction-only call always skips TAME memory
+    const compOnlyRes = await historyTool.execute({ query: 'commit push', source: 'compaction' }, { location: { directory: '/tmp/trim-f06-proj' }, sessionID: 'ses_live' });
+    assert.equal(compOnlyRes.output.results.length, 0);
+    assert.equal(compOnlyRes.output.memory, undefined);
 
     // TAME memory query (source: 'memory')
     const memRes = await historyTool.execute({ query: 'commit push', source: 'memory' }, { location: { directory: '/tmp/trim-f06-proj' }, sessionID: 'ses_live' });
@@ -195,20 +202,88 @@ test('F06: setupMemory with memory.tame active captures without compaction, keep
     closed = true;
     const w = wake; wake = null; w?.();
     await stop();
-    return { memRes, stats };
+    return { defaultRes, memRes, stats };
   };
 
-  // Observe mode: dry-run counters only, ZERO durable records written
+  // Observe mode: dry-run counters only, ZERO durable records written, omitted source stays compaction-only
   const obs = await runScenario('observe');
+  assert.equal(obs.defaultRes.output.memory, undefined, 'observe mode omitted source must stay compaction-only');
   assert.equal(obs.memRes.output.memory.length, 0, 'observe mode must not persist active records');
   assert.equal(obs.stats.mode, 'observe');
   assert.ok(obs.stats.accepted >= 1, 'observe mode must track dry-run decision counters');
 
-  // Active mode: durable constraint captured without compaction and recalled via source='memory'
+  // Active mode: durable constraint captured without compaction and recalled BOTH by omitted source (default "all") and source="memory"
   const act = await runScenario('active');
+  assert.ok(Array.isArray(act.defaultRes.output.memory) && act.defaultRes.output.memory.length === 1, 'active mode omitted source must default to "all" and return TAME records');
+  assert.equal(act.defaultRes.output.memory[0].kind, 'CONSTRAINT');
   assert.equal(act.memRes.output.memory.length, 1, 'active mode must capture and recall without compaction');
   assert.equal(act.memRes.output.memory[0].kind, 'CONSTRAINT');
   assert.equal(act.memRes.output.memory[0].authority, 'USER_EXPLICIT');
   assert.ok(act.memRes.content.includes(UNTRUSTED_MEMORY_NOTICE));
   assert.equal(act.stats.active, 1);
+});
+
+test('F07: recall output includes UTC timestamp + relative age and ranks newer ASSISTANT_FINAL_REPORT snapshots above stale ones', () => {
+  const db = new DatabaseSync(':memory:');
+  const store = openTameStore(db, { ...TAME_DEFAULTS, enabled: true, mode: 'active' });
+  const now = Date.parse('2026-12-04T16:00:00Z');
+  const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
+  const tenMinsAgo = now - 10 * 60 * 1000;
+
+  const older = store.ingestCandidate(makeCand({
+    kind: 'ARCHITECTURE',
+    key: undefined,
+    value: undefined,
+    conditions: [],
+    polarity: 'neutral',
+    text: 'Auth audit snapshot: token rotation unresolved and pending verification in src/auth.ts.',
+    entities: ['src/auth.ts'],
+    sourceRole: 'assistant',
+    authority: 'AGENT_OBSERVATION',
+    evidenceLevel: 'CORROBORATED',
+    observedAt: twoDaysAgo,
+    sourceTime: twoDaysAgo,
+    sourceIdentity: 'evt_f07_old:report',
+    sourceRevision: 'rev_old',
+    evidenceRefs: [{ namespace: 'proj:/repo', sessionID: 'ses_1', messageID: 'm_old', callID: 'call_old', eventID: 'evt_f07_old' }],
+    parserReasons: ['ASSISTANT_FINAL_REPORT', 'SESSION_TOOL_CORROBORATED'],
+  }), twoDaysAgo);
+
+  const newer = store.ingestCandidate(makeCand({
+    kind: 'ARCHITECTURE',
+    key: undefined,
+    value: undefined,
+    conditions: [],
+    polarity: 'neutral',
+    text: 'Auth audit snapshot: token rotation resolved and verified cleanly in src/auth.ts.',
+    entities: ['src/auth.ts'],
+    sourceRole: 'assistant',
+    authority: 'AGENT_OBSERVATION',
+    evidenceLevel: 'CORROBORATED',
+    observedAt: tenMinsAgo,
+    sourceTime: tenMinsAgo,
+    sourceIdentity: 'evt_f07_new:report',
+    sourceRevision: 'rev_new',
+    evidenceRefs: [{ namespace: 'proj:/repo', sessionID: 'ses_1', messageID: 'm_new', callID: 'call_new', eventID: 'evt_f07_new' }],
+    parserReasons: ['ASSISTANT_FINAL_REPORT', 'SESSION_TOOL_CORROBORATED'],
+  }), tenMinsAgo);
+
+  assert.ok(older.recordID && newer.recordID, 'Expected both reports admitted');
+
+  const rec = recallMemory(store, {
+    namespace: 'proj:/repo',
+    query: 'Auth audit snapshot token rotation',
+    callerSessionID: 'ses_1',
+    currentSessionID: 'ses_1',
+    now,
+    limit: 5,
+  });
+  assert.equal(rec.results.length, 2);
+  assert.equal(rec.results[0].id, newer.recordID, 'Newer ASSISTANT_FINAL_REPORT snapshot must outrank stale report');
+  assert.ok(rec.results[0].rank > rec.results[1].rank + 0.04, `Expected meaningful freshness separation (${rec.results[0].rank} vs ${rec.results[1].rank})`);
+
+  const formatted = formatTameRecall(rec);
+  assert.ok(formatted.includes('at:2026-12-04T15:50Z (10m ago)'), `Expected UTC timestamp + age in formatted recall: ${formatted}`);
+  assert.ok(formatted.includes('at:2026-12-02T16:00Z (2d ago)'), `Expected older UTC timestamp + age in formatted recall: ${formatted}`);
+  db.close();
 });

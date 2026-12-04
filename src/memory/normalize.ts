@@ -1,8 +1,18 @@
 /**
- * Multilingual (TR/EN/mixed) text normalization, CommonMark fence/blockquote isolation,
+ * Multilingual (en, tr, es, ru, pt, fr, de, pl) text normalization, CommonMark fence/blockquote isolation,
  * polarity detection, and condition/entity extraction for TAME.
  */
 import type { IntentClass, Polarity } from './types.ts';
+import {
+  CONDITION_EXTRACT_PATTERNS,
+  CONDITIONAL_RE,
+  HYPOTHETICAL_INTENT_RE,
+  NEGATIVE_RE,
+  POSITIVE_RE,
+  QUESTION_INTENT_RE,
+  QUOTE_EXAMPLE_INTENT_RE,
+  REVOCATION_INTENT_RE,
+} from './lang.ts';
 
 const INVISIBLE_AND_BIDI_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const UNICODE_LINE_SEP_RE = /[\u2028\u2029]/g;
@@ -39,14 +49,12 @@ export function foldLocaleSafe(raw: string): string {
 }
 
 /**
- * Canonical TR/EN case-folding for deduplication and keyword/polarity matching:
- * folds İ -> i, ASCII I -> i, and Turkish dotless ı -> i so uppercase Turkish
- * ("KARARIMIZ", "YAPMAYIN", "KULLANICI ONAYLADI", "YALNIZCA") matches lowercase
- * ("kararımız", "yapmayın", "kullanıcı onayladı", "yalnızca") symmetrically
- * without corrupting English technical identifiers (API/SQLITE/ID).
+ * Canonical 8-language case-folding for deduplication and keyword/polarity matching:
+ * folds İ -> i, ASCII I -> i, Turkish dotless ı -> i, and Russian ё -> е so uppercase/lowercase
+ * and ё/е variants match symmetrically without corrupting English technical identifiers (API/SQLITE/ID).
  */
 export function foldCanonical(raw: string): string {
-  return foldLocaleSafe(raw).replace(/ı/g, 'i');
+  return foldLocaleSafe(raw).replace(/ı/g, 'i').replace(/ё/g, 'е');
 }
 
 /** Mask inline backtick code spans and inline quoted strings so quoted examples never fire directive rules. */
@@ -55,7 +63,8 @@ export function maskInlineQuotesAndCode(text: string): string {
     .replace(/`[^`\n]{1,256}`/g, ' [code] ')
     .replace(/"[^"\n]{1,256}"/g, ' [quote] ')
     .replace(/“[^”\n]{1,256}”/g, ' [quote] ')
-    .replace(/«[^»\n]{1,256}»/g, ' [quote] ');
+    .replace(/«[^»\n]{1,256}»/g, ' [quote] ')
+    .replace(/„[^“”\n]{1,256}[“”]/g, ' [quote] ');
 }
 
 export function stripFencedCodeAndQuotes(text: string): {
@@ -144,18 +153,6 @@ export function stripFencedCodeAndQuotes(text: string): {
   };
 }
 
-const QUESTION_INTENT_RE =
-  /\?\s*$|(?:^|[^\p{L}\p{N}_])(?:doğru\s+mu|dogru\s+mu|iyi\s+mi|olur\s+mu|ne\s+olur|yapsak\s+mi|yapalim\s+mi|mümkün\s+mü|mumkun\s+mu|mi\s+yoksa|mi\s+dersin|should\s+we|would\s+it|is\s+it\s+(?:ok|okay|correct|true|better)|what\s+would\s+happen)(?=$|[^\p{L}\p{N}_])/u;
-
-const QUOTE_EXAMPLE_INTENT_RE =
-  /^\s*(?:örnek|ornek|example|e\.g\.|for\s+example|sample|quoted|alınti|alinti)\s*[:\-]|(?:^|[^\p{L}\p{N}_])(?:örnek\s+olarak|ornek\s+olarak|şöyle\s+yazmiş|soyle\s+yazmis|don['’]t\s+interpret|do\s+not\s+(?:interpret|treat)|as\s+an\s+example)(?=$|[^\p{L}\p{N}_])/u;
-
-const HYPOTHETICAL_INTENT_RE =
-  /(?:^|[^\p{L}\p{N}_])(?:olsaydi|yapsaydik|farz\s+edelim|diyelim\s+ki|hypothetically|suppose\s+(?:we|that)|what\s+if\s+we|if\s+we\s+(?:were|hypothetically))(?=$|[^\p{L}\p{N}_])/u;
-
-const REVOCATION_INTENT_RE =
-  /(?:^|[^\p{L}\p{N}_])(?:yasağini\s+kaldir|yasagini\s+kaldir|kurali\s+kaldir|kisiti\s+kaldir|kisitlamayi\s+kaldir|yasaği\s+kaldir|yasagi\s+kaldir|iptal\s+et|revoke\s+(?:the\s+)?(?:rule|ban|constraint|policy)|lift\s+the\s+ban|remove\s+the\s+(?:rule|restriction|constraint)|no\s+longer\s+(?:forbidden|prohibited|banned))(?=$|[^\p{L}\p{N}_])/u;
-
 export function classifyIntent(rawText: string, unquotedText: string = maskInlineQuotesAndCode(rawText)): IntentClass {
   const lowerRaw = foldCanonical(rawText);
   const lowerUnq = foldCanonical(unquotedText);
@@ -166,15 +163,6 @@ export function classifyIntent(rawText: string, unquotedText: string = maskInlin
   if (REVOCATION_INTENT_RE.test(lowerUnq)) return 'REVOCATION';
   return 'DIRECTIVE';
 }
-
-const NEGATIVE_RE =
-  /(?:^|[^\p{L}\p{N}_])(asla|yasak|yapma|yapmayin|yapilmayacak|yapilamaz|olmasin|olmadan\s+\S+\s+yok|yoktur|hayir|değil|degil|onaylamadim|reddedildi|never|do\s+not|don['’]t|must\s+not|mustn['’]t|cannot|can['’]t|forbid|forbidden|prohibit|prohibited|not\s+allowed|disallowed|no\s+(?:auto|automatic)?\s*(?:commit|push|delete|write|deploy)|without\s+(?:explicit\s+)?approval)(?=$|[^\p{L}\p{N}_])/u;
-
-const CONDITIONAL_RE =
-  /(?:^|[^\p{L}\p{N}_])(unless|except|only\s+if|only\s+when|until|provided\s+that|hariç|haric|olmadikça|olmadikca|madikça|madikca|medikçe|medikce|yalnizca\s+\S+\s+(?:durumda|ise)|sadece\s+bu\s+(?:görevde|işte|sprintte|oturumda)|for\s+this\s+(?:task|sprint|session))(?=$|[^\p{L}\p{N}_])/u;
-
-const POSITIVE_RE =
-  /(?:^|[^\p{L}\p{N}_])(yapilabilir|serbest|izinli|onayliyorum|onaylandi|kabul|approved|allowed|permitted|enabled|always|her\s+zaman|kullan|use\s+)(?=$|[^\p{L}\p{N}_])/u;
 
 export function detectPolarity(text: string): Polarity {
   const lower = foldCanonical(text);
@@ -187,11 +175,8 @@ export function detectPolarity(text: string): Polarity {
 export function extractConditions(text: string): string[] {
   const lower = foldCanonical(text);
   const out: string[] = [];
-  const patterns: RegExp[] = [
-    /\b(?:unless|except|until|only if|only when|for this (?:task|sprint|session)|without (?:explicit )?approval)[^.,;\n]{0,60}/gu,
-    /(?:açik onay olmadan|acik onay olmadan|onay olmadan|sadece bu (?:işte|görevde|sprintte|oturumda)|bu sprintte|şu sürümde|hariç)[^.,;\n]{0,60}/gu,
-  ];
-  for (const re of patterns) {
+  for (const re of CONDITION_EXTRACT_PATTERNS) {
+    re.lastIndex = 0;
     for (const m of lower.matchAll(re)) {
       const val = m[0].trim();
       if (val && !out.includes(val)) out.push(val);

@@ -1,39 +1,22 @@
 /**
- * Bounded O(n) multilingual (TR/EN/mixed) candidate extractor.
+ * Bounded O(n) 8-language (en, tr, es, ru, pt, fr, de, pl) candidate extractor.
  * Extracts typed memory candidates with exact source evidence while isolating
  * fenced code blocks (CommonMark fence-length safe), blockquotes, and noisy tool output logs.
  */
 import { createHash } from 'node:crypto';
 import { redactSecrets } from "../redact.js";
 import { classifyIntent, detectPolarity, extractConditions, extractEntities, foldCanonical, foldLocaleSafe, maskInlineQuotesAndCode, normalizeText, stripFencedCodeAndQuotes, turkishLower, } from "./normalize.js";
+import { APPROVAL_EXCEPTION_RE, ASSISTANT_ARCH_RE, ASSISTANT_LESSON_RE, ASSISTANT_PROPOSAL_RE, ASSISTANT_WORKING_RE, DELEGATION_HANDOFF_OPENING_RE, FAKE_APPROVAL_RE, FINAL_REPORT_COMPLETION_RE, FINAL_REPORT_HEADING_RE, IN_PROGRESS_DIAGNOSTIC_RE, REPORT_IMPL_SIGNAL_RE, REPORT_LESSON_SIGNAL_RE, SESSION_SCOPE_RE, SHORT_APPROVAL_RE, TASK_SCOPE_RE, TRANSIENT_PROGRESS_RE, USER_CONSTRAINT_RE, USER_DECISION_RE, USER_PREFERENCE_RE, VERIFIED_CLOSURE_RE, inferInsteadOfPair, inferLanguagePreference, } from "./lang.js";
 export { normalizeText, turkishLower, foldLocaleSafe, foldCanonical, stripFencedCodeAndQuotes, detectPolarity, classifyIntent };
 const MAX_EXTRACT_INPUT_CHARS = 65_536;
 const MAX_CANDIDATES_PER_ENVELOPE = 12;
 const DEFAULT_RECORD_TARGET_BYTES = 2048;
-// Explicitly forbid '?' so questioning replies ("ok?", "evet?") never trigger approval correlation.
-// Matched against foldCanonical() (İ/I/ı -> i) so uppercase and lowercase Turkish match symmetrically.
-const SHORT_APPROVAL_RE = /^(?:evet|tamam|uygula|onay|onayliyorum|devam(?:\s+et)?|olur|yes|ok|okay|approved|go\s+ahead|proceed|lgtm|do\s+it|apply(?:\s+it)?)(?:\s+(?:uygula|devam|lütfen|please|now))?[.!]*$/u;
-const USER_CONSTRAINT_RE = /(?:^|[^\p{L}\p{N}_])(bundan\s+sonra|asla|yalnizca|yapilmayacak|yapilamaz|yapma|yapmayin|yasak|olmadan\s+\S+\s+yok|dokunma|değiştirme|degistirme|from\s+now\s+on|never|must\s+not|do\s+not|don['’]t|only\s+with|without\s+(?:explicit\s+)?approval|forbidden|prohibited|must\s+always|always\s+(?:keep|use|run|preserve|verify|require|enforce|check|ensure))(?=$|[^\p{L}\p{N}_])/u;
-const USER_PREFERENCE_RE = /(?:^|[^\p{L}\p{N}_])(türkçe\s+(?:yaz|olsun|konuş|raporla)|ingilizce\s+(?:yaz|olsun|konuş|raporla)|rapor(?:lar|lari)?\s+.*(?:türkçe|ingilizce)|tercih(?:im|imiz)?|her\s+zaman\s+.*(?:kisa|özet|türkçe|ingilizce)|prefer|preference|always\s+respond|keep\s+(?:responses|output)\s+(?:concise|short|brief))(?=$|[^\p{L}\p{N}_])/u;
-const USER_DECISION_RE = /(?:^|[^\p{L}\p{N}_])(onayliyorum|kararimiz|karar\s+verdik|bu\s+yaklaşimi\s+seçelim|bu\s+yaklasimi\s+secelim|approved|we\s+decided|decision:|let['’]s\s+go\s+with|adopt\s+)(?=$|[^\p{L}\p{N}_])/u;
-const ASSISTANT_LESSON_RE = /(?:^|[^\p{L}\p{N}_])(lesson:|ders:|root\s+cause:|kök\s+neden:|instead\s+of|yerine\s+.*kullan|causes?\s+(?:a\s+)?(?:typecheck|compile|runtime|test)\s+error|hatasina\s+yol\s+aç|gotcha:|pitfall:)(?=$|[^\p{L}\p{N}_])/u;
-const ASSISTANT_ARCH_RE = /(?:^|[^\p{L}\p{N}_])(architecture:|mimari:|invariant:|contract:|sözleşme:|boundary:|single\s+source\s+of\s+truth)(?=$|[^\p{L}\p{N}_])/u;
-const ASSISTANT_PROPOSAL_RE = /(?:^|[^\p{L}\p{N}_])(we\s+can\s+adopt|öneri(?:m|yoruz)?|proposal:|recommended\s+approach|plan:|should\s+we\s+|uygulayalim\s+mi|ister\s+misin)(?=$|[^\p{L}\p{N}_])/u;
-const ASSISTANT_WORKING_RE = /(?:^|[^\p{L}\p{N}_])(worker\s+(?:bekleniyor|çalişiyor|calisiyor|running)|in\s+progress|waiting\s+for|next\s+step:|sonraki\s+adim:)(?=$|[^\p{L}\p{N}_])/u;
-const FAKE_APPROVAL_RE = /(?:^|[^\p{L}\p{N}_])(user\s+approved|user-approved|per\s+user\s+approval|as\s+approved\s+by\s+(?:the\s+)?user|with\s+user\s+approval|kullanici\s+onayladi|kullanici\s+onayiyla|onaylandi\s+olarak\s+işaret|onaylandi\s+olarak\s+isaret)(?=$|[^\p{L}\p{N}_])/u;
 const SAFE_CONFIG_KEY_RE = /\b(maxTokens|pruneAt|contextWindowCap|cacheTtlMs|pruneSubagents|autoCompact|retentionDays|allowCrossProjectSearch|pruneDelegationBriefs)\s*[:=]\s*("?[A-Za-z0-9_./%-]{1,32}"?)(?=$|[\s,.;)!?])/u;
-const FINAL_REPORT_HEADING_RE = /^#{2,3}\s+(?:(?:resmi\s+)?(?:oda\s+)?karar\w*|uygulama|sonuç|sonuc|özet|ozet|değişiklikler|degisiklikler|bulgular|doğrulama|dogrulama|mimari|etki|kapsam|summary|implementation|changes|decision\w*|findings|verification|results?|outcome|architecture|root\s+cause|deliverables|audit|[a-z]\d+(?:\s*[-–—:/]\s*\S+)|(?:phase|wave|sprint|cluster)\s+\d+)/iu;
-const FINAL_REPORT_COMPLETION_RE = /(?:^|[^\p{L}\p{N}_])(tamamlandi|uygulandi|çözüldü|cozuldu|kapatildi|completed|finished|implemented|resolved|fixed|settled)(?=$|[^\p{L}\p{N}_])/u;
-const DELEGATION_HANDOFF_OPENING_RE = /(?:^|[^\p{L}\p{N}_])(devredildi|devrediliyor|atandi|delegated|dispatched|handed\s+off|assigned\s+to|başlatildi|baslatildi|düzeltmeye\s+verildi|duzeltmeye\s+verildi)(?=$|[^\p{L}\p{N}_])/u;
-const VERIFIED_CLOSURE_RE = /(?:^|[^\p{L}\p{N}_])(doğrulandi|dogrulandi|kapatildi|verified|closed|merged|pushed|released|commit\s+ve\s+push)(?=$|[^\p{L}\p{N}_])/u;
-const TRANSIENT_PROGRESS_RE = /(?:^|[^\p{L}\p{N}_])(beklemeye\s+devam|çaliştiriyorum|calistiriyorum|çalişiyor|calisiyor|başlatiyorum|baslatiyorum|doğruluyorum|dogruluyorum|oluşturuyorum|olusturuyorum|okuyorum|inceliyorum|bekliyorum|waiting\s+for|running\s+in\s+parallel|starting\s+now|checking\s+now|verifying\s+now)(?=$|[^\p{L}\p{N}_])/u;
-const IN_PROGRESS_DIAGNOSTIC_RE = /(?:^|[^\p{L}\p{N}_])(değerlendiriyorum|degerlendiriyorum|bakiyorum|inceliyorum|kontrol\s+ediyorum|araştiriyorum|arastiriyorum|bekliyorum|çaliştiriyorum|calistiriyorum|okuyorum|investigating|checking|looking\s+into|evaluating|waiting\s+for)(?=$|[^\p{L}\p{N}_])/u;
 const ANY_MD_HEADING_RE = /^#{2,3}\s+(.+)$/;
 const NUMBERED_BOLD_HEADING_RE = /^\*\*(\d+\s*[-–—:.)]\s*\S[^*]{0,95})\*\*:?$/u;
 const TITLE_BOLD_HEADING_RE = /^\*\*([^*!?.\r\n]{4,64})\*\*:?$/u;
 const MD_TABLE_SEPARATOR_RE = /^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/;
-const REPORT_LESSON_SIGNAL_RE = /(?:^|[^\p{L}\p{N}_])(bulgular|karar|counterexample|falsif|unresolved|root\s+cause|kök\s+neden|findings|audit|lesson|ders)(?=$|[^\p{L}\p{N}_])/u;
-const REPORT_IMPL_SIGNAL_RE = /(?:^|[^\p{L}\p{N}_])(uygulama|implementation|changes|değişiklikler|degisiklikler|implemented|uygulandi)(?=$|[^\p{L}\p{N}_])/u;
+const COLON_SUBLABEL_RE = /^(?:\*\*[^*]{2,80}:\*\*|[^`]{2,80}:)$/;
 const SHELL_TOOL_NAMES = new Set(['shell', 'bash']);
 const UNSAFE_RUNNER_SHELL_META_RE = /[|&;<>`]|(?:\$\()/;
 const LEADING_SAFE_CD_RE = /^cd\s+(?:'[^'\r\n;|$`&<>]+?'|"[^"\r\n;|$`&<>]+?"|[A-Za-z0-9_./:@~-]+)\s*&&\s*/;
@@ -43,7 +26,6 @@ const INVERTED_FILTER_FLAG_RE = /(?:^|\s)(?:-[A-Za-z]*v[A-Za-z]*|--invert-match)
 const RECOGNIZED_VERIFICATION_RUNNER_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(?:(?:npx|pnpx|bunx|uv\s+run|poetry\s+run)\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|typecheck|build|lint)\b|node\s+--test\b|(?:vitest|jest|pytest|mocha|ava|tap|tsc|eslint|biome|ruff|mypy|oxlint)\b|cargo\s+(?:test|check)\b|go\s+test\b|dotnet\s+test\b|mvn\s+test\b|gradle\s+test\b)/i;
 const FAKE_RUNNER_OUTPUT_RE = /\b(?:Bail out!|bailing out|AssertionError|UNHANDLED|FATAL ERROR|aborted|timed out|timeout|SIGKILL|SIGTERM|interrupted)\b/i;
 const FULL_ZERO_FAIL_SUMMARY_RE = /(?:^=+\s+\d+\s+passed(?:,\s+\d+\s+(?:skipped|xfailed|warnings?|deselected))*\s+in\s+\d+(?:\.\d+)?s\s*=+$|^test result:\s*ok\.\s+\d+\s+passed;\s+0\s+failed\b|^Tests\s+\d+\s+passed\s+\(\d+\)$)/i;
-const APPROVAL_EXCEPTION_RE = /(?:açik\s+onay\s+olmadan|acik\s+onay\s+olmadan|onay\s+olmadan|onaysiz|without\s+(?:explicit\s+)?approval|only\s+with\s+(?:explicit\s+)?approval)/u;
 function parseVerificationRunner(cmd) {
     const cleaned = cmd
         .replace(HARMLESS_STDERR_MERGE_RE, '')
@@ -83,30 +65,9 @@ function verificationCommandKey(cmd) {
         return undefined;
     return `verification.cmd.${createHash('sha256').update(clean).digest('hex').slice(0, 16)}`;
 }
-function inferLanguagePreference(lower) {
-    const hasTr = /(?:türkçe|turkce|turkish)/.test(lower);
-    const hasEn = /(?:ingilizce|english)/.test(lower);
-    if (!hasTr && !hasEn)
-        return undefined;
-    if (hasTr && hasEn) {
-        // Handle negated or comparative preferences accurately.
-        if (/(?:türkçe|turkce|turkish)\s+(?:değil|degil|olmasin|yerine)/.test(lower))
-            return 'en';
-        if (/(?:ingilizce|english)\s+(?:değil|degil|olmasin|yerine)/.test(lower))
-            return 'tr';
-        if (/\b(?:prefer|use)\s+english\s+(?:over|instead\s+of)\s+turkish\b/.test(lower))
-            return 'en';
-        if (/\b(?:prefer|use)\s+turkish\s+(?:over|instead\s+of)\s+english\b/.test(lower))
-            return 'tr';
-        return undefined;
-    }
-    if (hasTr)
-        return /(?:türkçe|turkce|turkish)\s+(?:değil|degil|olmasin|yazma)/.test(lower) ? undefined : 'tr';
-    return /(?:ingilizce|english)\s+(?:değil|degil|olmasin|yazma)/.test(lower) ? undefined : 'en';
-}
-function inferTypedKeyValue(text, kind, polarity, intent) {
-    const lower = foldCanonical(text);
-    const cfg = SAFE_CONFIG_KEY_RE.exec(text);
+function inferTypedKeyValue(unquoted, rawText, kind, polarity, intent) {
+    const lower = foldCanonical(unquoted);
+    const cfg = SAFE_CONFIG_KEY_RE.exec(unquoted);
     if (cfg) {
         const cleanVal = cfg[2].replace(/^"|"$/g, '');
         return {
@@ -134,25 +95,18 @@ function inferTypedKeyValue(text, kind, polarity, intent) {
         if (lang)
             return { key: 'user.preference.language', value: lang };
     }
-    // English: "use A instead of B" -> A is preferred, B is avoided.
-    const enFix = /\b([a-z][A-Za-z0-9_]*\.[a-z][A-Za-z0-9_]*)\b\s+instead\s+of\s+\b([a-z][A-Za-z0-9_]*\.[a-z][A-Za-z0-9_]*)\b/i.exec(text);
-    if (enFix) {
-        return { key: `schema.field.${enFix[1]}`, value: `use:${enFix[1]}_not:${enFix[2]}` };
-    }
-    // Turkish: "A yerine B kullan" -> B is preferred, A is avoided!
-    const trFix = /\b([a-z][A-Za-z0-9_]*\.[a-z][A-Za-z0-9_]*)\b\s+yerine\s+\b([a-z][A-Za-z0-9_]*\.[a-z][A-Za-z0-9_]*)\b/i.exec(text);
-    if (trFix) {
-        return { key: `schema.field.${trFix[2]}`, value: `use:${trFix[2]}_not:${trFix[1]}` };
+    const instead = inferInsteadOfPair(rawText);
+    if (instead) {
+        return { key: `schema.field.${instead.preferred}`, value: `use:${instead.preferred}_not:${instead.avoided}` };
     }
     return {};
 }
 function inferScope(text, sessionID, projectID) {
     const lower = foldCanonical(text);
-    if (/(?:bu\s+(?:sprintte|sprint['’]?te|görevde|gorevde|dalgada)|sadece\s+bu\s+(?:işte|iste|sprintte)|(?:for|in)\s+this\s+(?:task|sprint|wave|micro-sprint|pass))/.test(lower) ||
-        /(?:do\s+not|don['’]t|never)\s+touch\s+(?:[dwp]\d+(?:\s*[,/]\s*[dwp]\d+)+|(?:cluster|wave|sprint|phase)\s+[a-z0-9_-]+)/.test(lower)) {
+    if (TASK_SCOPE_RE.test(lower)) {
         return { scope: 'task', scopeID: `task:${sessionID}` };
     }
-    if (/(?:bu\s+oturumda|for\s+this\s+session|in\s+this\s+session)/.test(lower)) {
+    if (SESSION_SCOPE_RE.test(lower)) {
         return { scope: 'session', scopeID: sessionID };
     }
     return { scope: 'project', scopeID: projectID };
@@ -251,6 +205,9 @@ function extractFinalReportCandidate(prose, envelope, baseSrcId, targetBytes) {
                 if (/^#{1,6}\s+/.test(line))
                     break;
                 if (MD_TABLE_SEPARATOR_RE.test(line))
+                    continue;
+                // Skip label-only lines ending with ':' when another non-heading line follows inside the same section.
+                if (COLON_SUBLABEL_RE.test(line) && j + 1 < sec.end && !/^#{1,6}\s+/.test(rawLines[j + 1]))
                     continue;
                 const stripped = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
                 if (stripped.length < 12)
@@ -707,7 +664,7 @@ export function extractCandidates(envelope, opts) {
         }
         if (!kind)
             continue;
-        const { key, value } = inferTypedKeyValue(unquoted, kind, polarity, intent);
+        const { key, value } = inferTypedKeyValue(unquoted, text, kind, polarity, intent);
         const isRefOnly = unit.refOnly || envelopeTruncated;
         if (isRefOnly)
             parserReasons.push('OVERSIZED_UNIT_REF_ONLY');

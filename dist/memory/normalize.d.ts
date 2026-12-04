@@ -1,5 +1,5 @@
 /**
- * Multilingual (TR/EN/mixed) text normalization, CommonMark fence/blockquote isolation,
+ * Multilingual (en, tr, es, ru, pt, fr, de, pl) text normalization, CommonMark fence/blockquote isolation,
  * polarity detection, and condition/entity extraction for TAME.
  */
 import type { IntentClass, Polarity } from './types.ts';
@@ -12,11 +12,9 @@ export declare function turkishLower(raw: string): string;
  */
 export declare function foldLocaleSafe(raw: string): string;
 /**
- * Canonical TR/EN case-folding for deduplication and keyword/polarity matching:
- * folds İ -> i, ASCII I -> i, and Turkish dotless ı -> i so uppercase Turkish
- * ("KARARIMIZ", "YAPMAYIN", "KULLANICI ONAYLADI", "YALNIZCA") matches lowercase
- * ("kararımız", "yapmayın", "kullanıcı onayladı", "yalnızca") symmetrically
- * without corrupting English technical identifiers (API/SQLITE/ID).
+ * Canonical 8-language case-folding for deduplication and keyword/polarity matching:
+ * folds İ -> i, ASCII I -> i, Turkish dotless ı -> i, and Russian ё -> е so uppercase/lowercase
+ * and ё/е variants match symmetrically without corrupting English technical identifiers (API/SQLITE/ID).
  */
 export declare function foldCanonical(raw: string): string;
 /** Mask inline backtick code spans and inline quoted strings so quoted examples never fire directive rules. */

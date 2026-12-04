@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.5 — 2026-12-04
+
+- **8-language TAME extraction & security gates (`src/memory/lang.ts`, `normalize.ts`, `extract.ts`, `evidence.ts`):** Extended intent, polarity, constraint/decision/preference, final-report, fake-approval, prompt-injection, secret, and noise rules to `en`, `tr`, `es`, `ru`, `pt`, `fr`, `de`, and `pl`; added Russian `ё → е` folding, German/Polish `„…“` quote masking, colon-label skipping in dense reports, and `task` scoping for temporary working-tree exclusions.
+- **`trim_history_search` default `source` (`src/memory-tools.ts`):** When `memory.tame` is active, omitted `source` now defaults to `"all"` (compaction + TAME within the unified UTF-8 budget); stays `"compaction"` when TAME is off or in `observe` mode.
+- **Recall timestamps & report freshness (`src/memory/retrieval.ts`):** Added UTC timestamp and relative age (`at:YYYY-MM-DDTHH:MMZ (10m ago)`) to recall lines and applied recency decay to `ASSISTANT_FINAL_REPORT` snapshots so newer reports rank ahead of older ones (durable constraints/decisions/preferences remain non-decaying).
+- **Tests:** `769 / 769` passing (`npm run check`, `npm run bench`, `npm run pack:dry`).
+
 ## 0.14.4 — 2026-12-03
 
 - **TAME End-of-Work Report Summary Fidelity & Noise Hardening (`src/memory/extract.ts`)**:

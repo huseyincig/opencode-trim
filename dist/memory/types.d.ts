@@ -225,6 +225,7 @@ export interface TameRecallResult {
     readonly results: readonly TameRecallItem[];
     readonly totalMatches: number;
     readonly truncated: boolean;
+    readonly asOf?: number;
     readonly untrustedDataNotice: string;
 }
 export declare const MEMORY_KINDS: readonly MemoryKind[];

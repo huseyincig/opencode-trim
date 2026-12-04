@@ -162,7 +162,7 @@ export function buildHistorySearchToolSpec(deps: MemoryToolDeps) {
       properties: {
         query: { type: 'string', minLength: 1, maxLength: MAX_QUERY, description: 'Search query (required unless `recent: true` or `id` is provided).' },
         recent: { type: 'boolean', description: 'Optional: list newest archived summaries or memory records chronologically without a search query.' },
-        source: { type: 'string', enum: ['compaction', 'memory', 'all'], description: 'Optional: search compaction summaries ("compaction", default), selective TAME memory ("memory"), or both ("all").' },
+        source: { type: 'string', enum: ['compaction', 'memory', 'all'], description: 'Optional: search compaction summaries ("compaction"), selective TAME memory ("memory"), or both ("all"). Defaults to "all" when TAME is active, otherwise "compaction".' },
         id: { type: 'string', minLength: 1, maxLength: 64, pattern: '^mem_[0-9a-f]{24}$', description: 'Optional: expand a specific TAME selective memory record by exact ID ("mem_<24 hex>").' },
         kind: { type: 'string', enum: [...MEMORY_KINDS], description: 'Optional: restrict TAME selective memory search to a specific MemoryKind.' },
         includeHistorical: { type: 'boolean', description: 'Optional: include SUPERSEDED/EXPIRED/QUARANTINED TAME records (default false: ACTIVE only).' },
@@ -209,7 +209,8 @@ export function buildHistorySearchToolSpec(deps: MemoryToolDeps) {
       const ls = locationState(context, localDir);
       if (ls === 'ambiguous' || ls === 'conflict' || ls === 'foreign') throw new Error(`${TOOL_NAME} is not available for this location`);
       if (!isAgentAllowed(context)) throw new Error(`${TOOL_NAME} is not available to this agent`);
-      const source = input?.source === undefined || input?.source === null ? 'compaction' : input.source;
+      const defaultSource = tameOpts?.enabled && tameOpts.mode === 'active' ? 'all' : 'compaction';
+      const source = input?.source === undefined || input?.source === null ? defaultSource : input.source;
       if (source !== 'compaction' && source !== 'memory' && source !== 'all') throw new Error('source must be "compaction", "memory", or "all"');
 
       const tameStore = getTameStore();

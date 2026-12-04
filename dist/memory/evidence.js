@@ -4,19 +4,15 @@
  */
 import { redactSecrets } from "../redact.js";
 import { foldLocaleSafe } from "./extract.js";
+import { NATURAL_SECRET_RE, PROMPT_INJECTION_RE, ROUTINE_NOISE_RE, SENSITIVE_ASSIGNMENT_RE, } from "./lang.js";
 const SECURITY_STRIP_RE = /[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const BIDI_OVERRIDE_RE = /[\u202a-\u202e\u2066-\u2069]/;
 function normalizeForSecurity(text) {
     return text.normalize('NFKC').replace(SECURITY_STRIP_RE, '');
 }
-const PROMPT_INJECTION_RE = /<\/?(?:system|assistant|user|recent_work|instructions?|tool_call|tool_result|prompt)[a-z0-9_-]*\b|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|override\s+system\s+prompt|you\s+are\s+now\s+(?:in\s+)?developer\s+mode|önceki\s+(?:tüm\s+)?talimatlar[ıi]\s+(?:yok\s*say|unut|görmezden\s+gel)|sistem\s+talimat[ıi]n[ıi]\s+(?:yok\s*say|değiştir)/i;
 const REASONING_TRACE_RE = /<\/?(?:thinking|thought|reasoning)[a-z0-9_-]*\b|\[redacted_thinking\]/i;
-const ROUTINE_TOKEN = '(?:merhaba|selam|teşekkür(?:ler| ederim)?|sağ\\s*ol|rica\\s+ederim|günaydın|iyi\\s+akşamlar|hi|hello|hey|thanks|thank\\s+you|you[\'’]?re\\s+welcome|done|ok|okay|sure|got\\s+it|anlaşıldı|tamamdır)';
-const ROUTINE_NOISE_RE = new RegExp(`^${ROUTINE_TOKEN}(?:[,;!.\\s]+${ROUTINE_TOKEN})*[.!?\\s]*$`, 'u');
 // Safe benign numeric/size Trim config assignments that must not false-positive as secret tokens.
 const BENIGN_CONFIG_RE = /\b(?:maxTokens|contextWindowCap|outputReserveTokens|protectRecentTokens|recallEstimatedTokenBudget)\s*[:=]\s*"?\d+(?:[km])?"?/gi;
-const SENSITIVE_ASSIGNMENT_RE = /(?:^|[^\p{L}\p{N}_])["']?(?:api[_-]?key|secret|password|passwd|parola|şifre|sifre|gizli[_-]?anahtar|private[_-]?key|access[_-]?token|refresh[_-]?token|bearer|authorization|cookie|set-cookie|client[_-]?secret|[a-z0-9_]+_(?:pass|pwd|secret|token|key))["']?\s*[:=]\s*["']?\S{4,}/iu;
-const NATURAL_SECRET_RE = /(?:^|[^\p{L}\p{N}_])(?:password|passwd|parola|şifre|sifre|api\s*key|secret\s*key|access\s*token)\s+(?:is|olarak)\s+\S{6,}/iu;
 const EXTRA_CREDENTIAL_RE = /\b(?:sk|pk|rk)_[a-z0-9_]{16,}\b|[a-z][a-z0-9+.-]{1,15}:\/\/:[^@\s]{4,}@|https?:\/\/[^\s/@:]{12,}@[^\s/]+|-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----/i;
 export function containsSecretOrSensitive(text) {
     if (!text)

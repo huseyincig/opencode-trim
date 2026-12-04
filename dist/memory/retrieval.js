@@ -71,12 +71,16 @@ function computeValidityFreshness(record, now, disableTemporal) {
         return 0;
     if (disableTemporal)
         return 0.8;
-    // Valid long-term constraints/decisions/preferences do not decay away with age.
-    if (record.kind === 'CONSTRAINT' || record.kind === 'DECISION' || record.kind === 'PREFERENCE' || record.kind === 'ARCHITECTURE') {
+    const isReportSnapshot = record.reasonCodes.includes('ASSISTANT_FINAL_REPORT');
+    // Valid long-term constraints/decisions/preferences/invariants do not decay away with age.
+    if (!isReportSnapshot &&
+        (record.kind === 'CONSTRAINT' || record.kind === 'DECISION' || record.kind === 'PREFERENCE' || record.kind === 'ARCHITECTURE')) {
         return record.hasConflict ? 0.65 : 1.0;
     }
     const ageDays = Math.max(0, (now - record.updatedAt) / DAY_MS);
-    return Math.max(0.25, 1 / (1 + ageDays / 45));
+    // Point-in-time report snapshots decay faster so recent reports naturally outrank stale snapshots.
+    const halfLifeDays = isReportSnapshot ? 3 : 45;
+    return Math.max(0.25, 1 / (1 + ageDays / halfLifeDays));
 }
 function computeUsageNorm(record) {
     if (record.accessCount <= 0)
@@ -96,7 +100,18 @@ function compactPrimaryEvidence(refs) {
             ...(first.sourceRevision ? { sourceRevision: first.sourceRevision } : {}),
         }];
 }
-function formatRecallLine(r) {
+function formatCompactAge(deltaMs) {
+    const mins = Math.max(0, Math.floor(deltaMs / 60_000));
+    if (mins < 1)
+        return '<1m ago';
+    if (mins < 60)
+        return `${mins}m ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 48)
+        return `${hours}h ago`;
+    return `${Math.floor(hours / 24)}d ago`;
+}
+function formatRecallLine(r, now) {
     const flags = [r.status, r.authority];
     if (r.hasConflict)
         flags.push('CONFLICT');
@@ -104,6 +119,10 @@ function formatRecallLine(r) {
         flags.push('SOURCE_UNAVAILABLE');
     if (r.sourceRevision)
         flags.push(`rev:${r.sourceRevision}`);
+    if (typeof r.createdAt === 'number' && Number.isFinite(r.createdAt)) {
+        const iso = `${new Date(r.createdAt).toISOString().slice(0, 16)}Z`;
+        flags.push(`at:${iso} (${formatCompactAge(now - r.createdAt)})`);
+    }
     const refMsg = r.evidenceRefs[0]?.messageID ? ` source:${r.evidenceRefs[0].messageID}` : '';
     return `${r.id} | ${r.kind} | ${flags.join(', ')}${refMsg} | ${r.text}`;
 }
@@ -215,7 +234,7 @@ export function recallMemory(store, req) {
         evidenceRefs: compactRefs,
         reasonCodes: minimalMeta ? [] : item.record.reasonCodes.slice(0, 4),
     });
-    const measureItemSerializedBytes = (entry) => Buffer.byteLength(formatRecallLine(entry), 'utf8') + 1 +
+    const measureItemSerializedBytes = (entry) => Buffer.byteLength(formatRecallLine(entry, now), 'utf8') + 1 +
         Buffer.byteLength(JSON.stringify(entry), 'utf8') + 1;
     for (const item of scored) {
         if (results.length >= limit) {
@@ -281,6 +300,7 @@ export function recallMemory(store, req) {
         results,
         totalMatches: ftsMatches.length,
         truncated,
+        asOf: now,
         untrustedDataNotice: UNTRUSTED_MEMORY_NOTICE,
     };
 }
@@ -427,17 +447,10 @@ export function expandMemoryRecord(store, namespace, id, now = Date.now(), calle
 export function formatTameRecall(recall) {
     if (recall.results.length === 0)
         return 'No matching selective memory records found.';
+    const now = recall.asOf ?? Date.now();
     const lines = [recall.untrustedDataNotice];
     for (const r of recall.results) {
-        const flags = [r.status, r.authority];
-        if (r.hasConflict)
-            flags.push('CONFLICT');
-        if (r.sourceUnavailable)
-            flags.push('SOURCE_UNAVAILABLE');
-        if (r.sourceRevision)
-            flags.push(`rev:${r.sourceRevision}`);
-        const refMsg = r.evidenceRefs[0]?.messageID ? ` source:${r.evidenceRefs[0].messageID}` : '';
-        lines.push(`${r.id} | ${r.kind} | ${flags.join(', ')}${refMsg} | ${r.text}`);
+        lines.push(formatRecallLine(r, now));
     }
     return lines.join('\n');
 }
