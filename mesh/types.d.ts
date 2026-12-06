@@ -1,3 +1,4 @@
+import type { MeshWireVersion } from "./constants.js";
 import { MESH_STATE_RPC_DEFINITION } from "./rpc-definition.js";
 export interface MeshStateRpcRegistration {
     dispose?: () => Promise<void> | void;
@@ -44,7 +45,7 @@ export interface MeshPeerDescriptor {
     metadata?: Record<string, unknown> | undefined;
 }
 export interface MeshMetadataEnvelope {
-    v: 2;
+    v: MeshWireVersion;
     owner: string;
     kind: MeshMessageKind;
     token: string;
@@ -170,10 +171,9 @@ interface TrackedHandoff {
     handoff: OpenCodeHandoff;
     createdAt: number;
 }
-export interface LegacyHandoffGlobalState {
+export interface HandoffGlobalState {
     activeHandoffsBySession: Map<string, TrackedHandoff>;
     closedHandoffIds: Map<string, number>;
-    consumedHandoffIds?: Set<string>;
 }
 export interface RpcStandbyCandidate {
     owner: string;
@@ -182,12 +182,22 @@ export interface RpcStandbyCandidate {
     disposed: boolean;
     activeDispose?: (() => Promise<void>) | undefined;
 }
+export interface MeshPeerRegistrationHandle {
+    descriptor: MeshPeerDescriptor;
+    onSessionForget?: ((sessionID: string) => void) | undefined;
+}
 export interface MeshGlobalState {
     version: number;
     peersByKey: Map<string, {
         descriptor: MeshPeerDescriptor;
         count: number;
         onSessionForgets?: Set<(sessionID: string) => void> | undefined;
+        handles?: Map<symbol, MeshPeerRegistrationHandle> | undefined;
+        legacy?: {
+            count: number;
+            descriptor: MeshPeerDescriptor;
+            onSessionForgets: Set<(sessionID: string) => void>;
+        } | undefined;
     }>;
     provenanceBySession: Map<string, Map<string, ProvenanceRecord>>;
     leasesBySession: Map<string, Map<string, MeshSessionLease>>;
@@ -205,5 +215,6 @@ export interface MeshGlobalState {
     }>;
     rpcStandbysByDir?: Map<string, RpcStandbyCandidate[]> | undefined;
     remoteInteractionLeases: Map<string, () => void>;
+    remoteInteractionLeaseExpiry?: WeakMap<() => void, number> | undefined;
 }
 export {};

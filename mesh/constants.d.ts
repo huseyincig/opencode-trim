@@ -1,9 +1,10 @@
-export declare const MESH_VERSION = 2;
-export declare const BRIDGE_REVISION = "2.3.2";
+export declare const MESH_VERSION = 1;
+export type MeshWireVersion = typeof MESH_VERSION;
+export declare const BRIDGE_REVISION = "1.0.0";
 export declare const MESH_SYMBOL: unique symbol;
 export declare const MESH_ISOLATED_SYMBOL: unique symbol;
-export declare const LEGACY_COORDINATION_SYMBOL: unique symbol;
-export declare const LEGACY_HANDOFF_STATE_SYMBOL: unique symbol;
+export declare const COORDINATION_SYMBOL: unique symbol;
+export declare const HANDOFF_STATE_SYMBOL: unique symbol;
 export declare const MESH_METADATA_KEY = "opencode-mesh";
 export declare const OPENCODE_HANDOFF_HEADER = "[OPENCODE_HANDOFF:v1]";
 export declare const GUARDIAN_REMEDIATION_MARKER = "[opencode-guardian remediation]";

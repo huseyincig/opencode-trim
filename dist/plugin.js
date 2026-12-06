@@ -455,6 +455,15 @@ export async function setupTrim(ctx) {
             await Promise.resolve().then(() => reg.dispose()).catch(() => { });
         }
     };
+    const disposeRegistrationsReverse = async () => {
+        for (const reg of [...registrations].reverse()) {
+            try {
+                await reg.dispose();
+            }
+            catch { /* fault-tolerant LIFO cleanup */ }
+        }
+        registrations.length = 0;
+    };
     try {
         if (opts.shell && opts.shellObserver) {
             registrations.push(valid(await ctx.tool.hook('execute.before', (event) => {
@@ -617,8 +626,8 @@ export async function setupTrim(ctx) {
         }
     }
     catch (error) {
-        await Promise.allSettled(registrations.reverse().map(reg => Promise.resolve().then(() => reg.dispose())));
         await dispose();
+        await disposeRegistrationsReverse();
         cache.clear();
         throw error;
     }
@@ -870,8 +879,8 @@ export async function setupTrim(ctx) {
         catch { /* ignore */ }
         if (memoryStop)
             await Promise.resolve().then(memoryStop).catch(() => { });
-        await Promise.allSettled(registrations.reverse().map(reg => Promise.resolve().then(() => reg.dispose())));
         await dispose();
+        await disposeRegistrationsReverse();
         cache.setPersistence(null);
         cache.clear();
         dedupeRing.clear();

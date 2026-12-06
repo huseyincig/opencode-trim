@@ -1,16 +1,25 @@
 import { DEFAULT_PROVENANCE_TTL_MS, MESH_METADATA_KEY } from "./constants.js";
 import { getMeshState, isMeshVersionCompatible, isRecord } from "./internal.js";
-import { extractMetadataRecord, extractOwnMetadataRecord } from "./metadata.js";
+import { extractMetadataRecord, extractMetadataWithOwner, extractOwnMetadataRecord } from "./metadata.js";
 import { SYNTHETIC_MESH_KINDS, meshClaimDigest, meshContentDigest } from "./stamp.js";
 export function verifyMeshMetadata(sessionID, valueOrMetadata, expectedKind, expectedOwner) {
     if (!sessionID)
         return false;
-    const meta = extractMetadataRecord(valueOrMetadata);
-    if (!meta)
+    const extracted = extractMetadataWithOwner(valueOrMetadata);
+    if (!extracted)
         return false;
-    return verifyMeshMetadataRecord(sessionID, meta, expectedKind, expectedOwner, valueOrMetadata);
+    return verifyMeshMetadataRecord(sessionID, extracted.meta, expectedKind, expectedOwner, extracted.owner, valueOrMetadata);
 }
-function verifyMeshMetadataRecord(sessionID, meta, expectedKind, expectedOwner, candidate) {
+function resolveContentDigest(owner, wrapper) {
+    const ownerDigest = meshContentDigest(owner);
+    if (ownerDigest !== undefined)
+        return ownerDigest;
+    if (wrapper !== undefined && wrapper !== owner) {
+        return meshContentDigest(wrapper);
+    }
+    return undefined;
+}
+function verifyMeshMetadataRecord(sessionID, meta, expectedKind, expectedOwner, candidate, wrapper) {
     const state = getMeshState();
     // "global" is the stamp-side bucket for an empty sessionID; it is never a
     // valid verification scope and is never merged into a concrete session (HI-M04).
@@ -46,7 +55,7 @@ function verifyMeshMetadataRecord(sessionID, meta, expectedKind, expectedOwner, 
             !(typeof meshEnv.contentDigest === "string" && meshEnv.contentDigest.toLowerCase() === record.contentDigest)) {
             return false;
         }
-        if (meshContentDigest(candidate) !== record.contentDigest)
+        if (resolveContentDigest(candidate, wrapper) !== record.contentDigest)
             return false;
     }
     else if (meshEnv && meshEnv.contentDigest !== undefined) {
@@ -55,51 +64,23 @@ function verifyMeshMetadataRecord(sessionID, meta, expectedKind, expectedOwner, 
     if (meshEnv) {
         if (!isMeshVersionCompatible(meshEnv.v))
             return false;
-        if (typeof meshEnv.owner === "string" && meshEnv.owner !== record.owner)
+        if (typeof meshEnv.owner !== "string" || meshEnv.owner !== record.owner)
             return false;
-        if (typeof meshEnv.kind === "string" && meshEnv.kind !== record.kind)
+        if (typeof meshEnv.kind !== "string" || meshEnv.kind !== record.kind)
             return false;
         if (typeof meshEnv.synthetic === "boolean" && meshEnv.synthetic !== record.synthetic)
             return false;
-        // Bind the capability token to the claims it was minted with; fall back to
-        // plain claim fields for backward compatibility with sibling bridge.ts copies
-        // that omit `claimDigest`.
+        // Bind the capability token to the claims it was minted with. Ledger records may omit
+        // `claimDigest`; their claims are then compared exactly via the canonical digest.
         if (typeof record.claimDigest === "string") {
             if (meshClaimDigest(meshEnv) !== record.claimDigest)
                 return false;
         }
         else {
-            // Canonical sibling records carry only `{owner,kind,synthetic,createdAt}`;
-            // a claim field is compared only when the ledger record actually holds it.
-            if (record.protected !== undefined &&
-                typeof meshEnv.protected === "boolean" &&
-                meshEnv.protected !== record.protected) {
+            // Records without a stored digest: exact claim equality. Absent claims normalize to
+            // canonical defaults inside meshClaimDigest; any added/changed/absent claim fails.
+            if (meshClaimDigest(record) !== meshClaimDigest(meshEnv))
                 return false;
-            }
-            if (record.boundedBy !== undefined &&
-                meshEnv.boundedBy !== undefined &&
-                meshEnv.boundedBy !== record.boundedBy) {
-                return false;
-            }
-            if (record.taskID !== undefined &&
-                meshEnv.taskID !== undefined &&
-                meshEnv.taskID !== record.taskID) {
-                return false;
-            }
-            if (record.sanitizedBy !== undefined && meshEnv.sanitizedBy !== undefined) {
-                if (!Array.isArray(meshEnv.sanitizedBy) ||
-                    meshEnv.sanitizedBy.length !== record.sanitizedBy.length ||
-                    meshEnv.sanitizedBy.some((item, idx) => item !== record.sanitizedBy?.[idx])) {
-                    return false;
-                }
-            }
-            if (record.requiredSkills !== undefined && meshEnv.requiredSkills !== undefined) {
-                if (!Array.isArray(meshEnv.requiredSkills) ||
-                    meshEnv.requiredSkills.length !== record.requiredSkills.length ||
-                    meshEnv.requiredSkills.some((item, idx) => item !== record.requiredSkills?.[idx])) {
-                    return false;
-                }
-            }
         }
     }
     if (expectedOwner && record.owner !== expectedOwner)
@@ -121,49 +102,13 @@ export function isDirectlyTrustedMeshMessage(value, sessionID, expectedKind) {
         return false;
     const effectiveExpectedKind = expectedKind ?? SYNTHETIC_MESH_KINDS;
     const meta = extractOwnMetadataRecord(value);
-    const meshEnv = isRecord(meta?.[MESH_METADATA_KEY]) ? meta[MESH_METADATA_KEY] : undefined;
-    if (sessionID && meta && verifyMeshMetadataRecord(sessionID, meta, effectiveExpectedKind, undefined, value)) {
-        if (expectedKind === undefined && meshEnv?.synthetic === false) {
-            return false;
-        }
-        return true;
+    if (!sessionID || !meta)
+        return false;
+    if (!verifyMeshMetadataRecord(sessionID, meta, effectiveExpectedKind, undefined, value)) {
+        return false;
     }
-    const isHostSynthetic = value.type === "synthetic" ||
-        value.synthetic === true ||
-        value.ignored === true ||
-        meta?.synthetic === true ||
-        meta?.internal === true ||
-        meta?.autoContinue === true ||
-        typeof meta?.["hi-internal"] === "string" ||
-        typeof meta?.["hi-message"] === "string";
-    if (meshEnv &&
-        typeof meshEnv.token === "string" &&
-        meshEnv.token.length > 0 &&
-        isHostSynthetic &&
-        (expectedKind !== undefined || meshEnv.synthetic !== false)) {
-        const allowed = Array.isArray(effectiveExpectedKind)
-            ? effectiveExpectedKind
-            : [effectiveExpectedKind];
-        if (typeof meshEnv.kind !== "string" || !allowed.includes(meshEnv.kind)) {
-            return false;
-        }
-        // A shaped envelope is not proof: the token must exist in the registry
-        // for this exact session; without a sessionID this fails closed.
-        if (sessionID && meta && verifyMeshMetadataRecord(sessionID, meta, effectiveExpectedKind, undefined, value)) {
-            return true;
-        }
-    }
-    if (isHostSynthetic &&
-        (meta?.["opencode-guardian"] === true ||
-            meta?.["opencode-smart-questions"] === true ||
-            meta?.["opencode-hi"] === true ||
-            isRecord(meta?.hi))) {
-        // Bare owner flags are forgeable; only registry verification is trusted.
-        if (sessionID && meta && verifyMeshMetadataRecord(sessionID, meta, effectiveExpectedKind, undefined, value)) {
-            return true;
-        }
-    }
-    return false;
+    const meshEnv = isRecord(meta[MESH_METADATA_KEY]) ? meta[MESH_METADATA_KEY] : undefined;
+    return !(expectedKind === undefined && meshEnv?.synthetic === false);
 }
 export function isTrustedMeshMessage(value, sessionID, expectedKind) {
     if (!isRecord(value))
@@ -243,39 +188,41 @@ export function isVerifiedMeshProtectedPart(part, sessionID, parentMessage) {
     for (const candidate of [part, parentMessage]) {
         if (!isRecord(candidate))
             continue;
-        const meta = extractMetadataRecord(candidate);
-        if (!meta || !verifyMeshMetadata(sessionID, candidate))
+        const extracted = extractMetadataWithOwner(candidate);
+        if (!extracted)
+            continue;
+        const { meta, owner } = extracted;
+        if (!verifyMeshMetadataRecord(sessionID, meta, undefined, undefined, owner, candidate))
             continue;
         const meshEnv = isRecord(meta[MESH_METADATA_KEY]) ? meta[MESH_METADATA_KEY] : undefined;
-        if (meshEnv) {
-            if (meshEnv.protected === true ||
+        if (meshEnv &&
+            (meshEnv.protected === true ||
                 meshEnv.kind === "remediation" ||
                 meshEnv.kind === "handoff" ||
                 meshEnv.kind === "task-contract" ||
-                meshEnv.kind === "skill-injection") {
-                return true;
-            }
-        }
-        if (isRecord(meta.hiOutput) && meta.hiOutput.protected === true)
+                meshEnv.kind === "skill-injection")) {
             return true;
+        }
     }
     return false;
 }
 /**
  * Provenance-verified sanitized marker: requires a concrete sessionID and a
- * ledger token whose stored claims match the envelope (HI-M06C).
+ * ledger token whose stored claims match the envelope.
  */
 export function wasMeshSanitized(valueOrMetadata, sessionID, owner) {
     if (typeof sessionID !== "string" || sessionID.length === 0)
         return false;
-    const meta = extractMetadataRecord(valueOrMetadata);
-    if (!meta)
+    const extracted = extractMetadataWithOwner(valueOrMetadata);
+    if (!extracted)
         return false;
+    const { meta, owner: metaOwner } = extracted;
     const meshEnv = isRecord(meta[MESH_METADATA_KEY]) ? meta[MESH_METADATA_KEY] : undefined;
     if (!Array.isArray(meshEnv?.sanitizedBy) || meshEnv.sanitizedBy.length === 0)
         return false;
-    if (!verifyMeshMetadataRecord(sessionID, meta, undefined, undefined, valueOrMetadata))
+    if (!verifyMeshMetadataRecord(sessionID, meta, undefined, undefined, metaOwner, valueOrMetadata)) {
         return false;
+    }
     return owner ? meshEnv.sanitizedBy.includes(owner) : true;
 }
 /**
@@ -286,11 +233,12 @@ export function wasMeshSanitized(valueOrMetadata, sessionID, owner) {
 export function wasMeshBounded(valueOrMetadata, sessionID) {
     if (typeof sessionID !== "string" || sessionID.length === 0)
         return false;
-    const meta = extractMetadataRecord(valueOrMetadata);
-    if (!meta)
+    const extracted = extractMetadataWithOwner(valueOrMetadata);
+    if (!extracted)
         return false;
+    const { meta, owner } = extracted;
     const meshEnv = isRecord(meta[MESH_METADATA_KEY]) ? meta[MESH_METADATA_KEY] : undefined;
     if (typeof meshEnv?.boundedBy !== "string" || meshEnv.boundedBy.length === 0)
         return false;
-    return verifyMeshMetadataRecord(sessionID, meta, undefined, undefined, valueOrMetadata);
+    return verifyMeshMetadataRecord(sessionID, meta, undefined, undefined, owner, valueOrMetadata);
 }

@@ -10,12 +10,14 @@ import { PRUNED, isTrimMeshProtected, pruneContext } from '../src/prune.ts';
 import { processToolEvent, setupTrim } from '../src/plugin.ts';
 import {
   BRIDGE_REVISION,
-  LEGACY_COORDINATION_SYMBOL,
-  LEGACY_HANDOFF_STATE_SYMBOL,
+  COORDINATION_SYMBOL,
+  HANDOFF_STATE_SYMBOL,
   MAX_BOUNDED_SESSIONS,
   MESH_SYMBOL,
   MESH_METADATA_KEY,
+  MESH_VERSION,
   acquireSessionLease,
+  callMeshRpcResult,
   clearActiveMeshHandoff,
   getActiveMeshHandoff,
   getLatestMeshIntervention,
@@ -26,15 +28,16 @@ import {
   registerMeshPeer,
   setActiveMeshHandoff,
   stampMeshMetadata,
+  verifyMeshMetadata,
   wasMeshBounded,
 } from '../mesh/public.js';
 
 function resetMeshStateForTests(): void {
   const g = globalThis as Record<symbol, unknown>;
   delete g[MESH_SYMBOL];
-  delete g[Symbol.for('opencode.mesh.v2.isolated')];
-  delete g[LEGACY_COORDINATION_SYMBOL];
-  delete g[LEGACY_HANDOFF_STATE_SYMBOL];
+  delete g[Symbol.for('opencode.mesh.v1.isolated')];
+  delete g[COORDINATION_SYMBOL];
+  delete g[HANDOFF_STATE_SYMBOL];
 }
 
 const opts = parseOptions({
@@ -287,7 +290,7 @@ test('RED 1.4: processToolEvent enforces provenance+content-verified wasMeshBoun
   const mutated = { ...fresh.result, content: String(fresh.result.content) + '\nmutated' };
   assert.equal(wasMeshBounded(mutated, 's-fresh'), false, 'tampered post-trim content must fail closed (M02)');
 
-  // Array-content shell results also stamp a valid ledger-verified boundedBy token
+  // Array-content shell results also stamp a ledger-verified, content-bound (M02) boundedBy token
   const freshArr: any = {
     status: 'completed',
     sessionID: 's-fresh-arr',
@@ -298,6 +301,9 @@ test('RED 1.4: processToolEvent enforces provenance+content-verified wasMeshBoun
   assert.equal(processToolEvent(freshArr, parseOptions()), true);
   assert.equal(wasMeshBounded(freshArr.result, 's-fresh-arr'), true);
   assert.equal(freshArr.result.metadata[MESH_METADATA_KEY].boundedBy, 'opencode-trim');
+  assert.equal(freshArr.result.metadata[MESH_METADATA_KEY].contentDigest, meshContentDigest(freshArr.result), 'M02: V2 array tool output must bind contentDigest');
+  const mutatedArr = { ...freshArr.result, content: [{ type: 'text', text: String(freshArr.result.content[0].text) + '\ntampered' }] };
+  assert.equal(wasMeshBounded(mutatedArr, 's-fresh-arr'), false, 'M02: tampered V2 array tool output must fail closed');
 });
 
 test('RED 2.1: ContextCache toolChars excludes mesh-protected tool results from absolute budget', () => {
@@ -584,16 +590,18 @@ test('M06: session.deleted calls forgetMeshSession(sessionID, ctx.location?.dire
   }
 });
 
-test('Canonical ./mesh manifest integrity (17 SHA-256 digests, no bridge.ts fork) and M03/M04 fail-closed handoff capacity & tombstones', () => {
+test('Canonical ./mesh manifest integrity (hi-mesh v1 / 1.0.0, 17 SHA-256 digests, no bridge.ts fork), strict v===1 enforcement, server target RPC, LIFO disposal, and M03/M04 handoffs', async () => {
   resetMeshStateForTests();
-  assert.equal(BRIDGE_REVISION, '2.3.2');
+  assert.equal(MESH_VERSION, 1);
+  assert.equal(BRIDGE_REVISION, '1.0.0');
+  assert.equal(MESH_SYMBOL, Symbol.for('opencode.mesh.v1'));
   assert.equal(existsSync(new URL('../src/bridge.ts', import.meta.url)), false, 'forked src/bridge.ts must be removed');
 
   const manifestUrl = new URL('../mesh/mesh-manifest.json', import.meta.url);
   const manifest = JSON.parse(readFileSync(manifestUrl, 'utf8'));
   assert.equal(manifest.protocol, 'hi-mesh');
-  assert.equal(manifest.wireMajor, 2);
-  assert.equal(manifest.bridgeRevision, '2.3.2');
+  assert.equal(manifest.wireMajor, 1);
+  assert.equal(manifest.bridgeRevision, '1.0.0');
   const entries = Object.entries(manifest.files as Record<string, string>);
   assert.equal(entries.length, 17);
   for (const [rel, expected] of entries) {
@@ -601,6 +609,48 @@ test('Canonical ./mesh manifest integrity (17 SHA-256 digests, no bridge.ts fork
     const actual = createHash('sha256').update(readFileSync(fileUrl)).digest('hex');
     assert.equal(actual, expected, `SHA-256 mismatch for ${rel}`);
   }
+
+  // Strict v === 1: stale v: 2 envelope must fail closed
+  const v1Meta = stampMeshMetadata('s-v1', { owner: 'peer-a', kind: 'remediation', protected: true });
+  assert.equal(verifyMeshMetadata('s-v1', v1Meta, 'remediation', 'peer-a'), true);
+  const staleV2 = {
+    ...v1Meta,
+    [MESH_METADATA_KEY]: { ...(v1Meta[MESH_METADATA_KEY] as Record<string, unknown>), v: 2 },
+  };
+  assert.equal(verifyMeshMetadata('s-v1', staleV2, 'remediation', 'peer-a'), false, 'stale v:2 envelope must fail closed on wireMajor 1');
+
+  // target: "server" forwards only { signal }, never location/headers (OpenCode v2.4.x ctx.rpc contract)
+  let capturedOpts: Record<string, unknown> | undefined;
+  const serverRes = await callMeshRpcResult({
+    rpcGetter: () => ({
+      sessionState: async (_payload: unknown, opts: Record<string, unknown>) => {
+        capturedOpts = opts;
+        return { waitingOnUser: false, remediating: false };
+      },
+    }),
+    contract: { id: 'opencode-mesh.state', methods: { sessionState: {} } },
+    method: 'sessionState',
+    payload: { sessionID: 's-v1' },
+    target: 'server',
+    directory: '/tmp/ignored-on-server-target',
+  });
+  assert.equal(serverRes.ok, true);
+  assert.ok(capturedOpts?.signal instanceof AbortSignal);
+  assert.equal('location' in (capturedOpts ?? {}), false, 'target:"server" must never forward location');
+  assert.equal('headers' in (capturedOpts ?? {}), false, 'target:"server" must never forward headers');
+
+  // LIFO reverse-order disposal: rpc.register must dispose BEFORE tool/session hooks & peer registration
+  const disposeOrder: string[] = [];
+  const disposeLifo = await setupTrim({
+    location: { directory: '/tmp/trim-lifo' },
+    options: { tui: { enabled: true } },
+    tool: { hook: async () => ({ dispose: () => { disposeOrder.push('tool.hook'); } }) },
+    session: { hook: async (name: string) => ({ dispose: () => { disposeOrder.push(`session.${name}`); } }) },
+    rpc: { register: async () => ({ dispose: () => { disposeOrder.push('rpc.register'); } }) },
+  });
+  await disposeLifo();
+  assert.equal(disposeOrder[0], 'rpc.register', `Expected LIFO disposal starting with rpc.register, got: ${JSON.stringify(disposeOrder)}`);
+  assert.equal(getMeshPeers({ directory: '/tmp/trim-lifo' }).length, 0, 'peer registration must be cleaned up on dispose');
 
   // M03: setActiveMeshHandoff is fail-closed at MAX_BOUNDED_SESSIONS (never evicts live handoff)
   for (let i = 0; i < MAX_BOUNDED_SESSIONS; i++) {

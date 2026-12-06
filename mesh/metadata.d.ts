@@ -1,3 +1,7 @@
+export declare function extractMetadataWithOwner(value: unknown): {
+    meta: Record<string, unknown>;
+    owner: unknown;
+} | undefined;
 export declare function extractMetadataRecord(value: unknown): Record<string, unknown> | undefined;
 /**
  * Metadata carried by this exact node, never borrowed from a wrapped

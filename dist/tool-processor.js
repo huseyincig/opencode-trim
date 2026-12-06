@@ -346,7 +346,7 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
                         owner: 'opencode-trim',
                         kind: 'tool-output',
                         boundedBy: 'opencode-trim',
-                        ...(typeof nextContent === 'string' ? { content: nextContent } : {}),
+                        content: typeof nextContent === 'string' ? nextContent : { content: nextContent },
                     }, baseMeta),
                 }
                 : (obj(result.metadata) ? { metadata: baseMeta } : {})),

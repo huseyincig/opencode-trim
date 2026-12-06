@@ -21,7 +21,7 @@ export declare function isMeshProtectedPart(part: unknown, parentMessage?: unkno
 export declare function isVerifiedMeshProtectedPart(part: unknown, sessionID: string, parentMessage?: unknown): boolean;
 /**
  * Provenance-verified sanitized marker: requires a concrete sessionID and a
- * ledger token whose stored claims match the envelope (HI-M06C).
+ * ledger token whose stored claims match the envelope.
  */
 export declare function wasMeshSanitized(valueOrMetadata: unknown, sessionID?: string, owner?: string): boolean;
 /**

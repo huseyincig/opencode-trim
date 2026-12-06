@@ -1,4 +1,4 @@
-import { type LegacyHandoffGlobalState, type MeshGlobalState } from "./types.js";
+import { type HandoffGlobalState, type MeshGlobalState } from "./types.js";
 export declare function isRecord(value: unknown): value is Record<string, unknown>;
 export declare function ownData(obj: unknown, key: string): unknown;
 export declare function canonicalMeshDirectory(directory?: string): string;
@@ -16,4 +16,5 @@ export declare function strictLeaseScope(directory?: string): string | undefined
 export declare function isMeshVersionCompatible(version: unknown): boolean;
 export declare function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, max?: number, onEvict?: (evicted: V) => void): void;
 export declare function getMeshState(): MeshGlobalState;
-export declare function getLegacyHandoffState(): LegacyHandoffGlobalState;
+export declare function resetIsolatedMeshStateForTests(): void;
+export declare function getHandoffGlobalState(): HandoffGlobalState;

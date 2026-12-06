@@ -640,3 +640,39 @@ test('RED 13 (L4): single safe leading cd <path> && before recognized verificati
   assert.equal(extractCandidates(makeTool('cd $(pwd) && npm test', nodeOut)).length, 0);
   assert.equal(extractCandidates(makeTool('cd /workspace/app; npm test', nodeOut)).length, 0);
 });
+
+test('RED 14 (v2.4.4+ host shell truncation): metadata.truncated or metadata.fullOutputPath marks tool-evidence outputTruncated so truncated logs cannot forge VERIFICATION', async () => {
+  const seen: CaptureEnvelope[] = [];
+  const cap = createTameCapture({
+    namespace: NS,
+    projectID: PROJ,
+    includeSubagents: false,
+    includeAutomations: false,
+    onEnvelope: (e) => { seen.push(e); },
+  });
+
+  await cap.handleEvent({
+    type: 'session.tool.called',
+    id: 't1',
+    durable: { seq: 1 },
+    data: { sessionID: 'ses_trunc', assistantMessageID: 'm1', id: 'call_trunc_1', name: 'shell', input: { command: 'npm test' } },
+  });
+  await cap.handleEvent({
+    type: 'session.tool.success',
+    id: 't2',
+    durable: { seq: 2 },
+    data: {
+      sessionID: 'ses_trunc',
+      assistantMessageID: 'm1',
+      id: 'call_trunc_1',
+      executed: false,
+      metadata: { exit: 0, fullOutputPath: '/tmp/opencode-trunc-1.log' },
+      content: [{ type: 'text', text: 'ℹ tests 10\nℹ pass 10\nℹ fail 0\n' }],
+    },
+  });
+  await cap.flush();
+
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].outputTruncated, true, 'v2.4.4+ fullOutputPath metadata must mark outputTruncated=true');
+  assert.equal(extractCandidates(seen[0]).length, 0, 'Host-truncated shell output must never promote to VERIFICATION');
+});

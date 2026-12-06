@@ -1,10 +1,15 @@
 import { MAX_BOUNDED_SESSIONS } from "./constants.js";
-import { getMeshState, setBoundedMap } from "./internal.js";
+import { canonicalMeshDirectory, getMeshState, setBoundedMap } from "./internal.js";
 export function recordMeshIntervention(record) {
     if (!record.sessionID)
         return;
     const state = getMeshState();
-    setBoundedMap(state.interventionsBySession, record.sessionID, { ...record, ruleIds: [...record.ruleIds], updatedAt: record.updatedAt || Date.now() }, MAX_BOUNDED_SESSIONS);
+    setBoundedMap(state.interventionsBySession, record.sessionID, {
+        ...record,
+        directory: canonicalMeshDirectory(record.directory),
+        ruleIds: [...record.ruleIds],
+        updatedAt: record.updatedAt || Date.now(),
+    }, MAX_BOUNDED_SESSIONS);
 }
 export function getLatestMeshIntervention(sessionID, maxAgeMs = 60_000) {
     if (!sessionID)

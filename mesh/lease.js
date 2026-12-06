@@ -6,7 +6,7 @@ const LEASE_PRIORITY = {
     active_remediation: 20,
     orchestration_dispatch: 10,
 };
-const DEFAULT_LEASE_TTL_MS = {
+export const DEFAULT_LEASE_TTL_MS = {
     user_interaction: 120_000,
     active_remediation: 45_000,
     orchestration_dispatch: 15_000,

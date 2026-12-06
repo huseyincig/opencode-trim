@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { DEFAULT_PROVENANCE_TTL_MS, MAX_BOUNDED_SESSIONS, MAX_PROVENANCE_TTL_MS, MAX_TOKENS_PER_SESSION, MESH_METADATA_KEY, MIN_PROVENANCE_TTL_MS, } from "./constants.js";
+import { DEFAULT_PROVENANCE_TTL_MS, MAX_BOUNDED_SESSIONS, MAX_PROVENANCE_TTL_MS, MAX_TOKENS_PER_SESSION, MESH_METADATA_KEY, MESH_VERSION, MIN_PROVENANCE_TTL_MS, } from "./constants.js";
 import { getMeshState, isRecord, setBoundedMap } from "./internal.js";
 // ---------------------------------------------------------------------------
 // 2. Cryptographic In-Process Session Provenance & Metadata Envelope
@@ -21,7 +21,7 @@ function claimTuple(claims) {
         list(claims.requiredSkills),
     ];
 }
-/** Canonical v2.3.2 claim digest: SHA-256 over the five-element claim tuple (content digest is bound separately). */
+/** Canonical (bridge 1.0.0) claim digest: SHA-256 over the five-element claim tuple (content digest is bound separately). */
 export function meshClaimDigest(claims) {
     return createHash("sha256").update(JSON.stringify(claimTuple(claims))).digest("hex");
 }
@@ -40,6 +40,12 @@ export function meshContentDigest(content) {
         }
         if (Array.isArray(content.parts)) {
             for (const part of content.parts) {
+                if (isRecord(part) && typeof part.text === "string")
+                    texts.push(part.text);
+            }
+        }
+        if (Array.isArray(content.content)) {
+            for (const part of content.content) {
                 if (isRecord(part) && typeof part.text === "string")
                     texts.push(part.text);
             }
@@ -118,7 +124,7 @@ export function stampMeshMetadata(sessionID, options, base = {}) {
         }),
     }, MAX_TOKENS_PER_SESSION);
     const envelope = {
-        v: 2,
+        v: MESH_VERSION,
         owner: options.owner,
         kind: options.kind,
         token,
@@ -137,7 +143,8 @@ export function stampMeshMetadata(sessionID, options, base = {}) {
     if (isSynthetic) {
         out.synthetic = true;
     }
-    // Backward compatibility with existing Guardian & Smart Questions metadata checks
+    // R36: Guardian and Smart Questions read these metadata names today (integration keys, not
+    // version fields); `legacyGuardian` keeps that cross-plugin contract.
     if (options.owner === "opencode-guardian" || options.legacyGuardian) {
         out["opencode-guardian"] = true;
         out["opencode-guardian-provenance"] = token;

@@ -1,13 +1,36 @@
-import { LEGACY_COORDINATION_SYMBOL, MESH_ISOLATED_SYMBOL, LEGACY_HANDOFF_STATE_SYMBOL, MAX_BOUNDED_SESSIONS, MAX_MESH_LEASE_TTL_MS, MESH_SYMBOL, MIN_MESH_LEASE_TTL_MS } from "./constants.js";
+import { COORDINATION_SYMBOL, MESH_ISOLATED_SYMBOL, HANDOFF_STATE_SYMBOL, MAX_BOUNDED_SESSIONS, MAX_MESH_LEASE_TTL_MS, MESH_SYMBOL, MIN_MESH_LEASE_TTL_MS } from "./constants.js";
 import { getActiveMeshHandoff } from "./handoff.js";
-import { canonicalMeshDirectory, getMeshState, isRecord, strictLeaseScope, strictMeshDirectory } from "./internal.js";
-import { MeshLeaseCapacityError, acquireSessionLease, getBlockingSessionLease, isSessionRemediating, isSessionWaitingOnUser } from "./lease.js";
+import { canonicalMeshDirectory, getMeshState, isRecord, resetIsolatedMeshStateForTests, strictLeaseScope, strictMeshDirectory, } from "./internal.js";
+import { DEFAULT_LEASE_TTL_MS, MeshLeaseCapacityError, acquireSessionLease, getBlockingSessionLease, isSessionRemediating, isSessionWaitingOnUser } from "./lease.js";
 import { MESH_STATE_RPC_DEFINITION } from "./rpc-definition.js";
 // ---------------------------------------------------------------------------
 // 7. V2.2.7+ Startup-Safe Cross-Process RPC Helper
 // ---------------------------------------------------------------------------
-/** Expiry timestamps of remote interaction lease releases (keeps the Map value a plain callable). */
-const remoteLeaseExpiry = new WeakMap();
+/** Shared WeakMap on MeshGlobalState so separate `./mesh` copies can prune each other's expired leases. */
+function getRemoteLeaseExpiryMap(state) {
+    if (!(state.remoteInteractionLeaseExpiry instanceof WeakMap)) {
+        state.remoteInteractionLeaseExpiry = new WeakMap();
+    }
+    return state.remoteInteractionLeaseExpiry;
+}
+/** Stable, non-secret failure code charset for Hi-owned RPC errors. */
+export const MESH_RPC_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_.-]{0,40}$/;
+/**
+ * Hi-owned RPC failure carrying a stable code. Only this class contributes
+ * `errorCode` to a failed call result; its message is never forwarded.
+ * The constructor throws TypeError for a code outside the safe pattern.
+ */
+export class MeshRpcError extends Error {
+    code;
+    constructor(code, message) {
+        if (typeof code !== "string" || !MESH_RPC_ERROR_CODE_PATTERN.test(code)) {
+            throw new TypeError("MeshRpcError code must match /^[a-z][a-z0-9_.-]{0,40}$/");
+        }
+        super(message ?? code);
+        this.name = "MeshRpcError";
+        this.code = code;
+    }
+}
 export async function callMeshRpcResult(input) {
     if (typeof input.rpcGetter !== "function")
         return { ok: false, code: "unavailable" };
@@ -23,10 +46,12 @@ export async function callMeshRpcResult(input) {
     // timeout, cancellation and finalization (cooperative handlers only).
     const controller = new AbortController();
     try {
+        let receiver;
         let fn;
         try {
             // Peer plugin not installed or still loading (v2.2.7+) degrades to standalone mode.
-            fn = input.rpcGetter(input.contract)?.[input.method];
+            receiver = input.rpcGetter(input.contract);
+            fn = receiver?.[input.method];
         }
         catch {
             return { ok: false, code: "unavailable" };
@@ -47,7 +72,7 @@ export async function callMeshRpcResult(input) {
         };
         const outcome = await Promise.race([
             Promise.resolve()
-                .then(() => fn(input.payload, callOptions))
+                .then(() => fn.call(receiver, input.payload, callOptions))
                 .then((value) => ({ kind: "value", value }), (error) => ({ kind: "error", error })),
             new Promise((resolve) => {
                 timer = setTimeout(() => {
@@ -72,8 +97,13 @@ export async function callMeshRpcResult(input) {
         if (outcome.kind === "cancelled")
             return { ok: false, code: "cancelled" };
         if (outcome.kind === "error") {
-            const raw = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
-            return { ok: false, code: "error", message: raw.slice(0, 200) };
+            // Never forward raw exception text (may carry secrets/paths). Only a Hi-owned
+            // MeshRpcError contributes a bounded, validated `errorCode`.
+            const err = outcome.error;
+            if (err instanceof MeshRpcError && MESH_RPC_ERROR_CODE_PATTERN.test(err.code)) {
+                return { ok: false, code: "error", errorCode: err.code };
+            }
+            return { ok: false, code: "error" };
         }
         if (input.validate && !input.validate(outcome.value))
             return { ok: false, code: "invalid_output" };
@@ -177,8 +207,8 @@ export async function registerMeshStateRpc(input) {
     if (activeHostDir !== undefined) {
         const candidate = {
             owner: input.owner,
-            // Store the queued key so promotion re-resolves to the same host slot.
-            directory: activeHostDir,
+            // Candidate's own resolved scope; the queue is keyed by the active host slot.
+            directory: dir,
             rpcRegister: input.rpcRegister,
             disposed: false,
         };
@@ -230,7 +260,7 @@ export async function registerMeshStateRpc(input) {
             next.activeDispose = await registerMeshStateRpc({
                 rpcRegister: next.rpcRegister,
                 owner: next.owner,
-                // The queued key may be the legacy "*" slot; re-enter via the omitted-directory path.
+                // The candidate's own scope; "*" re-enters via the omitted-directory path.
                 directory: (next.directory ?? dir) === "*" ? undefined : (next.directory ?? dir),
             });
             if (next.disposed && next.activeDispose) {
@@ -301,11 +331,12 @@ export async function registerMeshStateRpc(input) {
                             return { ok: false };
                         throw error;
                     }
-                    // HI-M05: fail closed at capacity. Only expired remote leases are pruned; a live one is never evicted.
+                    // Fail closed at capacity: prune only expired remote leases across all mesh copies.
                     const now = Date.now();
+                    const expiryMap = getRemoteLeaseExpiryMap(state);
                     if (state.remoteInteractionLeases.size >= MAX_BOUNDED_SESSIONS) {
                         for (const [key, rel] of state.remoteInteractionLeases) {
-                            const expiry = remoteLeaseExpiry.get(rel);
+                            const expiry = expiryMap.get(rel);
                             if (expiry !== undefined && expiry <= now) {
                                 state.remoteInteractionLeases.delete(key);
                                 try {
@@ -326,8 +357,8 @@ export async function registerMeshStateRpc(input) {
                     }
                     const clampedTtl = typeof ttl === "number"
                         ? Math.min(MAX_MESH_LEASE_TTL_MS, Math.max(MIN_MESH_LEASE_TTL_MS, ttl))
-                        : MAX_MESH_LEASE_TTL_MS;
-                    remoteLeaseExpiry.set(release, now + clampedTtl);
+                        : DEFAULT_LEASE_TTL_MS.user_interaction;
+                    expiryMap.set(release, now + clampedTtl);
                     state.remoteInteractionLeases.set(leaseKey, release);
                     changed = true;
                 }
@@ -355,13 +386,17 @@ export async function registerMeshStateRpc(input) {
         if (disposed)
             return;
         disposed = true;
-        if (state.rpcHostsByDir.get(dir) === hostEntry) {
-            state.rpcHostsByDir.delete(dir);
-        }
+        // Keep hostEntry registered until reg.dispose() settles so concurrent
+        // registrations queue as standbys instead of colliding on the host RPC ID.
         try {
             await reg?.dispose?.();
         }
         catch { }
+        finally {
+            if (state.rpcHostsByDir.get(dir) === hostEntry) {
+                state.rpcHostsByDir.delete(dir);
+            }
+        }
         await promoteStandbys();
         if (!state.rpcHostsByDir.has(dir)) {
             hostEntry.releaseAll();
@@ -372,6 +407,7 @@ export function resetMeshStateForTests() {
     const g = globalThis;
     delete g[MESH_SYMBOL];
     delete g[MESH_ISOLATED_SYMBOL];
-    delete g[LEGACY_COORDINATION_SYMBOL];
-    delete g[LEGACY_HANDOFF_STATE_SYMBOL];
+    delete g[COORDINATION_SYMBOL];
+    delete g[HANDOFF_STATE_SYMBOL];
+    resetIsolatedMeshStateForTests();
 }

@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, resolve as resolvePath } from "node:path";
 import { types } from "node:util";
-import { LEGACY_HANDOFF_STATE_SYMBOL, MAX_BOUNDED_SESSIONS, MESH_ISOLATED_SYMBOL, MESH_SYMBOL, MESH_VERSION } from "./constants.js";
+import { HANDOFF_STATE_SYMBOL, MAX_BOUNDED_SESSIONS, MESH_ISOLATED_SYMBOL, MESH_SYMBOL, MESH_VERSION } from "./constants.js";
 export function isRecord(value) {
     return Boolean(value &&
         typeof value === "object" &&
@@ -103,6 +103,7 @@ function freshMeshState() {
         promptSkillClaims: new Map(),
         rpcHostsByDir: new Map(),
         remoteInteractionLeases: new Map(),
+        remoteInteractionLeaseExpiry: new WeakMap(),
     };
 }
 const REQUIRED_MESH_MAP_FIELDS = [
@@ -125,7 +126,7 @@ function ownWritableData(obj, key) {
 }
 /**
  * A state we may adopt: extensible plain object (Object.prototype or null prototype),
- * not a Proxy, whose `version` is exactly v2 and whose every required map field is an
+ * not a Proxy, whose `version` is exactly MESH_VERSION and whose every required map field is an
  * own writable data property holding a Map. Reads use descriptors only, so getters on
  * a foreign object are never executed, and an adopted state is never repaired in place.
  */
@@ -145,52 +146,112 @@ function isAdoptableMeshState(value) {
     }
     return true;
 }
+/** Private fallback when globalThis mesh symbols throw or are non-writable. */
+let isolatedMeshState;
 export function getMeshState() {
     const g = globalThis;
-    let state;
-    const isolated = g[MESH_ISOLATED_SYMBOL];
-    const primary = g[MESH_SYMBOL];
+    const fallback = () => (isolatedMeshState ??= freshMeshState());
+    const tryIsolate = () => {
+        const state = isolatedMeshState ?? freshMeshState();
+        try {
+            g[MESH_ISOLATED_SYMBOL] = state;
+            return state;
+        }
+        catch {
+            return fallback();
+        }
+    };
+    let isolated;
+    try {
+        isolated = g[MESH_ISOLATED_SYMBOL];
+    }
+    catch {
+        return fallback();
+    }
     if (isAdoptableMeshState(isolated)) {
         // Isolation is sticky: once a valid isolated state exists it stays authoritative.
-        state = isolated;
+        return isolated;
     }
-    else if (primary === undefined || primary === null) {
-        state = freshMeshState();
-        g[MESH_SYMBOL] = state;
+    let primary;
+    try {
+        primary = g[MESH_SYMBOL];
     }
-    else if (isAdoptableMeshState(primary)) {
-        state = primary;
+    catch {
+        return tryIsolate();
     }
-    else {
-        // Foreign/frozen/Proxy/incompatible primary: never mutate it. A stale or invalid
-        // isolated slot is replaced with a fresh v2 state, never adopted.
-        state = freshMeshState();
-        g[MESH_ISOLATED_SYMBOL] = state;
+    if (primary === undefined || primary === null) {
+        const state = freshMeshState();
+        try {
+            g[MESH_SYMBOL] = state;
+            return state;
+        }
+        catch {
+            return tryIsolate();
+        }
     }
-    return state;
+    if (isAdoptableMeshState(primary)) {
+        return primary;
+    }
+    // Foreign/frozen/Proxy/incompatible primary: never mutate it.
+    return tryIsolate();
 }
-export function getLegacyHandoffState() {
+/** Private fallback when the handoff slot is held by an incompatible foreign object (never mutated). */
+let isolatedHandoffState;
+export function resetIsolatedMeshStateForTests() {
+    isolatedMeshState = undefined;
+    isolatedHandoffState = undefined;
+}
+/** Plain, extensible, non-Proxy object whose known fields are absent or own writable data. */
+function isUsableHandoffSlot(value) {
+    if (!isRecord(value) || !Object.isExtensible(value))
+        return false;
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null)
+        return false;
+    for (const key of ["activeHandoffsBySession", "closedHandoffIds"]) {
+        const desc = Object.getOwnPropertyDescriptor(value, key);
+        if (desc && (!("value" in desc) || desc.writable !== true))
+            return false;
+    }
+    return true;
+}
+export function getHandoffGlobalState() {
     const g = globalThis;
-    let state = g[LEGACY_HANDOFF_STATE_SYMBOL];
-    if (!state || typeof state !== "object") {
+    const fallback = () => (isolatedHandoffState ??= {
+        activeHandoffsBySession: new Map(),
+        closedHandoffIds: new Map(),
+    });
+    let slot;
+    try {
+        slot = g[HANDOFF_STATE_SYMBOL];
+    }
+    catch {
+        return fallback();
+    }
+    let state;
+    if (slot === undefined || slot === null || typeof slot !== "object") {
         state = {
             activeHandoffsBySession: new Map(),
             closedHandoffIds: new Map(),
         };
-        g[LEGACY_HANDOFF_STATE_SYMBOL] = state;
+        try {
+            g[HANDOFF_STATE_SYMBOL] = state;
+        }
+        catch {
+            return fallback();
+        }
+    }
+    else if (isUsableHandoffSlot(slot)) {
+        state = slot;
+    }
+    else {
+        return fallback();
     }
     if (!(state.activeHandoffsBySession instanceof Map)) {
         state.activeHandoffsBySession = new Map();
     }
     if (!(state.closedHandoffIds instanceof Map)) {
         state.closedHandoffIds = new Map();
-    }
-    if (state.consumedHandoffIds instanceof Set && state.consumedHandoffIds.size > 0) {
-        const now = Date.now();
-        for (const id of state.consumedHandoffIds) {
-            state.closedHandoffIds.set(id, now);
-        }
-        state.consumedHandoffIds.clear();
     }
     return state;
 }

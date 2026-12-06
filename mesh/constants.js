@@ -1,9 +1,11 @@
-export const MESH_VERSION = 2;
-export const BRIDGE_REVISION = "2.3.2";
-export const MESH_SYMBOL = Symbol.for("opencode.mesh.v2");
-export const MESH_ISOLATED_SYMBOL = Symbol.for("opencode.mesh.v2.isolated");
-export const LEGACY_COORDINATION_SYMBOL = Symbol.for("opencode.coordination.v1");
-export const LEGACY_HANDOFF_STATE_SYMBOL = Symbol.for("opencode.handoff.state.v1");
+export const MESH_VERSION = 1;
+export const BRIDGE_REVISION = "1.0.0";
+export const MESH_SYMBOL = Symbol.for("opencode.mesh.v1");
+export const MESH_ISOLATED_SYMBOL = Symbol.for("opencode.mesh.v1.isolated");
+// Shared cross-plugin discovery slots (read by Guardian/SmartQuestions); their `v1` is that
+// contract's own namespace, not a Hi wire version.
+export const COORDINATION_SYMBOL = Symbol.for("opencode.coordination.v1");
+export const HANDOFF_STATE_SYMBOL = Symbol.for("opencode.handoff.state.v1");
 export const MESH_METADATA_KEY = "opencode-mesh";
 export const OPENCODE_HANDOFF_HEADER = "[OPENCODE_HANDOFF:v1]";
 export const GUARDIAN_REMEDIATION_MARKER = "[opencode-guardian remediation]";

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { CLOSED_HANDOFF_TTL_MS, DEFAULT_HANDOFF_TTL_MS, GUARDIAN_REMEDIATION_MARKER, MAX_BOUNDED_SESSIONS, MESH_REMEDIATION_MARKER, OPENCODE_HANDOFF_HEADER } from "./constants.js";
-import { getLegacyHandoffState, isRecord, setBoundedMap } from "./internal.js";
+import { getHandoffGlobalState, isRecord, setBoundedMap } from "./internal.js";
 import { isDirectlyTrustedMeshMessage, isTrustedMeshMessage } from "./verify.js";
 // ---------------------------------------------------------------------------
 // 4. N-Way Handoff Protocol (Backward-Compatible with [OPENCODE_HANDOFF:v1])
@@ -210,9 +210,9 @@ function pruneClosedHandoffs(state, now = Date.now()) {
 }
 export function setActiveMeshHandoff(sessionID, handoff, timestamp = Date.now()) {
     const sID = String(sessionID ?? "");
-    if (!sID || !handoff?.handoffId)
+    if (!sID || !handoff)
         return false;
-    // HI-M06H: same predicates as formatMeshHandoff; the stored value is a private clone.
+    // Same predicates as formatMeshHandoff; the stored value is a private clone.
     if (typeof handoff.source !== "string" || !VALID_HANDOFF_SOURCE.test(handoff.source)) {
         throw new TypeError("invalid mesh handoff source");
     }
@@ -229,6 +229,7 @@ export function setActiveMeshHandoff(sessionID, handoff, timestamp = Date.now())
     }
     if (!isValidHandoffId(handoff.handoffId))
         throw new TypeError("invalid mesh handoff id");
+    const ts = typeof timestamp === "number" && Number.isFinite(timestamp) ? timestamp : Date.now();
     const stored = {
         version: "v1",
         source: handoff.source.toLowerCase(),
@@ -237,22 +238,22 @@ export function setActiveMeshHandoff(sessionID, handoff, timestamp = Date.now())
         autoSelect: handoff.autoSelect,
         handoffId: handoff.handoffId,
     };
-    const state = getLegacyHandoffState();
-    pruneClosedHandoffs(state, timestamp);
+    const state = getHandoffGlobalState();
+    pruneClosedHandoffs(state, ts);
     if (state.closedHandoffIds.has(stored.handoffId))
         return false;
-    // HI-M03: fail closed at capacity. Only expired handoffs are pruned (and tombstoned); a live one is never evicted.
+    // Fail closed at capacity: only expired handoffs are pruned (and tombstoned); live ones are never evicted.
     if (!state.activeHandoffsBySession.has(sID) && state.activeHandoffsBySession.size >= MAX_BOUNDED_SESSIONS) {
         for (const [id, entry] of state.activeHandoffsBySession) {
-            if (timestamp - entry.createdAt > DEFAULT_HANDOFF_TTL_MS) {
+            if (ts - entry.createdAt > DEFAULT_HANDOFF_TTL_MS) {
                 state.activeHandoffsBySession.delete(id);
-                setBoundedMap(state.closedHandoffIds, entry.handoff.handoffId, timestamp, MAX_BOUNDED_SESSIONS);
+                setBoundedMap(state.closedHandoffIds, entry.handoff.handoffId, ts, MAX_BOUNDED_SESSIONS);
             }
         }
         if (state.activeHandoffsBySession.size >= MAX_BOUNDED_SESSIONS)
             return false;
     }
-    setBoundedMap(state.activeHandoffsBySession, sID, { handoff: stored, createdAt: timestamp }, MAX_BOUNDED_SESSIONS);
+    setBoundedMap(state.activeHandoffsBySession, sID, { handoff: stored, createdAt: ts }, MAX_BOUNDED_SESSIONS);
     return true;
 }
 function cloneHandoff(handoff) {
@@ -262,7 +263,7 @@ export function getActiveMeshHandoff(sessionID, maxAgeMs = DEFAULT_HANDOFF_TTL_M
     const sID = String(sessionID ?? "");
     if (!sID)
         return undefined;
-    const state = getLegacyHandoffState();
+    const state = getHandoffGlobalState();
     const now = Date.now();
     pruneClosedHandoffs(state, now);
     const entry = state.activeHandoffsBySession.get(sID);
@@ -279,7 +280,7 @@ export function consumeActiveMeshHandoff(sessionID, maxAgeMs = DEFAULT_HANDOFF_T
     const sID = String(sessionID ?? "");
     if (!sID)
         return undefined;
-    const state = getLegacyHandoffState();
+    const state = getHandoffGlobalState();
     const now = Date.now();
     pruneClosedHandoffs(state, now);
     const entry = state.activeHandoffsBySession.get(sID);
@@ -299,7 +300,7 @@ export function clearActiveMeshHandoff(sessionID) {
     const sID = String(sessionID ?? "");
     if (!sID)
         return;
-    const state = getLegacyHandoffState();
+    const state = getHandoffGlobalState();
     const entry = state.activeHandoffsBySession.get(sID);
     if (!entry)
         return;

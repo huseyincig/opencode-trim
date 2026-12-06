@@ -109,6 +109,12 @@ export async function resolveMeshAgentProfile(sessionID, directory, options) {
 // 6. Shared Skill Catalog & Prompt Binding Coordination
 // ---------------------------------------------------------------------------
 export function registerSkillCatalogProvider(provider) {
+    if (!provider ||
+        typeof provider.owner !== "string" ||
+        !provider.owner.trim() ||
+        typeof provider.search !== "function") {
+        return () => { };
+    }
     const state = getMeshState();
     const dir = strictLeaseScope(provider.directory);
     if (dir === undefined)
@@ -135,10 +141,13 @@ export async function queryMeshSkills(query, options) {
     const targetDir = strictLeaseScope(options?.directory);
     if (targetDir === undefined)
         return undefined;
-    // Each provider gets its own attempt deadline so a hung provider cannot starve later ones;
-    // a hard total cap (per-provider deadline x provider count) keeps the whole chain bounded.
-    const perProviderMs = options?.timeoutMs ?? MESH_SKILL_PROVIDER_TIMEOUT_MS;
-    const maxTotalMs = perProviderMs * Math.max(1, state.skillProvidersByKey.size);
+    // Each provider gets its own bounded attempt deadline so a hung provider cannot starve later ones.
+    const MAX_SAFE_TIMER_MS = 2_147_483_647;
+    const rawTimeout = options?.timeoutMs;
+    const perProviderMs = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(rawTimeout, MAX_SAFE_TIMER_MS)
+        : MESH_SKILL_PROVIDER_TIMEOUT_MS;
+    const maxTotalMs = Math.min(perProviderMs * Math.max(1, state.skillProvidersByKey.size), MAX_SAFE_TIMER_MS);
     const startedAt = Date.now();
     let emptyAnswer;
     for (const provider of state.skillProvidersByKey.values()) {
@@ -179,8 +188,10 @@ export async function queryMeshSkills(query, options) {
             });
             deadline.catch(() => { });
             const hits = await Promise.race([search, deadline]);
-            // An empty result is a miss: keep looking at later providers.
-            if (Array.isArray(hits) && hits.length === 0) {
+            // Non-array or empty results are misses: fall through to later providers.
+            if (!Array.isArray(hits))
+                continue;
+            if (hits.length === 0) {
                 emptyAnswer = hits;
                 continue;
             }

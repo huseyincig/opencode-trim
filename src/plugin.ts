@@ -396,6 +396,12 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     try{stats?.dispose();}catch{/* ignore */}
     if(rpcReg){const reg=rpcReg;rpcReg=null;await Promise.resolve().then(()=>reg.dispose()).catch(()=>{});}
   };
+  const disposeRegistrationsReverse=async()=>{
+    for(const reg of [...registrations].reverse()){
+      try{await reg.dispose();}catch{/* fault-tolerant LIFO cleanup */}
+    }
+    registrations.length=0;
+  };
   try{
     if(opts.shell&&opts.shellObserver){
       registrations.push(valid(await ctx.tool.hook('execute.before',(event: any)=>{
@@ -537,8 +543,8 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       registrations.push(valid(await ctx.session.hook('context',statsOnlyContext)));
     }
   }catch(error){
-    await Promise.allSettled(registrations.reverse().map(reg=>Promise.resolve().then(()=>reg.dispose())));
     await dispose();
+    await disposeRegistrationsReverse();
     cache.clear();throw error;
   }
   if(stats){
@@ -741,8 +747,8 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     disposed=true;
     try{subscriptionAbort?.abort();}catch{/* ignore */}
     if(memoryStop)await Promise.resolve().then(memoryStop).catch(()=>{});
-    await Promise.allSettled(registrations.reverse().map(reg=>Promise.resolve().then(()=>reg.dispose())));
     await dispose();
+    await disposeRegistrationsReverse();
     cache.setPersistence(null);cache.clear();dedupeRing.clear();workingState.clear();sessionPressure.clear();autoCompactState.clear();sessionIsChild.clear();reduceQueue.clear();nativeBySession.clear();lastModelBySession.clear();lastOverheadBySession.clear();pendingAppliedChars.clear();sessionCharsPerToken.clear();nativeSeeded.clear();modelLimits.clear();resetModelLookupAttempts(modelLookups);activeVault=null;
   };
 }

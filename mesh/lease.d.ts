@@ -1,4 +1,5 @@
 import { type MeshLeaseKind, type MeshSessionLease } from "./types.js";
+export declare const DEFAULT_LEASE_TTL_MS: Record<MeshLeaseKind, number>;
 export declare class MeshLeaseCapacityError extends Error {
     constructor();
 }

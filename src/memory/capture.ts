@@ -751,6 +751,10 @@ export function createTameCapture(opts: TameCaptureOptions) {
             : p.executed === true || typeof exitCode === 'number';
         const stepKey = msgID ? `${sid}:${msgID}` : undefined;
         const msgRev = stepKey ? revisionByMessage.get(stepKey) : undefined;
+        const hostTruncated =
+          p.metadata?.truncated === true ||
+          (typeof p.metadata?.fullOutputPath === 'string' && p.metadata.fullOutputPath.length > 0) ||
+          (typeof p.metadata?.outputPath === 'string' && p.metadata.outputPath.length > 0);
         const env: CaptureEnvelope = {
           namespace: opts.namespace,
           projectID: opts.projectID,
@@ -765,7 +769,7 @@ export function createTameCapture(opts: TameCaptureOptions) {
           command: toolMeta?.command,
           exitCode,
           executed,
-          outputTruncated: extractedTool.truncated,
+          outputTruncated: extractedTool.truncated || hostTruncated,
           toolStatus: status,
           observedAt,
           sourceTime,

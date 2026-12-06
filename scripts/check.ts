@@ -42,7 +42,7 @@ const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
   bridgeRevision?: string;
   files?: Record<string, string>;
 };
-if (manifest.protocol !== "hi-mesh" || manifest.wireMajor !== 2 || !manifest.files || typeof manifest.files !== "object") {
+if (manifest.protocol !== "hi-mesh" || manifest.wireMajor !== 1 || !manifest.files || typeof manifest.files !== "object") {
   console.error(`invalid mesh/mesh-manifest.json header: ${JSON.stringify({ protocol: manifest.protocol, wireMajor: manifest.wireMajor })}`);
   process.exit(1);
 }

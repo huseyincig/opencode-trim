@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.6 — 2026-12-06
+
+- **Plugin Mesh `v1` / `1.0.0` (`mesh/`, `scripts/check.ts`):** Updated the vendored manifest-verified plugin mesh to wire major `1` (`Symbol.for("opencode.mesh.v1")`, `BRIDGE_REVISION: 1.0.0`, 17 SHA-256-checked files).
+- **Content-bound V2 array outputs (`src/tool-processor.ts`):** `stampMeshMetadata` now passes `{ content: nextContent }` for V2 array tool results so `contentDigest` verification catches tampered array outputs.
+- **Host shell truncation detection (`src/memory/capture.ts`):** `outputTruncated` now also checks host metadata (`truncated`, `fullOutputPath`, `outputPath`) so truncated shell runs cannot satisfy TAME `VERIFICATION`.
+- **Sequential LIFO disposal (`src/plugin.ts`):** Teardown and setup-failure rollback now dispose RPC/stats/observer first, then unwind registrations sequentially in reverse order so the mesh peer is removed last.
+- **Tests:** `770 / 770` passing (`npm run check`, `npm run bench`, `npm run pack:dry`).
+
 ## 0.14.5 — 2026-12-04
 
 - **8-language TAME extraction & security gates (`src/memory/lang.ts`, `normalize.ts`, `extract.ts`, `evidence.ts`):** Extended intent, polarity, constraint/decision/preference, final-report, fake-approval, prompt-injection, secret, and noise rules to `en`, `tr`, `es`, `ru`, `pt`, `fr`, `de`, and `pl`; added Russian `ё → е` folding, German/Polish `„…“` quote masking, colon-label skipping in dense reports, and `task` scoping for temporary working-tree exclusions.

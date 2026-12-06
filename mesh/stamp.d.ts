@@ -7,7 +7,7 @@ type ClaimInput = {
     taskID?: unknown;
     requiredSkills?: unknown;
 };
-/** Canonical v2.3.2 claim digest: SHA-256 over the five-element claim tuple (content digest is bound separately). */
+/** Canonical (bridge 1.0.0) claim digest: SHA-256 over the five-element claim tuple (content digest is bound separately). */
 export declare function meshClaimDigest(claims: ClaimInput): string;
 /** SHA-256 hex over the normalized text of a string or message-like object. */
 export declare function meshContentDigest(content: unknown): string | undefined;

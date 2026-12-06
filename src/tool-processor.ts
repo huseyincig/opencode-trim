@@ -286,7 +286,7 @@ export function processToolEvent(event: any, options: any, sink?: (info: any) =>
                 owner: 'opencode-trim',
                 kind: 'tool-output',
                 boundedBy: 'opencode-trim',
-                ...(typeof nextContent === 'string' ? { content: nextContent } : {}),
+                content: typeof nextContent === 'string' ? nextContent : { content: nextContent },
               },
               baseMeta,
             ),
