@@ -159,6 +159,131 @@ export function createHistoryRepo(db: DatabaseSync, ctx: StoreContext) {
   const statsStmt = db.prepare('SELECT count(*) AS c, max(created_at) AS m FROM history WHERE project = ? AND created_at >= ?');
   const pruneStmt = db.prepare('DELETE FROM history WHERE created_at < ? AND project = ?');
 
+  interface HistorySearchParams {
+    readonly project?: string;
+    readonly scopeMode: 'project' | 'all';
+    readonly wanted: string | null;
+    readonly wantSession: string | null;
+    readonly lim: number;
+    readonly sn: number;
+    readonly cutoff: number;
+    readonly query: unknown;
+  }
+
+  const searchRecent = (p: HistorySearchParams): any[] => {
+    const fetchLimit = Math.min(200, p.lim * 10);
+    const rawRows = (p.wantSession
+      ? (p.scopeMode === 'all'
+          ? recentAllSessionStmt.all(p.wantSession, p.cutoff, fetchLimit)
+          : recentProjectSessionStmt.all(p.project as string, p.wantSession, p.cutoff, fetchLimit))
+      : (p.scopeMode === 'all'
+          ? recentAllStmt.all(p.cutoff, fetchLimit)
+          : recentProjectStmt.all(p.project as string, p.cutoff, fetchLimit))) as any[];
+    const picked: any[] = [];
+    for (const row of rawRows) {
+      if (p.wantSession && row.session_id !== p.wantSession) continue;
+      let found: string | null = null;
+      let snippet: string;
+      if (p.wanted) {
+        const range = parseSections(row.text).get(p.wanted);
+        if (range) {
+          found = p.wanted;
+          snippet = row.text.slice(range.start, range.end).trim().slice(0, p.sn);
+        } else {
+          snippet = makeSnippet(row.text, '', p.sn);
+        }
+      } else {
+        snippet = makeSnippet(row.text, '', p.sn);
+      }
+      const out: Record<string, any> = {
+        event_id: row.event_id,
+        project: row.project,
+        session_id: row.session_id,
+        model: row.model,
+        reason: row.reason,
+        created_at: row.created_at,
+        date: new Date(row.created_at).toISOString(),
+        rank: 0,
+        snippet,
+      };
+      if (p.wanted) out.section = found;
+      picked.push(out);
+      if (picked.length >= p.lim) break;
+    }
+    return picked;
+  };
+
+  const searchScored = (p: HistorySearchParams): any[] => {
+    const match = buildMatchQuery(p.query);
+    if (!match) return [];
+    const tokens = queryTokens(p.query);
+    const scored = [];
+    const batch = SCAN_BATCH;
+    const maxRows = SCAN_MAX_ROWS;
+    let scannedRows = 0;
+    let scannedChars = 0;
+    db.exec('BEGIN');
+    let bodyError = null;
+    try {
+      scan: for (let offset = 0; scannedRows < maxRows; offset += batch) {
+        const want = Math.min(batch, maxRows - scannedRows);
+        const page = (p.wantSession
+          ? (p.scopeMode === 'all'
+              ? searchAllSessionPageStmt.all(match, p.wantSession, p.cutoff, want, offset)
+              : searchProjectSessionPageStmt.all(match, p.project as string, p.wantSession, p.cutoff, want, offset))
+          : (p.scopeMode === 'all'
+              ? searchAllPageStmt.all(match, p.cutoff, want, offset)
+              : searchPageStmt.all(match, p.project as string, p.cutoff, want, offset))) as any[];
+        for (const row of page) {
+          if (scannedChars + row.text.length > SCAN_MAX_CHARS) break scan;
+          scannedRows++;
+          scannedChars += row.text.length;
+          if (p.wantSession && row.session_id !== p.wantSession) continue;
+          let target = row.text;
+          let found = null;
+          if (p.wanted) {
+            const range = parseSections(row.text).get(p.wanted);
+            if (range) {
+              target = `${p.wanted.replace(/_/g, ' ')} ${p.wanted}\n${row.text.slice(range.start, range.end)}`;
+              found = p.wanted;
+            }
+          }
+          const lower = target.toLowerCase();
+          const hits = tokens.reduce((n: number, t: string) => n + (lower.includes(t) ? 1 : 0), 0);
+          if (found && hits < tokens.length) continue;
+          scored.push({ row, hits, found });
+        }
+        if (page.length < want) break;
+      }
+    } catch (error) {
+      bodyError = error;
+    } finally {
+      try {
+        db.exec(bodyError ? 'ROLLBACK' : 'COMMIT');
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch {}
+        if (!bodyError) bodyError = error;
+      }
+    }
+    if (bodyError) throw bodyError;
+    const ordered = orderByFreshness(scored).slice(0, p.lim);
+    return ordered.map(({ row, found }) => {
+      const out: Record<string, any> = {
+        event_id: row.event_id,
+        project: row.project,
+        session_id: row.session_id,
+        model: row.model,
+        reason: row.reason,
+        created_at: row.created_at,
+        date: new Date(row.created_at).toISOString(),
+        rank: row.rank,
+        snippet: found ? sectionSnippet(row.text, found, p.query, p.sn) : makeSnippet(row.text, p.query, p.sn),
+      };
+      if (p.wanted) out.section = found;
+      return out;
+    });
+  };
+
   return {
     archive(record: any) {
       if (ctx.isClosed()) throw new Error('store closed');
@@ -230,116 +355,9 @@ export function createHistoryRepo(db: DatabaseSync, ctx: StoreContext) {
       const lim = clampInt(limit, ctx.defaultLimit, 1, maxAllowedLimit);
       const sn = fullSection === true ? 2400 : clampInt(snip, ctx.defaultSnippet, 20, ctx.defaultSnippet);
       const cutoff = (Number.isFinite(Number(now)) ? Number(now) : Date.now()) - windowMs;
-      if (recent === true) {
-        const fetchLimit = Math.min(200, lim * 10);
-        const rawRows = (wantSession
-          ? (scopeMode === 'all'
-              ? recentAllSessionStmt.all(wantSession, cutoff, fetchLimit)
-              : recentProjectSessionStmt.all(project as string, wantSession, cutoff, fetchLimit))
-          : (scopeMode === 'all'
-              ? recentAllStmt.all(cutoff, fetchLimit)
-              : recentProjectStmt.all(project as string, cutoff, fetchLimit))) as any[];
-        const picked: any[] = [];
-        for (const row of rawRows) {
-          if (wantSession && row.session_id !== wantSession) continue;
-          let found: string | null = null;
-          let snippet: string;
-          if (wanted) {
-            const range = parseSections(row.text).get(wanted);
-            if (range) {
-              found = wanted;
-              snippet = row.text.slice(range.start, range.end).trim().slice(0, sn);
-            } else {
-              snippet = makeSnippet(row.text, '', sn);
-            }
-          } else {
-            snippet = makeSnippet(row.text, '', sn);
-          }
-          const out: Record<string, any> = {
-            event_id: row.event_id,
-            project: row.project,
-            session_id: row.session_id,
-            model: row.model,
-            reason: row.reason,
-            created_at: row.created_at,
-            date: new Date(row.created_at).toISOString(),
-            rank: 0,
-            snippet,
-          };
-          if (wanted) out.section = found;
-          picked.push(out);
-          if (picked.length >= lim) break;
-        }
-        return picked;
-      }
-      const match = buildMatchQuery(query);
-      if (!match) return [];
-      const tokens = queryTokens(query);
-      const scored = [];
-      const batch = SCAN_BATCH;
-      const maxRows = SCAN_MAX_ROWS;
-      let scannedRows = 0;
-      let scannedChars = 0;
-      db.exec('BEGIN');
-      let bodyError = null;
-      try {
-        scan: for (let offset = 0; scannedRows < maxRows; offset += batch) {
-          const want = Math.min(batch, maxRows - scannedRows);
-          const page = (wantSession
-            ? (scopeMode === 'all'
-                ? searchAllSessionPageStmt.all(match, wantSession, cutoff, want, offset)
-                : searchProjectSessionPageStmt.all(match, project as string, wantSession, cutoff, want, offset))
-            : (scopeMode === 'all'
-                ? searchAllPageStmt.all(match, cutoff, want, offset)
-                : searchPageStmt.all(match, project as string, cutoff, want, offset))) as any[];
-          for (const row of page) {
-            if (scannedChars + row.text.length > SCAN_MAX_CHARS) break scan;
-            scannedRows++;
-            scannedChars += row.text.length;
-            if (wantSession && row.session_id !== wantSession) continue;
-            let target = row.text;
-            let found = null;
-            if (wanted) {
-              const range = parseSections(row.text).get(wanted);
-              if (range) {
-                target = `${wanted.replace(/_/g, ' ')} ${wanted}\n${row.text.slice(range.start, range.end)}`;
-                found = wanted;
-              }
-            }
-            const lower = target.toLowerCase();
-            const hits = tokens.reduce((n: number, t: string) => n + (lower.includes(t) ? 1 : 0), 0);
-            if (found && hits < tokens.length) continue;
-            scored.push({ row, hits, found });
-          }
-          if (page.length < want) break;
-        }
-      } catch (error) {
-        bodyError = error;
-      } finally {
-        try {
-          db.exec(bodyError ? 'ROLLBACK' : 'COMMIT');
-        } catch (error) {
-          try { db.exec('ROLLBACK'); } catch {}
-          if (!bodyError) bodyError = error;
-        }
-      }
-      if (bodyError) throw bodyError;
-      const ordered = orderByFreshness(scored).slice(0, lim);
-      return ordered.map(({ row, found }) => {
-        const out: Record<string, any> = {
-          event_id: row.event_id,
-          project: row.project,
-          session_id: row.session_id,
-          model: row.model,
-          reason: row.reason,
-          created_at: row.created_at,
-          date: new Date(row.created_at).toISOString(),
-          rank: row.rank,
-          snippet: found ? sectionSnippet(row.text, found, query, sn) : makeSnippet(row.text, query, sn),
-        };
-        if (wanted) out.section = found;
-        return out;
-      });
+      const params: HistorySearchParams = { project, scopeMode, wanted, wantSession, lim, sn, cutoff, query };
+      if (recent === true) return searchRecent(params);
+      return searchScored(params);
     },
 
     recentWork({ project: targetProject, limit = 5, maxChars = 1800, now = Date.now() }: { project?: string; limit?: number; maxChars?: number; now?: number } = {}): string | null {

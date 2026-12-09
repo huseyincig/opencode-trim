@@ -37,7 +37,7 @@ export declare function createTameQueries(db: DatabaseSync, isClosed: () => bool
         now?: number;
     }): MemoryRecord[];
     recordAccess(namespace: string, id: string, now?: number): void;
-    recordAccessBatch(namespace: string, ids: readonly string[], now?: number): void;
+    recordAccessBatch(namespace: string, ids: readonly string[], now?: number, onError?: (err: unknown) => void): boolean;
     getCursor(namespace: string, sessionID: string, streamKind?: string): TameCursorState | null;
     stats(namespace: string): {
         active: number;

@@ -35,70 +35,78 @@ function addRelevanceTerms(raw, terms, limit = 64) {
             return;
     }
 }
+function addWorkingStateTerms(workingState, terms, max) {
+    if (!obj(workingState))
+        return;
+    const files = data(workingState, 'activeFiles');
+    if (isArr(files)) {
+        for (const f of files.slice(-16)) {
+            const p = obj(f) ? data(f, 'path') : undefined;
+            if (typeof p !== 'string' || !p)
+                continue;
+            const norm = p.replace(/\\/g, '/').replace(/^\.\/+/, '').toLowerCase();
+            terms.add(norm);
+            const base = norm.split('/').at(-1) ?? '';
+            if (base.length >= 4)
+                terms.add(base);
+            addRelevanceTerms(norm, terms, max);
+        }
+    }
+    const errs = data(workingState, 'openErrors');
+    if (!isArr(errs))
+        return;
+    for (const er of errs.slice(-8)) {
+        if (!obj(er) || data(er, 'status') !== 'open')
+            continue;
+        addRelevanceTerms(data(er, 'command'), terms, max);
+        addRelevanceTerms(data(er, 'summary'), terms, max);
+    }
+}
+function addToolInputTerms(inp, terms, max) {
+    if (!obj(inp) || trapped(inp))
+        return;
+    for (const k of ['filePath', 'path', 'file_path', 'command', 'pattern']) {
+        addRelevanceTerms(data(inp, k), terms, max);
+    }
+}
+function addContentPartTerms(content, terms, max, budget) {
+    for (let pi = 0; pi < Math.min(content.length, 32) && terms.size < max; pi++) {
+        const part = at(content, pi);
+        if (!obj(part) || trapped(part))
+            continue;
+        const pt = data(part, 'type');
+        if (pt === 'text') {
+            const t = data(part, 'text');
+            if (typeof t === 'string') {
+                addRelevanceTerms(t, terms, max);
+                budget.scanned += Math.min(t.length, 2000);
+            }
+        }
+        else if (pt === 'tool-call' || pt === 'tool') {
+            addToolInputTerms(getInput(part), terms, max);
+        }
+    }
+}
 /** Extract bounded active-task terms/paths from SessionWorkingState and the recent tail (zero-LLM, O(1) bounded). */
 export function extractActiveTerms(messages, tail, workingState) {
     const terms = new Set();
     const MAX_TERMS = 64;
-    if (obj(workingState)) {
-        const files = data(workingState, 'activeFiles');
-        if (isArr(files)) {
-            for (const f of files.slice(-16)) {
-                const p = obj(f) ? data(f, 'path') : undefined;
-                if (typeof p === 'string' && p) {
-                    const norm = p.replace(/\\/g, '/').replace(/^\.\/+/, '').toLowerCase();
-                    terms.add(norm);
-                    const base = norm.split('/').at(-1) ?? '';
-                    if (base.length >= 4)
-                        terms.add(base);
-                    addRelevanceTerms(norm, terms, MAX_TERMS);
-                }
-            }
+    addWorkingStateTerms(workingState, terms, MAX_TERMS);
+    if (!isArr(messages))
+        return terms;
+    const start = Math.max(0, Math.min(messages.length, tail));
+    const budget = { scanned: 0 };
+    for (let mi = start; mi < messages.length && budget.scanned < 12000 && terms.size < MAX_TERMS; mi++) {
+        const msg = at(messages, mi);
+        if (!obj(msg) || trapped(msg))
+            continue;
+        const content = data(msg, 'content');
+        if (typeof content === 'string') {
+            addRelevanceTerms(content, terms, MAX_TERMS);
+            budget.scanned += Math.min(content.length, 2000);
         }
-        const errs = data(workingState, 'openErrors');
-        if (isArr(errs)) {
-            for (const er of errs.slice(-8)) {
-                if (!obj(er) || data(er, 'status') !== 'open')
-                    continue;
-                addRelevanceTerms(data(er, 'command'), terms, MAX_TERMS);
-                addRelevanceTerms(data(er, 'summary'), terms, MAX_TERMS);
-            }
-        }
-    }
-    if (isArr(messages)) {
-        const start = Math.max(0, Math.min(messages.length, tail));
-        let scanned = 0;
-        for (let mi = start; mi < messages.length && scanned < 12000 && terms.size < MAX_TERMS; mi++) {
-            const msg = at(messages, mi);
-            if (!obj(msg) || trapped(msg))
-                continue;
-            const content = data(msg, 'content');
-            if (typeof content === 'string') {
-                addRelevanceTerms(content, terms, MAX_TERMS);
-                scanned += Math.min(content.length, 2000);
-            }
-            else if (isArr(content)) {
-                for (let pi = 0; pi < Math.min(content.length, 32) && terms.size < MAX_TERMS; pi++) {
-                    const part = at(content, pi);
-                    if (!obj(part) || trapped(part))
-                        continue;
-                    const pt = data(part, 'type');
-                    if (pt === 'text') {
-                        const t = data(part, 'text');
-                        if (typeof t === 'string') {
-                            addRelevanceTerms(t, terms, MAX_TERMS);
-                            scanned += Math.min(t.length, 2000);
-                        }
-                    }
-                    else if (pt === 'tool-call' || pt === 'tool') {
-                        const inp = getInput(part);
-                        if (obj(inp) && !trapped(inp)) {
-                            for (const k of ['filePath', 'path', 'file_path', 'command', 'pattern']) {
-                                addRelevanceTerms(data(inp, k), terms, MAX_TERMS);
-                            }
-                        }
-                    }
-                }
-            }
+        else if (isArr(content)) {
+            addContentPartTerms(content, terms, MAX_TERMS, budget);
         }
     }
     return terms;

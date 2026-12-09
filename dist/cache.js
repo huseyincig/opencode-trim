@@ -84,6 +84,68 @@ function toolChars(event) {
     return total;
 }
 export const MAX_PLANNED = 4000;
+function resolveCacheTtl(opts, entry) {
+    const baseTtlMs = typeof opts?.cacheTtlMs === 'number' && Number.isFinite(opts.cacheTtlMs) && opts.cacheTtlMs > 0 ? opts.cacheTtlMs : 0;
+    let ttlMs = baseTtlMs;
+    if (ttlMs > 0 && entry) {
+        if (entry.observedMissTtlMs !== undefined)
+            ttlMs = Math.min(ttlMs, entry.observedMissTtlMs);
+        else if (entry.observedHitTtlMs !== undefined && entry.observedHitTtlMs > ttlMs)
+            ttlMs = Math.min(3_600_000, entry.observedHitTtlMs);
+    }
+    return ttlMs;
+}
+function classifyCacheState(kind, changed, ttlMs, idleGapMs, observedRead, prevAt, forceFlush) {
+    const idleCold = kind === 'context' && ttlMs > 0 && idleGapMs !== undefined && idleGapMs >= ttlMs;
+    const missCold = kind === 'context' && observedRead === 0 && prevAt !== undefined;
+    const coldCache = idleCold || missCold || forceFlush;
+    const warmCache = kind === 'context' && !coldCache && !changed && observedRead !== undefined && observedRead > 0;
+    return { coldCache, warmCache };
+}
+function nextAdaptiveTier(kind, pressure, opts, prevTier) {
+    const curTier = kind === 'context' && typeof pressure?.ratio === 'number' && Number.isFinite(pressure.ratio)
+        ? (pressure.ratio >= opts.pressureCriticalRatio ? 2 : pressure.ratio >= opts.pressureForceRatio ? 1 : 0)
+        : 0;
+    return curTier > prevTier ? curTier : prevTier;
+}
+function loadHydratedDrops(kind, persistence, sid) {
+    const hydrated = new Set();
+    if (kind === 'context' && typeof persistence?.load === 'function') {
+        try {
+            for (const id of persistence.load(sid)) {
+                if (typeof id === 'string' && id)
+                    hydrated.add(id);
+                if (hydrated.size >= MAX_PLANNED)
+                    break;
+            }
+        }
+        catch { /* best-effort hydration */ }
+    }
+    return hydrated;
+}
+function admitNewDrops(kind, changed, coldCache, crossedStartBand, pressure, opts, event, entry) {
+    // Compaction is already a natural model request, whose history is about
+    // to be checkpointed. Cold cache (idle >= TTL, observed cache miss, or explicit
+    // flush) has zero deferral. Force pressure is a deliberate bounded cache bust.
+    // Crossing pressureStartRatio (65%) from below also admits once.
+    let allowNewDrops = kind === 'compaction' || changed || coldCache || crossedStartBand ||
+        (typeof pressure?.ratio === 'number' && pressure.ratio >= opts.pressureForceRatio);
+    // Absolute tool-output budget: scales with known model window and counts only live
+    // (still-unpruned) tool chars so already-committed drops do not trigger recurring busts.
+    const budget = effectiveToolCharBudget(opts, pressure);
+    const rawChars = toolChars(event);
+    const chars = Math.max(0, rawChars - (entry.lastRemovedChars ?? 0));
+    // Shrinkage (pruned history, compaction) lowers the baseline so later growth
+    // of a quarter budget can re-admit instead of waiting to exceed the old peak.
+    if (entry.sizeMark !== undefined && chars < entry.sizeMark)
+        entry.sizeMark = chars > budget * 1.25 ? chars : undefined;
+    if (!allowNewDrops && chars > budget * 1.25 &&
+        (entry.sizeMark === undefined || chars >= entry.sizeMark + budget * 0.25))
+        allowNewDrops = true;
+    if (allowNewDrops && chars > budget * 1.25)
+        entry.sizeMark = chars;
+    return allowNewDrops;
+}
 export class ContextCache {
     sessions;
     observedCacheReads;
@@ -152,43 +214,19 @@ export class ContextCache {
         const inStartBand = typeof pressure?.ratio === 'number' && pressure.ratio >= opts.pressureStartRatio;
         let crossedStartBand = false;
         const prevAt = entry?.lastRequestAt;
-        const baseTtlMs = typeof opts?.cacheTtlMs === 'number' && Number.isFinite(opts.cacheTtlMs) && opts.cacheTtlMs > 0 ? opts.cacheTtlMs : 0;
-        let ttlMs = baseTtlMs;
-        if (ttlMs > 0 && entry) {
-            if (entry.observedMissTtlMs !== undefined)
-                ttlMs = Math.min(ttlMs, entry.observedMissTtlMs);
-            else if (entry.observedHitTtlMs !== undefined && entry.observedHitTtlMs > ttlMs)
-                ttlMs = Math.min(3_600_000, entry.observedHitTtlMs);
-        }
+        const ttlMs = resolveCacheTtl(opts, entry);
         const idleGapMs = prevAt !== undefined ? Math.max(0, now - prevAt) : undefined;
         const observedRead = kind === 'context' ? this.observedCacheReads.get(sid) : undefined;
         if (kind === 'context' && observedRead !== undefined)
             this.observedCacheReads.delete(sid);
         const forceFlush = kind === 'context' && this.flushRequests.delete(sid);
-        const idleCold = kind === 'context' && ttlMs > 0 && idleGapMs !== undefined && idleGapMs >= ttlMs;
-        const missCold = kind === 'context' && observedRead === 0 && prevAt !== undefined;
-        const coldCache = idleCold || missCold || forceFlush;
-        const warmCache = kind === 'context' && !coldCache && !changed && observedRead !== undefined && observedRead > 0;
+        const { coldCache, warmCache } = classifyCacheState(kind, changed, ttlMs, idleGapMs, observedRead, prevAt, forceFlush);
         const prevStartBand = entry?.startBandAdmitted;
         const prevSizeMark = entry?.sizeMark;
-        const curTier = kind === 'context' && typeof pressure?.ratio === 'number' && Number.isFinite(pressure.ratio)
-            ? (pressure.ratio >= opts.pressureCriticalRatio ? 2 : pressure.ratio >= opts.pressureForceRatio ? 1 : 0)
-            : 0;
         const prevTier = entry?.adaptiveTier ?? 0;
-        const adaptiveTier = curTier > prevTier ? curTier : prevTier;
+        const adaptiveTier = nextAdaptiveTier(kind, pressure, opts, prevTier);
         if (!entry) {
-            const hydrated = new Set();
-            if (kind === 'context' && typeof this.#persistence?.load === 'function') {
-                try {
-                    for (const id of this.#persistence.load(sid)) {
-                        if (typeof id === 'string' && id)
-                            hydrated.add(id);
-                        if (hydrated.size >= MAX_PLANNED)
-                            break;
-                    }
-                }
-                catch { /* best-effort hydration */ }
-            }
+            const hydrated = loadHydratedDrops(kind, this.#persistence, sid);
             entry = { identity, plannedDrops: hydrated, hydratedDrops: hydrated.size > 0 ? new Set(hydrated) : undefined, startBandAdmitted: inStartBand, adaptiveTier, lastRequestAt: now, lastCacheRead: observedRead, lastIdleGapMs: undefined, lastBustTurn: true };
         }
         else if (changed) {
@@ -226,26 +264,7 @@ export class ContextCache {
         this.sessions.set(key, entry);
         while (this.sessions.size > 128)
             this.sessions.delete(this.sessions.keys().next().value);
-        // Compaction is already a natural model request, whose history is about
-        // to be checkpointed. Cold cache (idle >= TTL, observed cache miss, or explicit
-        // flush) has zero deferral. Force pressure is a deliberate bounded cache bust.
-        // Crossing pressureStartRatio (65%) from below also admits once.
-        let allowNewDrops = kind === 'compaction' || changed || coldCache || crossedStartBand ||
-            (typeof pressure?.ratio === 'number' && pressure.ratio >= opts.pressureForceRatio);
-        // Absolute tool-output budget: scales with known model window and counts only live
-        // (still-unpruned) tool chars so already-committed drops do not trigger recurring busts.
-        const budget = effectiveToolCharBudget(opts, pressure);
-        const rawChars = toolChars(event);
-        const chars = Math.max(0, rawChars - (entry.lastRemovedChars ?? 0));
-        // Shrinkage (pruned history, compaction) lowers the baseline so later growth
-        // of a quarter budget can re-admit instead of waiting to exceed the old peak.
-        if (entry.sizeMark !== undefined && chars < entry.sizeMark)
-            entry.sizeMark = chars > budget * 1.25 ? chars : undefined;
-        if (!allowNewDrops && chars > budget * 1.25 &&
-            (entry.sizeMark === undefined || chars >= entry.sizeMark + budget * 0.25))
-            allowNewDrops = true;
-        if (allowNewDrops && chars > budget * 1.25)
-            entry.sizeMark = chars;
+        const allowNewDrops = admitNewDrops(kind, changed, coldCache, crossedStartBand, pressure, opts, event, entry);
         const persistence = this.#persistence;
         const plannedPreview = (entry.plannedPreview ??= new Map());
         const plannedSpanSummaries = (entry.plannedSpanSummaries ??= new Map());

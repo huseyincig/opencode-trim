@@ -3,7 +3,7 @@
 export const STORAGE_KEY = "opencode-trim.tui"
 export const FRESH_RUNNING_MS = 15_000
 export const FRESH_IDLE_MS = 300_000
-export const TRIM_VERSION = "0.14.6"
+export const TRIM_VERSION = "0.14.7"
 
 export type TrimViewMode = "collapsed" | "default" | "expanded"
 export type HealthState = "healthy" | "caution" | "critical" | "idle"
@@ -173,6 +173,10 @@ export function normalizeSnapshot(raw: any): any {
             queueDropped: n(m.tame.queueDropped) ?? 0,
             gaps: n(m.tame.gaps) ?? 0,
             logicalBytes: n(m.tame.logicalBytes) ?? 0,
+            ...(typeof m.tame.gapUnknown === "boolean" ? { gapUnknown: m.tame.gapUnknown } : {}),
+            ...(typeof m.tame.budgetBlocked === "boolean" ? { budgetBlocked: m.tame.budgetBlocked } : {}),
+            ...(typeof m.tame.promptHookRegistered === "boolean" ? { promptHookRegistered: m.tame.promptHookRegistered } : {}),
+            ...(typeof m.tame.streamConnected === "boolean" ? { streamConnected: m.tame.streamConnected } : {}),
           }
         : null,
     },

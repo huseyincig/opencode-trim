@@ -34,7 +34,7 @@ function withTimeout(promise, ms = RPC_TIMEOUT_MS) {
 }
 const COLLAPSED_BAR_WIDTH = 14;
 const EXPANDED_BAR_WIDTH = 38;
-const REFRESH_EVENTS = ["session.compaction.started", "session.compaction.ended", "session.compaction.failed", "session.step.ended", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"];
+const REFRESH_EVENTS = ["session.compaction.started", "session.compaction.ended", "session.compaction.failed", "session.step.ended", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.moved", "session.revert.committed"];
 const RELOAD_EVENTS = ["plugin.updated", "model.updated", "provider.updated"];
 function messageListKey(list) {
   if (!Array.isArray(list)) return "none";
@@ -215,6 +215,336 @@ export default Plugin.define({
     const warnColor = () => theme?.status?.warning?.base ?? "#facc15";
     const errColor = () => theme?.status?.error?.base ?? "#f87171";
     const tone = name => name === "error" ? theme?.status?.error?.base ?? theme?.text?.feedback?.error?.base ?? errColor() : name === "warning" ? theme?.status?.warning?.base ?? theme?.text?.feedback?.warning?.base ?? warnColor() : name === "success" ? theme?.status?.success?.base ?? okColor() : name === "muted" ? muted() : name === "accent" ? theme?.text?.accent?.base ?? theme?.text?.accent ?? okColor() : base();
+    function SidebarCollapsedRow(p) {
+      return (() => {
+        var _el$0 = _$createElement("box"),
+          _el$1 = _$createElement("box"),
+          _el$10 = _$createElement("text"),
+          _el$12 = _$createElement("box"),
+          _el$13 = _$createElement("text"),
+          _el$15 = _$createElement("box"),
+          _el$16 = _$createElement("box"),
+          _el$17 = _$createElement("text"),
+          _el$18 = _$createElement("b");
+        _$insertNode(_el$0, _el$1);
+        _$insertNode(_el$0, _el$15);
+        _$insertNode(_el$0, _el$16);
+        _$setProp(_el$0, "width", "100%");
+        _$setProp(_el$0, "flexDirection", "row");
+        _$setProp(_el$0, "justifyContent", "space-between");
+        _$setProp(_el$0, "alignItems", "center");
+        _$setProp(_el$0, "flexShrink", 0);
+        _$setProp(_el$0, "onMouseUp", toggle);
+        _$insertNode(_el$1, _el$10);
+        _$insertNode(_el$1, _el$12);
+        _$setProp(_el$1, "flexDirection", "row");
+        _$setProp(_el$1, "alignItems", "center");
+        _$setProp(_el$1, "flexShrink", 0);
+        _$insertNode(_el$10, _$createTextNode(`▶ `));
+        _$setProp(_el$10, "wrapMode", "none");
+        _$insertNode(_el$12, _el$13);
+        _$setProp(_el$12, "paddingLeft", 1);
+        _$setProp(_el$12, "paddingRight", 1);
+        _$insertNode(_el$13, _$createTextNode(`trim`));
+        _$setProp(_el$13, "wrapMode", "none");
+        _$setProp(_el$15, "flexGrow", 1);
+        _$setProp(_el$15, "flexDirection", "row");
+        _$setProp(_el$15, "justifyContent", "center");
+        _$setProp(_el$15, "alignItems", "center");
+        _$setProp(_el$15, "marginLeft", 1);
+        _$setProp(_el$15, "marginRight", 1);
+        _$insert(_el$15, _$createComponent(SegmentedBar, {
+          get segments() {
+            return p.segments();
+          },
+          get sysColor() {
+            return sysColor();
+          },
+          get chatColor() {
+            return chatColor();
+          },
+          get toolsColor() {
+            return okColor();
+          },
+          get emptyColor() {
+            return faint();
+          }
+        }));
+        _$insertNode(_el$16, _el$17);
+        _$setProp(_el$16, "flexDirection", "row");
+        _$setProp(_el$16, "alignItems", "center");
+        _$setProp(_el$16, "flexShrink", 0);
+        _$insertNode(_el$17, _el$18);
+        _$setProp(_el$17, "wrapMode", "none");
+        _$insert(_el$18, () => p.model().context.percentText);
+        _$insert(_el$16, _$createComponent(Show, {
+          get when() {
+            return p.header().marker;
+          },
+          get children() {
+            var _el$19 = _$createElement("text");
+            _$setProp(_el$19, "wrapMode", "none");
+            _$insert(_el$19, () => " " + p.header().marker);
+            _$effect(_$p => _$setProp(_el$19, "fg", tone("warning"), _$p));
+            return _el$19;
+          }
+        }), null);
+        _$effect(_p$ => {
+          var _v$3 = muted(),
+            _v$4 = badgeColor(),
+            _v$5 = bgColor(),
+            _v$6 = tone(p.model().health.tone);
+          _v$3 !== _p$.e && (_p$.e = _$setProp(_el$10, "fg", _v$3, _p$.e));
+          _v$4 !== _p$.t && (_p$.t = _$setProp(_el$12, "backgroundColor", _v$4, _p$.t));
+          _v$5 !== _p$.a && (_p$.a = _$setProp(_el$13, "fg", _v$5, _p$.a));
+          _v$6 !== _p$.o && (_p$.o = _$setProp(_el$17, "fg", _v$6, _p$.o));
+          return _p$;
+        }, {
+          e: undefined,
+          t: undefined,
+          a: undefined,
+          o: undefined
+        });
+        return _el$0;
+      })();
+    }
+    function SidebarExpandedView(p) {
+      return [(() => {
+        var _el$20 = _$createElement("box"),
+          _el$21 = _$createElement("text"),
+          _el$23 = _$createElement("box"),
+          _el$24 = _$createElement("text"),
+          _el$26 = _$createElement("text"),
+          _el$27 = _$createElement("text");
+        _$insertNode(_el$20, _el$21);
+        _$insertNode(_el$20, _el$23);
+        _$insertNode(_el$20, _el$26);
+        _$insertNode(_el$20, _el$27);
+        _$setProp(_el$20, "width", "100%");
+        _$setProp(_el$20, "flexDirection", "row");
+        _$setProp(_el$20, "alignItems", "center");
+        _$setProp(_el$20, "flexShrink", 0);
+        _$setProp(_el$20, "onMouseUp", toggle);
+        _$insertNode(_el$21, _$createTextNode(`▼ `));
+        _$setProp(_el$21, "wrapMode", "none");
+        _$insertNode(_el$23, _el$24);
+        _$setProp(_el$23, "paddingLeft", 1);
+        _$setProp(_el$23, "paddingRight", 1);
+        _$insertNode(_el$24, _$createTextNode(`trim`));
+        _$setProp(_el$24, "wrapMode", "none");
+        _$setProp(_el$26, "wrapMode", "none");
+        _$insert(_el$26, " v" + TRIM_VERSION);
+        _$setProp(_el$27, "flexShrink", 1);
+        _$setProp(_el$27, "wrapMode", "none");
+        _$insert(_el$27, () => " · ● " + p.model().health.label);
+        _$insert(_el$20, _$createComponent(Show, {
+          get when() {
+            return p.header().marker;
+          },
+          get children() {
+            var _el$28 = _$createElement("text");
+            _$setProp(_el$28, "flexShrink", 0);
+            _$setProp(_el$28, "wrapMode", "none");
+            _$insert(_el$28, () => " " + p.header().marker);
+            _$effect(_$p => _$setProp(_el$28, "fg", tone("warning"), _$p));
+            return _el$28;
+          }
+        }), null);
+        _$effect(_p$ => {
+          var _v$7 = muted(),
+            _v$8 = badgeColor(),
+            _v$9 = bgColor(),
+            _v$0 = muted(),
+            _v$1 = tone(p.model().health.tone);
+          _v$7 !== _p$.e && (_p$.e = _$setProp(_el$21, "fg", _v$7, _p$.e));
+          _v$8 !== _p$.t && (_p$.t = _$setProp(_el$23, "backgroundColor", _v$8, _p$.t));
+          _v$9 !== _p$.a && (_p$.a = _$setProp(_el$24, "fg", _v$9, _p$.a));
+          _v$0 !== _p$.o && (_p$.o = _$setProp(_el$26, "fg", _v$0, _p$.o));
+          _v$1 !== _p$.i && (_p$.i = _$setProp(_el$27, "fg", _v$1, _p$.i));
+          return _p$;
+        }, {
+          e: undefined,
+          t: undefined,
+          a: undefined,
+          o: undefined,
+          i: undefined
+        });
+        return _el$20;
+      })(), (() => {
+        var _el$29 = _$createElement("box"),
+          _el$30 = _$createElement("box"),
+          _el$31 = _$createElement("box"),
+          _el$32 = _$createElement("box"),
+          _el$33 = _$createElement("text"),
+          _el$35 = _$createElement("text"),
+          _el$36 = _$createElement("b"),
+          _el$37 = _$createElement("box"),
+          _el$38 = _$createElement("text"),
+          _el$40 = _$createElement("text"),
+          _el$41 = _$createElement("b"),
+          _el$42 = _$createElement("box"),
+          _el$43 = _$createElement("text"),
+          _el$45 = _$createElement("text"),
+          _el$46 = _$createElement("b");
+        _$insertNode(_el$29, _el$30);
+        _$insertNode(_el$29, _el$31);
+        _$setProp(_el$29, "width", "100%");
+        _$setProp(_el$29, "flexDirection", "column");
+        _$setProp(_el$29, "paddingLeft", 0);
+        _$setProp(_el$29, "paddingRight", 0);
+        _$setProp(_el$29, "gap", 0);
+        _$setProp(_el$30, "width", "100%");
+        _$setProp(_el$30, "flexDirection", "row");
+        _$setProp(_el$30, "justifyContent", "flex-start");
+        _$setProp(_el$30, "alignItems", "center");
+        _$setProp(_el$30, "flexShrink", 0);
+        _$setProp(_el$30, "overflow", "hidden");
+        _$setProp(_el$30, "marginTop", 1);
+        _$insert(_el$30, _$createComponent(SegmentedBar, {
+          get segments() {
+            return p.segments();
+          },
+          get sysColor() {
+            return sysColor();
+          },
+          get chatColor() {
+            return chatColor();
+          },
+          get toolsColor() {
+            return okColor();
+          },
+          get emptyColor() {
+            return faint();
+          }
+        }));
+        _$insertNode(_el$31, _el$32);
+        _$insertNode(_el$31, _el$37);
+        _$insertNode(_el$31, _el$42);
+        _$setProp(_el$31, "width", "100%");
+        _$setProp(_el$31, "flexDirection", "row");
+        _$setProp(_el$31, "justifyContent", "space-between");
+        _$setProp(_el$31, "alignItems", "center");
+        _$setProp(_el$31, "flexShrink", 0);
+        _$insertNode(_el$32, _el$33);
+        _$insertNode(_el$32, _el$35);
+        _$setProp(_el$32, "flexDirection", "row");
+        _$setProp(_el$32, "alignItems", "center");
+        _$setProp(_el$32, "flexShrink", 0);
+        _$insertNode(_el$33, _$createTextNode(`sys `));
+        _$setProp(_el$33, "wrapMode", "none");
+        _$insertNode(_el$35, _el$36);
+        _$setProp(_el$35, "wrapMode", "none");
+        _$insert(_el$36, () => p.model().composition.sysText);
+        _$insertNode(_el$37, _el$38);
+        _$insertNode(_el$37, _el$40);
+        _$setProp(_el$37, "flexDirection", "row");
+        _$setProp(_el$37, "alignItems", "center");
+        _$setProp(_el$37, "flexShrink", 0);
+        _$insertNode(_el$38, _$createTextNode(`chat `));
+        _$setProp(_el$38, "wrapMode", "none");
+        _$insertNode(_el$40, _el$41);
+        _$setProp(_el$40, "wrapMode", "none");
+        _$insert(_el$41, () => p.model().composition.chatText);
+        _$insertNode(_el$42, _el$43);
+        _$insertNode(_el$42, _el$45);
+        _$setProp(_el$42, "flexDirection", "row");
+        _$setProp(_el$42, "alignItems", "center");
+        _$setProp(_el$42, "flexShrink", 0);
+        _$insertNode(_el$43, _$createTextNode(`tools `));
+        _$setProp(_el$43, "wrapMode", "none");
+        _$insertNode(_el$45, _el$46);
+        _$setProp(_el$45, "wrapMode", "none");
+        _$insert(_el$46, () => p.model().composition.toolsText);
+        _$insert(_el$29, _$createComponent(Show, {
+          get when() {
+            return viewMode() === "default";
+          },
+          get children() {
+            return _$createComponent(For, {
+              get each() {
+                return p.model().normalRows;
+              },
+              children: row => _$createComponent(StatRow, {
+                get label() {
+                  return row.label;
+                },
+                get value() {
+                  return row.parts.join(" · ");
+                },
+                get labelColor() {
+                  return muted();
+                },
+                get valueColor() {
+                  return tone(row.tone);
+                }
+              })
+            });
+          }
+        }), null);
+        _$insert(_el$29, _$createComponent(Show, {
+          get when() {
+            return viewMode() === "expanded";
+          },
+          get children() {
+            return _$createComponent(For, {
+              get each() {
+                return p.model().detailRows;
+              },
+              children: row => _$createComponent(StatRow, {
+                get label() {
+                  return row.label;
+                },
+                get value() {
+                  return row.parts.join(" · ");
+                },
+                get labelColor() {
+                  return muted();
+                },
+                get valueColor() {
+                  return tone(row.tone);
+                }
+              })
+            });
+          }
+        }), null);
+        _$insert(_el$29, _$createComponent(Show, {
+          get when() {
+            return p.stale();
+          },
+          get children() {
+            var _el$47 = _$createElement("text");
+            _$setProp(_el$47, "flexShrink", 1);
+            _$setProp(_el$47, "wrapMode", "none");
+            _$insert(_el$47, () => p.failed() ? "stats unavailable" : "stats stale");
+            _$effect(_$p => _$setProp(_el$47, "fg", theme?.text?.faint ?? muted(), _$p));
+            return _el$47;
+          }
+        }), null);
+        _$effect(_p$ => {
+          var _v$10 = sysColor(),
+            _v$11 = base(),
+            _v$12 = chatColor(),
+            _v$13 = base(),
+            _v$14 = okColor(),
+            _v$15 = base();
+          _v$10 !== _p$.e && (_p$.e = _$setProp(_el$33, "fg", _v$10, _p$.e));
+          _v$11 !== _p$.t && (_p$.t = _$setProp(_el$35, "fg", _v$11, _p$.t));
+          _v$12 !== _p$.a && (_p$.a = _$setProp(_el$38, "fg", _v$12, _p$.a));
+          _v$13 !== _p$.o && (_p$.o = _$setProp(_el$40, "fg", _v$13, _p$.o));
+          _v$14 !== _p$.i && (_p$.i = _$setProp(_el$43, "fg", _v$14, _p$.i));
+          _v$15 !== _p$.n && (_p$.n = _$setProp(_el$45, "fg", _v$15, _p$.n));
+          return _p$;
+        }, {
+          e: undefined,
+          t: undefined,
+          a: undefined,
+          o: undefined,
+          i: undefined,
+          n: undefined
+        });
+        return _el$29;
+      })()];
+    }
     function TrimSidebar(props) {
       // Hidden until the first successful stats RPC snapshot (the server's tui.enabled is the opt-in).
       // Kept across session switches so the sidebar never unmounts/flickers when changing sessions.
@@ -229,9 +559,7 @@ export default Plugin.define({
       const [msgBreakdown, setMsgBreakdown] = createSignal(null);
       const [now, setNow] = createSignal(Date.now());
       const running = () => !!props.sessionID && context.data?.session?.status?.(props.sessionID) === "running";
-      createEffect(on(() => props.sessionID, sessionID => {
-        activeSessionID = sessionID;
-        sessionGen += 1;
+      const resetSessionState = () => {
         latestState = {
           snapshot: null,
           nativeTokens: null,
@@ -249,6 +577,11 @@ export default Plugin.define({
         setHistory(null);
         setCompDetails(null);
         setMsgBreakdown(null);
+      };
+      createEffect(on(() => props.sessionID, sessionID => {
+        activeSessionID = sessionID;
+        sessionGen += 1;
+        resetSessionState();
         if (!sessionID) return;
         let seq = 0;
         let disposed = false;
@@ -290,6 +623,37 @@ export default Plugin.define({
             createdAt
           };
         };
+        const applySnapshot = (next, mine) => {
+          if (disposed || mine !== seq) return false;
+          const validSnap = next && typeof next.sessionID === "string" && next.sessionID !== sessionID ? null : next;
+          setSnapshot(validSnap ?? null);
+          latestState.snapshot = validSnap ?? null;
+          setFailed(validSnap == null);
+          if (validSnap != null) {
+            setVisible(true);
+            hiddenRetries = 0;
+            hiddenStopped = false;
+          } else if (!visible()) {
+            hiddenRetries += 1;
+            if (hiddenRetries >= MAX_HIDDEN_RETRIES) hiddenStopped = true;
+            return false;
+          }
+          lastNowTick = Date.now();
+          setNow(lastNowTick);
+          return true;
+        };
+        const reportSnapshotFailure = (err, mine) => {
+          if (disposed || mine !== seq) return false;
+          setFailed(true);
+          lastNowTick = Date.now();
+          setNow(lastNowTick);
+          if (!visible()) {
+            hiddenRetries += 1;
+            if (isRpcUnavailable(err) || hiddenRetries >= MAX_HIDDEN_RETRIES) hiddenStopped = true;
+            return false;
+          }
+          return true;
+        };
         const fetchNow = async () => {
           if (disposed) return;
           if (inFlight) {
@@ -301,112 +665,20 @@ export default Plugin.define({
             const mine = ++seq;
             // Probe RPC first: when server tui.enabled is false, avoid unnecessary message/model sync calls.
             let next;
+            let proceed = false;
             try {
               next = await withTimeout(Promise.resolve(rpc.snapshot({
                 sessionID
               }, context.location ? {
                 location: context.location
               } : undefined)));
-              if (disposed || mine !== seq) return;
-              if (next && typeof next.sessionID === "string" && next.sessionID !== sessionID) {
-                next = null;
-              }
-              setSnapshot(next ?? null);
-              latestState.snapshot = next ?? null;
-              setFailed(next == null);
-              if (next != null) {
-                setVisible(true);
-                hiddenRetries = 0;
-                hiddenStopped = false;
-              } else if (!visible()) {
-                hiddenRetries += 1;
-                if (hiddenRetries >= MAX_HIDDEN_RETRIES) hiddenStopped = true;
-                return;
-              }
-              lastNowTick = Date.now();
-              setNow(lastNowTick);
+              proceed = applySnapshot(next, mine);
             } catch (err) {
-              if (disposed || mine !== seq) return;
-              setFailed(true);
-              lastNowTick = Date.now();
-              setNow(lastNowTick);
-              if (!visible()) {
-                hiddenRetries += 1;
-                if (isRpcUnavailable(err) || hiddenRetries >= MAX_HIDDEN_RETRIES) hiddenStopped = true;
-                return;
-              }
+              proceed = reportSnapshotFailure(err, mine);
             }
-            if (!visible()) return;
-            const hasServerBreakdown = Boolean(next?.context?.breakdown);
-            try {
-              const messages = context.data?.session?.message;
-              if (messages && typeof messages.list === "function") {
-                let list = await withTimeout(Promise.resolve(messages.list(sessionID)));
-                let msgKey = messageListKey(list);
-                const unchanged = msgKey === lastMsgKey && (hasServerBreakdown || !lastHadServerBreakdown);
-                if (!unchanged) {
-                  let tokens = nativeContextTokens(list);
-                  if (tokens === null && !messagesSynced && typeof messages.sync === "function") {
-                    // The TUI message cache is empty until synced; sync at most once per session mount.
-                    messagesSynced = true;
-                    try {
-                      await withTimeout(Promise.resolve(messages.sync(sessionID)));
-                    } catch {}
-                    list = await withTimeout(Promise.resolve(messages.list(sessionID)));
-                    msgKey = messageListKey(list);
-                    tokens = nativeContextTokens(list);
-                  }
-                  if (!disposed && mine === seq) {
-                    const hist = compactionHistory(list);
-                    const details = compactionBreakdown(list);
-                    const breakdown = hasServerBreakdown ? null : messageBreakdown(list);
-                    lastMsgKey = msgKey;
-                    lastHadServerBreakdown = hasServerBreakdown;
-                    setNativeTokens(tokens);
-                    setHistory(hist);
-                    setCompDetails(details);
-                    setMsgBreakdown(breakdown);
-                    latestState.nativeTokens = tokens;
-                    latestState.history = hist;
-                    latestState.compDetails = details;
-                    latestState.msgBreakdown = breakdown;
-                  }
-                } else if (hasServerBreakdown && !lastHadServerBreakdown && !disposed && mine === seq) {
-                  lastHadServerBreakdown = true;
-                  setMsgBreakdown(null);
-                  latestState.msgBreakdown = null;
-                }
-              }
-            } catch {
-              if (!disposed && mine === seq) {
-                lastMsgKey = "";
-                lastHadServerBreakdown = false;
-                setNativeTokens(null);
-                setHistory(null);
-                setCompDetails(null);
-                setMsgBreakdown(null);
-                latestState.nativeTokens = null;
-                latestState.history = null;
-                latestState.compDetails = null;
-                latestState.msgBreakdown = null;
-              }
-            }
-            try {
-              const meta = await withTimeout(resolveSessionMeta(sessionID));
-              if (!disposed && mine === seq) {
-                setNativeLimit(meta.limit);
-                setSessionCreatedAt(meta.createdAt);
-                latestState.nativeLimit = meta.limit;
-                latestState.sessionCreatedAt = meta.createdAt;
-              }
-            } catch {
-              if (!disposed && mine === seq) {
-                setNativeLimit(null);
-                setSessionCreatedAt(null);
-                latestState.nativeLimit = null;
-                latestState.sessionCreatedAt = null;
-              }
-            }
+            if (!proceed || !visible()) return;
+            await syncMessages(mine, sessionID, Boolean(next?.context?.breakdown));
+            await syncSessionMeta(mine, sessionID);
           } finally {
             inFlight = false;
             if (rerunPending && !disposed) {
@@ -415,6 +687,78 @@ export default Plugin.define({
             }
           }
         };
+        async function syncMessages(mine, sessionID, hasServerBreakdown) {
+          try {
+            const messages = context.data?.session?.message;
+            if (!messages || typeof messages.list !== "function") return;
+            let list = await withTimeout(Promise.resolve(messages.list(sessionID)));
+            let msgKey = messageListKey(list);
+            const unchanged = msgKey === lastMsgKey && (hasServerBreakdown || !lastHadServerBreakdown);
+            if (!unchanged) {
+              let tokens = nativeContextTokens(list);
+              if (tokens === null && !messagesSynced && typeof messages.sync === "function") {
+                // The TUI message cache is empty until synced; sync at most once per session mount.
+                messagesSynced = true;
+                try {
+                  await withTimeout(Promise.resolve(messages.sync(sessionID)));
+                } catch {}
+                list = await withTimeout(Promise.resolve(messages.list(sessionID)));
+                msgKey = messageListKey(list);
+                tokens = nativeContextTokens(list);
+              }
+              if (!disposed && mine === seq) {
+                const hist = compactionHistory(list);
+                const details = compactionBreakdown(list);
+                const breakdown = hasServerBreakdown ? null : messageBreakdown(list);
+                lastMsgKey = msgKey;
+                lastHadServerBreakdown = hasServerBreakdown;
+                setNativeTokens(tokens);
+                setHistory(hist);
+                setCompDetails(details);
+                setMsgBreakdown(breakdown);
+                latestState.nativeTokens = tokens;
+                latestState.history = hist;
+                latestState.compDetails = details;
+                latestState.msgBreakdown = breakdown;
+              }
+            } else if (hasServerBreakdown && !lastHadServerBreakdown && !disposed && mine === seq) {
+              lastHadServerBreakdown = true;
+              setMsgBreakdown(null);
+              latestState.msgBreakdown = null;
+            }
+          } catch {
+            if (!disposed && mine === seq) {
+              lastMsgKey = "";
+              lastHadServerBreakdown = false;
+              setNativeTokens(null);
+              setHistory(null);
+              setCompDetails(null);
+              setMsgBreakdown(null);
+              latestState.nativeTokens = null;
+              latestState.history = null;
+              latestState.compDetails = null;
+              latestState.msgBreakdown = null;
+            }
+          }
+        }
+        async function syncSessionMeta(mine, sessionID) {
+          try {
+            const meta = await withTimeout(resolveSessionMeta(sessionID));
+            if (!disposed && mine === seq) {
+              setNativeLimit(meta.limit);
+              setSessionCreatedAt(meta.createdAt);
+              latestState.nativeLimit = meta.limit;
+              latestState.sessionCreatedAt = meta.createdAt;
+            }
+          } catch {
+            if (!disposed && mine === seq) {
+              setNativeLimit(null);
+              setSessionCreatedAt(null);
+              latestState.nativeLimit = null;
+              latestState.sessionCreatedAt = null;
+            }
+          }
+        }
         const schedule = () => {
           if (disposed) return;
           if (timer) clearTimeout(timer);
@@ -506,347 +850,33 @@ export default Plugin.define({
           return visible();
         },
         get children() {
-          var _el$0 = _$createElement("box");
-          _$setProp(_el$0, "flexDirection", "column");
-          _$setProp(_el$0, "flexShrink", 0);
-          _$setProp(_el$0, "width", "100%");
-          _$setProp(_el$0, "gap", 0);
-          _$insert(_el$0, _$createComponent(Show, {
+          var _el$48 = _$createElement("box");
+          _$setProp(_el$48, "flexDirection", "column");
+          _$setProp(_el$48, "flexShrink", 0);
+          _$setProp(_el$48, "width", "100%");
+          _$setProp(_el$48, "gap", 0);
+          _$insert(_el$48, _$createComponent(Show, {
             get when() {
               return viewMode() !== "collapsed";
             },
             get fallback() {
-              return (() => {
-                var _el$37 = _$createElement("box"),
-                  _el$38 = _$createElement("box"),
-                  _el$39 = _$createElement("text"),
-                  _el$41 = _$createElement("box"),
-                  _el$42 = _$createElement("text"),
-                  _el$44 = _$createElement("box"),
-                  _el$45 = _$createElement("box"),
-                  _el$46 = _$createElement("text"),
-                  _el$47 = _$createElement("b");
-                _$insertNode(_el$37, _el$38);
-                _$insertNode(_el$37, _el$44);
-                _$insertNode(_el$37, _el$45);
-                _$setProp(_el$37, "width", "100%");
-                _$setProp(_el$37, "flexDirection", "row");
-                _$setProp(_el$37, "justifyContent", "space-between");
-                _$setProp(_el$37, "alignItems", "center");
-                _$setProp(_el$37, "flexShrink", 0);
-                _$setProp(_el$37, "onMouseUp", toggle);
-                _$insertNode(_el$38, _el$39);
-                _$insertNode(_el$38, _el$41);
-                _$setProp(_el$38, "flexDirection", "row");
-                _$setProp(_el$38, "alignItems", "center");
-                _$setProp(_el$38, "flexShrink", 0);
-                _$insertNode(_el$39, _$createTextNode(`▶ `));
-                _$setProp(_el$39, "wrapMode", "none");
-                _$insertNode(_el$41, _el$42);
-                _$setProp(_el$41, "paddingLeft", 1);
-                _$setProp(_el$41, "paddingRight", 1);
-                _$insertNode(_el$42, _$createTextNode(`trim`));
-                _$setProp(_el$42, "wrapMode", "none");
-                _$setProp(_el$44, "flexGrow", 1);
-                _$setProp(_el$44, "flexDirection", "row");
-                _$setProp(_el$44, "justifyContent", "center");
-                _$setProp(_el$44, "alignItems", "center");
-                _$setProp(_el$44, "marginLeft", 1);
-                _$setProp(_el$44, "marginRight", 1);
-                _$insert(_el$44, _$createComponent(SegmentedBar, {
-                  get segments() {
-                    return collapsedSegments();
-                  },
-                  get sysColor() {
-                    return sysColor();
-                  },
-                  get chatColor() {
-                    return chatColor();
-                  },
-                  get toolsColor() {
-                    return okColor();
-                  },
-                  get emptyColor() {
-                    return faint();
-                  }
-                }));
-                _$insertNode(_el$45, _el$46);
-                _$setProp(_el$45, "flexDirection", "row");
-                _$setProp(_el$45, "alignItems", "center");
-                _$setProp(_el$45, "flexShrink", 0);
-                _$insertNode(_el$46, _el$47);
-                _$setProp(_el$46, "wrapMode", "none");
-                _$insert(_el$47, () => model().context.percentText);
-                _$insert(_el$45, _$createComponent(Show, {
-                  get when() {
-                    return header().marker;
-                  },
-                  get children() {
-                    var _el$48 = _$createElement("text");
-                    _$setProp(_el$48, "wrapMode", "none");
-                    _$insert(_el$48, () => " " + header().marker);
-                    _$effect(_$p => _$setProp(_el$48, "fg", tone("warning"), _$p));
-                    return _el$48;
-                  }
-                }), null);
-                _$effect(_p$ => {
-                  var _v$12 = muted(),
-                    _v$13 = badgeColor(),
-                    _v$14 = bgColor(),
-                    _v$15 = tone(model().health.tone);
-                  _v$12 !== _p$.e && (_p$.e = _$setProp(_el$39, "fg", _v$12, _p$.e));
-                  _v$13 !== _p$.t && (_p$.t = _$setProp(_el$41, "backgroundColor", _v$13, _p$.t));
-                  _v$14 !== _p$.a && (_p$.a = _$setProp(_el$42, "fg", _v$14, _p$.a));
-                  _v$15 !== _p$.o && (_p$.o = _$setProp(_el$46, "fg", _v$15, _p$.o));
-                  return _p$;
-                }, {
-                  e: undefined,
-                  t: undefined,
-                  a: undefined,
-                  o: undefined
-                });
-                return _el$37;
-              })();
+              return _$createComponent(SidebarCollapsedRow, {
+                model: model,
+                header: header,
+                segments: collapsedSegments
+              });
             },
             get children() {
-              return [(() => {
-                var _el$1 = _$createElement("box"),
-                  _el$10 = _$createElement("text"),
-                  _el$12 = _$createElement("box"),
-                  _el$13 = _$createElement("text"),
-                  _el$15 = _$createElement("text"),
-                  _el$16 = _$createElement("text");
-                _$insertNode(_el$1, _el$10);
-                _$insertNode(_el$1, _el$12);
-                _$insertNode(_el$1, _el$15);
-                _$insertNode(_el$1, _el$16);
-                _$setProp(_el$1, "width", "100%");
-                _$setProp(_el$1, "flexDirection", "row");
-                _$setProp(_el$1, "alignItems", "center");
-                _$setProp(_el$1, "flexShrink", 0);
-                _$setProp(_el$1, "onMouseUp", toggle);
-                _$insertNode(_el$10, _$createTextNode(`▼ `));
-                _$setProp(_el$10, "wrapMode", "none");
-                _$insertNode(_el$12, _el$13);
-                _$setProp(_el$12, "paddingLeft", 1);
-                _$setProp(_el$12, "paddingRight", 1);
-                _$insertNode(_el$13, _$createTextNode(`trim`));
-                _$setProp(_el$13, "wrapMode", "none");
-                _$setProp(_el$15, "wrapMode", "none");
-                _$insert(_el$15, " v" + TRIM_VERSION);
-                _$setProp(_el$16, "flexShrink", 1);
-                _$setProp(_el$16, "wrapMode", "none");
-                _$insert(_el$16, () => " · ● " + model().health.label);
-                _$insert(_el$1, _$createComponent(Show, {
-                  get when() {
-                    return header().marker;
-                  },
-                  get children() {
-                    var _el$17 = _$createElement("text");
-                    _$setProp(_el$17, "flexShrink", 0);
-                    _$setProp(_el$17, "wrapMode", "none");
-                    _$insert(_el$17, () => " " + header().marker);
-                    _$effect(_$p => _$setProp(_el$17, "fg", tone("warning"), _$p));
-                    return _el$17;
-                  }
-                }), null);
-                _$effect(_p$ => {
-                  var _v$3 = muted(),
-                    _v$4 = badgeColor(),
-                    _v$5 = bgColor(),
-                    _v$6 = muted(),
-                    _v$7 = tone(model().health.tone);
-                  _v$3 !== _p$.e && (_p$.e = _$setProp(_el$10, "fg", _v$3, _p$.e));
-                  _v$4 !== _p$.t && (_p$.t = _$setProp(_el$12, "backgroundColor", _v$4, _p$.t));
-                  _v$5 !== _p$.a && (_p$.a = _$setProp(_el$13, "fg", _v$5, _p$.a));
-                  _v$6 !== _p$.o && (_p$.o = _$setProp(_el$15, "fg", _v$6, _p$.o));
-                  _v$7 !== _p$.i && (_p$.i = _$setProp(_el$16, "fg", _v$7, _p$.i));
-                  return _p$;
-                }, {
-                  e: undefined,
-                  t: undefined,
-                  a: undefined,
-                  o: undefined,
-                  i: undefined
-                });
-                return _el$1;
-              })(), (() => {
-                var _el$18 = _$createElement("box"),
-                  _el$19 = _$createElement("box"),
-                  _el$20 = _$createElement("box"),
-                  _el$21 = _$createElement("box"),
-                  _el$22 = _$createElement("text"),
-                  _el$24 = _$createElement("text"),
-                  _el$25 = _$createElement("b"),
-                  _el$26 = _$createElement("box"),
-                  _el$27 = _$createElement("text"),
-                  _el$29 = _$createElement("text"),
-                  _el$30 = _$createElement("b"),
-                  _el$31 = _$createElement("box"),
-                  _el$32 = _$createElement("text"),
-                  _el$34 = _$createElement("text"),
-                  _el$35 = _$createElement("b");
-                _$insertNode(_el$18, _el$19);
-                _$insertNode(_el$18, _el$20);
-                _$setProp(_el$18, "width", "100%");
-                _$setProp(_el$18, "flexDirection", "column");
-                _$setProp(_el$18, "paddingLeft", 0);
-                _$setProp(_el$18, "paddingRight", 0);
-                _$setProp(_el$18, "gap", 0);
-                _$setProp(_el$19, "width", "100%");
-                _$setProp(_el$19, "flexDirection", "row");
-                _$setProp(_el$19, "justifyContent", "flex-start");
-                _$setProp(_el$19, "alignItems", "center");
-                _$setProp(_el$19, "flexShrink", 0);
-                _$setProp(_el$19, "overflow", "hidden");
-                _$setProp(_el$19, "marginTop", 1);
-                _$insert(_el$19, _$createComponent(SegmentedBar, {
-                  get segments() {
-                    return expandedSegments();
-                  },
-                  get sysColor() {
-                    return sysColor();
-                  },
-                  get chatColor() {
-                    return chatColor();
-                  },
-                  get toolsColor() {
-                    return okColor();
-                  },
-                  get emptyColor() {
-                    return faint();
-                  }
-                }));
-                _$insertNode(_el$20, _el$21);
-                _$insertNode(_el$20, _el$26);
-                _$insertNode(_el$20, _el$31);
-                _$setProp(_el$20, "width", "100%");
-                _$setProp(_el$20, "flexDirection", "row");
-                _$setProp(_el$20, "justifyContent", "space-between");
-                _$setProp(_el$20, "alignItems", "center");
-                _$setProp(_el$20, "flexShrink", 0);
-                _$insertNode(_el$21, _el$22);
-                _$insertNode(_el$21, _el$24);
-                _$setProp(_el$21, "flexDirection", "row");
-                _$setProp(_el$21, "alignItems", "center");
-                _$setProp(_el$21, "flexShrink", 0);
-                _$insertNode(_el$22, _$createTextNode(`sys `));
-                _$setProp(_el$22, "wrapMode", "none");
-                _$insertNode(_el$24, _el$25);
-                _$setProp(_el$24, "wrapMode", "none");
-                _$insert(_el$25, () => model().composition.sysText);
-                _$insertNode(_el$26, _el$27);
-                _$insertNode(_el$26, _el$29);
-                _$setProp(_el$26, "flexDirection", "row");
-                _$setProp(_el$26, "alignItems", "center");
-                _$setProp(_el$26, "flexShrink", 0);
-                _$insertNode(_el$27, _$createTextNode(`chat `));
-                _$setProp(_el$27, "wrapMode", "none");
-                _$insertNode(_el$29, _el$30);
-                _$setProp(_el$29, "wrapMode", "none");
-                _$insert(_el$30, () => model().composition.chatText);
-                _$insertNode(_el$31, _el$32);
-                _$insertNode(_el$31, _el$34);
-                _$setProp(_el$31, "flexDirection", "row");
-                _$setProp(_el$31, "alignItems", "center");
-                _$setProp(_el$31, "flexShrink", 0);
-                _$insertNode(_el$32, _$createTextNode(`tools `));
-                _$setProp(_el$32, "wrapMode", "none");
-                _$insertNode(_el$34, _el$35);
-                _$setProp(_el$34, "wrapMode", "none");
-                _$insert(_el$35, () => model().composition.toolsText);
-                _$insert(_el$18, _$createComponent(Show, {
-                  get when() {
-                    return viewMode() === "default";
-                  },
-                  get children() {
-                    return _$createComponent(For, {
-                      get each() {
-                        return model().normalRows;
-                      },
-                      children: row => _$createComponent(StatRow, {
-                        get label() {
-                          return row.label;
-                        },
-                        get value() {
-                          return row.parts.join(" · ");
-                        },
-                        get labelColor() {
-                          return muted();
-                        },
-                        get valueColor() {
-                          return tone(row.tone);
-                        }
-                      })
-                    });
-                  }
-                }), null);
-                _$insert(_el$18, _$createComponent(Show, {
-                  get when() {
-                    return viewMode() === "expanded";
-                  },
-                  get children() {
-                    return _$createComponent(For, {
-                      get each() {
-                        return model().detailRows;
-                      },
-                      children: row => _$createComponent(StatRow, {
-                        get label() {
-                          return row.label;
-                        },
-                        get value() {
-                          return row.parts.join(" · ");
-                        },
-                        get labelColor() {
-                          return muted();
-                        },
-                        get valueColor() {
-                          return tone(row.tone);
-                        }
-                      })
-                    });
-                  }
-                }), null);
-                _$insert(_el$18, _$createComponent(Show, {
-                  get when() {
-                    return stale();
-                  },
-                  get children() {
-                    var _el$36 = _$createElement("text");
-                    _$setProp(_el$36, "flexShrink", 1);
-                    _$setProp(_el$36, "wrapMode", "none");
-                    _$insert(_el$36, () => failed() ? "stats unavailable" : "stats stale");
-                    _$effect(_$p => _$setProp(_el$36, "fg", theme?.text?.faint ?? muted(), _$p));
-                    return _el$36;
-                  }
-                }), null);
-                _$effect(_p$ => {
-                  var _v$8 = sysColor(),
-                    _v$9 = base(),
-                    _v$0 = chatColor(),
-                    _v$1 = base(),
-                    _v$10 = okColor(),
-                    _v$11 = base();
-                  _v$8 !== _p$.e && (_p$.e = _$setProp(_el$22, "fg", _v$8, _p$.e));
-                  _v$9 !== _p$.t && (_p$.t = _$setProp(_el$24, "fg", _v$9, _p$.t));
-                  _v$0 !== _p$.a && (_p$.a = _$setProp(_el$27, "fg", _v$0, _p$.a));
-                  _v$1 !== _p$.o && (_p$.o = _$setProp(_el$29, "fg", _v$1, _p$.o));
-                  _v$10 !== _p$.i && (_p$.i = _$setProp(_el$32, "fg", _v$10, _p$.i));
-                  _v$11 !== _p$.n && (_p$.n = _$setProp(_el$34, "fg", _v$11, _p$.n));
-                  return _p$;
-                }, {
-                  e: undefined,
-                  t: undefined,
-                  a: undefined,
-                  o: undefined,
-                  i: undefined,
-                  n: undefined
-                });
-                return _el$18;
-              })()];
+              return _$createComponent(SidebarExpandedView, {
+                model: model,
+                header: header,
+                segments: expandedSegments,
+                stale: stale,
+                failed: failed
+              });
             }
           }));
-          return _el$0;
+          return _el$48;
         }
       });
     }
@@ -966,7 +996,10 @@ export default Plugin.define({
     }
     try {
       if (typeof context.keymap?.layer === "function") {
-        disposeKeymap = context.keymap.layer(() => ({
+        // V2 contract: keymap.layer() returns void and the host owns layer lifecycle,
+        // disposing it on plugin deactivation. Keep a guarded runtime check so a
+        // future host that returns a callable/disposable is still cleaned up here.
+        const layer = context.keymap.layer(() => ({
           mode: "global",
           priority: 10,
           commands: [{
@@ -983,6 +1016,9 @@ export default Plugin.define({
           }],
           bindings: []
         }));
+        if (typeof layer === "function" || layer && typeof layer.dispose === "function") {
+          disposeKeymap = layer;
+        }
       }
     } catch {
       disposeKeymap = undefined;

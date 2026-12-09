@@ -1,8 +1,7 @@
 /** Command-aware, declarative, bounded line filters. No shell command execution. */
 import { isProtectedGit, skipPrefixWords, splitSegments, shellWords, MAX_COMMAND_CHARS, MAX_SEGMENTS } from "./git.js";
-import { FAILURE as D_FAILURE, WARNING as D_WARNING, STACK as D_STACK, isImportantLine, isExitNotice } from "./diagnostics.js";
+import { FAILURE as D_FAILURE, WARNING as D_WARNING, SUMMARY_LOOSE as SUMMARY, STACK as D_STACK, isImportantLine, isExitNotice } from "./diagnostics.js";
 const DIAGNOSTIC = /\b(?:fail(?:ed|ure)?|error|exception|fatal|panic|traceback|assertion|denied|unauthorized|warning|warn|deprecated|security|permission|vulnerab|critical|high severity|CVE-\d{4})\b|\bTS\d{4}\b|\bE\d{3,}\b|✗|❌/i;
-const SUMMARY = /(?:^\s*(?:Test Files|Test Suites:|Tests|Ran|BUILD\s+(?:SUCCESSFUL|FAILED)|Found\s+\d+\s+errors?|Checked\s+\d+\s+files?|Code style|Successfully installed|Installed\s+\d+\s+packages?|=+\s*\d+\s+(?:passed|failed)|exit\s*(?:code|status)|finished|completed|success|done)\b|\b\d+\s+(?:passed|failed|skipped|warnings?|errors?)\b)/im;
 const PATH = /\b(?:[\w.-]{1,120}[/\\]){1,16}[\w.-]{1,120}(?::\d+(?::\d+)?)?/;
 const STACK = D_STACK;
 const BUILTINS = {
@@ -100,7 +99,7 @@ export function programOf(command) {
         const token = (raw.replace(/\\/g, '/').split('/').at(-1) ?? '').replace(/\.(?:exe|cmd)$/i, '').toLowerCase();
         if (!token)
             continue;
-        if (token === 'python' || token === 'python3' || token === 'py') {
+        if (/^(?:python(?:\d+(?:\.\d+)*)?|py)$/.test(token)) {
             if (rawTokens[i + 1] === '-m' && rawTokens[i + 2]) {
                 const mod = rawTokens[i + 2].toLowerCase();
                 return KNOWN_PROGRAMS.has(mod) ? mod : '';

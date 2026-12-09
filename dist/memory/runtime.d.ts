@@ -63,7 +63,7 @@ export declare function createTameRuntime(deps: TameRuntimeDeps): {
             now?: number;
         }) => import("./types.ts").MemoryRecord[];
         recordAccess: (namespace: string, id: string, now?: number) => void;
-        recordAccessBatch: (namespace: string, ids: readonly string[], now?: number) => void;
+        recordAccessBatch: (namespace: string, ids: readonly string[], now?: number, onError?: (err: unknown) => void) => boolean;
         getCursor: (namespace: string, sessionID: string, streamKind?: string) => import("./schema.ts").TameCursorState | null;
         hardDeleteRecord(namespace: string, id: string, now?: number): boolean;
         onSessionDeleted(namespace: string, sessionID: string): void;

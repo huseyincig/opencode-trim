@@ -48,10 +48,33 @@ export function containsSecretOrSensitive(text: string): boolean {
   return false;
 }
 
-export function validateCandidateGate(candidate: ExtractedCandidate, ctx: GateContext): GateResult {
-  const reasons: string[] = [];
-  const maxBytes = Math.max(256, Math.min(8192, ctx.maxRecordBytes ?? 2048));
+function gateEvidenceRefs(candidate: ExtractedCandidate, ctx: GateContext, reasons: string[]): void {
+  if (!Array.isArray(candidate.evidenceRefs) || candidate.evidenceRefs.length === 0) {
+    reasons.push('MISSING_EVIDENCE_REF');
+    return;
+  }
+  for (const r of candidate.evidenceRefs) {
+    if (!r || r.namespace !== ctx.expectedNamespace) {
+      reasons.push('FOREIGN_EVIDENCE_NAMESPACE');
+      break;
+    }
+    if (typeof r.sessionID !== 'string' || !r.sessionID.trim()) {
+      reasons.push('INVALID_EVIDENCE_REF');
+      break;
+    }
+    const hasAnchorId = Boolean(r.messageID || r.eventID || r.callID);
+    if (!hasAnchorId) {
+      reasons.push('INVALID_EVIDENCE_REF');
+      break;
+    }
+    if (candidate.evidenceRefs.length === 1 && r.sessionID !== candidate.sessionID) {
+      reasons.push('EVIDENCE_SESSION_MISMATCH');
+      break;
+    }
+  }
+}
 
+function gateIntentAndScope(candidate: ExtractedCandidate, ctx: GateContext, reasons: string[]): void {
   if (!candidate.namespace || !ctx.expectedNamespace || candidate.namespace !== ctx.expectedNamespace) {
     reasons.push('FOREIGN_NAMESPACE');
   }
@@ -61,32 +84,31 @@ export function validateCandidateGate(candidate: ExtractedCandidate, ctx: GateCo
   if (candidate.scope === 'session' && candidate.scopeID !== candidate.sessionID) {
     reasons.push('INVALID_SESSION_SCOPE');
   }
-  if (!Array.isArray(candidate.evidenceRefs) || candidate.evidenceRefs.length === 0) {
-    reasons.push('MISSING_EVIDENCE_REF');
-  } else {
-    for (const r of candidate.evidenceRefs) {
-      if (!r || r.namespace !== ctx.expectedNamespace) {
-        reasons.push('FOREIGN_EVIDENCE_NAMESPACE');
-        break;
-      }
-      if (typeof r.sessionID !== 'string' || !r.sessionID.trim()) {
-        reasons.push('INVALID_EVIDENCE_REF');
-        break;
-      }
-      const hasAnchorId = Boolean(r.messageID || r.eventID || r.callID);
-      if (!hasAnchorId) {
-        reasons.push('INVALID_EVIDENCE_REF');
-        break;
-      }
-      if (candidate.evidenceRefs.length === 1 && r.sessionID !== candidate.sessionID) {
-        reasons.push('EVIDENCE_SESSION_MISMATCH');
-        break;
-      }
-    }
-  }
+  gateEvidenceRefs(candidate, ctx, reasons);
+}
 
+function collectScreenedFields(candidate: ExtractedCandidate, text: string): string[] {
+  const fieldsToScreen: string[] = [text];
+  if (candidate.rawQuote) fieldsToScreen.push(candidate.rawQuote);
+  if (candidate.value) fieldsToScreen.push(candidate.value);
+  if (candidate.key) fieldsToScreen.push(candidate.key);
+  if (candidate.sourceRevision) fieldsToScreen.push(candidate.sourceRevision);
+  if (candidate.sourceIdentity) fieldsToScreen.push(candidate.sourceIdentity);
+  for (const cond of candidate.conditions ?? []) fieldsToScreen.push(cond);
+  for (const ref of candidate.evidenceRefs ?? []) {
+    if (ref.safeExcerpt) fieldsToScreen.push(ref.safeExcerpt);
+    if (ref.path) fieldsToScreen.push(ref.path);
+  }
+  return fieldsToScreen;
+}
+
+function gatePayloadSecurity(
+  candidate: ExtractedCandidate,
+  maxBytes: number,
+  secText: string,
+  reasons: string[],
+): void {
   const text = candidate.text ?? '';
-  const secText = normalizeForSecurity(text);
   if (!secText.trim() || secText.trim().length < 4) {
     reasons.push('EMPTY_TEXT');
   }
@@ -104,27 +126,28 @@ export function validateCandidateGate(candidate: ExtractedCandidate, ctx: GateCo
   }
 
   // Screen EVERY persisted field for secrets BEFORE canonical hashing or any SQLite write.
-  const fieldsToScreen: string[] = [text];
-  if (candidate.rawQuote) fieldsToScreen.push(candidate.rawQuote);
-  if (candidate.value) fieldsToScreen.push(candidate.value);
-  if (candidate.key) fieldsToScreen.push(candidate.key);
-  if (candidate.sourceRevision) fieldsToScreen.push(candidate.sourceRevision);
-  if (candidate.sourceIdentity) fieldsToScreen.push(candidate.sourceIdentity);
-  for (const cond of candidate.conditions ?? []) fieldsToScreen.push(cond);
-  for (const ref of candidate.evidenceRefs ?? []) {
-    if (ref.safeExcerpt) fieldsToScreen.push(ref.safeExcerpt);
-    if (ref.path) fieldsToScreen.push(ref.path);
-  }
-  if (fieldsToScreen.some((f) => containsSecretOrSensitive(f))) {
+  if (collectScreenedFields(candidate, text).some((f) => containsSecretOrSensitive(f))) {
     reasons.push('SECRET_DETECTED');
   }
+}
 
+function gateSourceAndNoise(candidate: ExtractedCandidate, secText: string, reasons: string[]): void {
   if (!candidate.isShortApproval && ROUTINE_NOISE_RE.test(foldLocaleSafe(secText.trim()))) {
     reasons.push('ROUTINE_NOISE');
   }
   if (candidate.authority === 'UNTRUSTED_EXTERNAL') {
     reasons.push('UNTRUSTED_ORIGIN');
   }
+}
+
+export function validateCandidateGate(candidate: ExtractedCandidate, ctx: GateContext): GateResult {
+  const reasons: string[] = [];
+  const maxBytes = Math.max(256, Math.min(8192, ctx.maxRecordBytes ?? 2048));
+
+  gateIntentAndScope(candidate, ctx, reasons);
+  const secText = normalizeForSecurity(candidate.text ?? '');
+  gatePayloadSecurity(candidate, maxBytes, secText, reasons);
+  gateSourceAndNoise(candidate, secText, reasons);
 
   return { ok: reasons.length === 0, reasonCodes: reasons };
 }

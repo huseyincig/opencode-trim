@@ -158,6 +158,184 @@ function extractRedirectTargets(seg: string): string[] {
   return targets;
 }
 
+type AddShellTarget = (raw: string, dir: string | undefined | null) => void;
+
+function collectShellPositionals(list: string[], startAt = 0, valFlags = SHELL_WRITE_VAL_FLAGS): string[] {
+  const out: string[] = [];
+  let afterDashDash = false;
+  for (let k = startAt; k < list.length; k++) {
+    const tok = list[k];
+    if (!afterDashDash && tok === '--') { afterDashDash = true; continue; }
+    if (!afterDashDash && tok.startsWith('-')) {
+      if (!tok.includes('=') && valFlags.has(tok)) k++;
+      continue;
+    }
+    out.push(tok);
+  }
+  return out;
+}
+
+/** Track chained `cd <dir>` within one shell invocation; fail closed (null) on dynamic/bare cd. */
+function resolveCdTarget(dirArg: string | undefined, curDir: string | undefined | null): string | null {
+  if (!dirArg || dirArg === '-' || dirArg.startsWith('~') || dirArg.startsWith('-') || dirArg.length > KEY_MAX || /[*?[\]$`<>|\r\n\x00]/.test(dirArg)) return null;
+  if (curDir === null && !isAbsolute(dirArg) && !/^[a-z]:[\\/]/i.test(dirArg)) return null;
+  const nextDir: string = dirArg === '.' ? (curDir ?? '.') : normalizeTargetPath(dirArg, curDir ?? undefined);
+  return nextDir || null;
+}
+
+/** Unwrap npx/bunx and npm/pnpm/yarn/bun exec/dlx launchers to inspect the underlying formatter/linter. */
+function unwrapShellLauncher(prog: string, idx: number, words: string[]): { prog: string; idx: number } | null {
+  if (prog === 'npx' || prog === 'bunx') {
+    idx++;
+    while (idx < words.length && words[idx].startsWith('-')) {
+      idx += (words[idx] === '-p' || words[idx] === '--package') ? 2 : 1;
+    }
+    if (idx >= words.length) return null;
+    return { prog: gitBase(words[idx]), idx };
+  }
+  if (prog === 'npm' || prog === 'pnpm' || prog === 'yarn' || prog === 'bun') {
+    const sub = (words[idx + 1] ?? '').toLowerCase();
+    if (sub !== 'exec' && sub !== 'dlx' && sub !== 'x') return null;
+    idx += 2;
+    while (idx < words.length && words[idx].startsWith('-')) idx++;
+    if (idx >= words.length) return null;
+    return { prog: gitBase(words[idx]), idx };
+  }
+  return { prog, idx };
+}
+
+function shellArgsAfter(words: string[], idx: number): string[] {
+  const args: string[] = [];
+  for (let k = idx + 1; k < words.length; k++) {
+    const tok = words[k];
+    if (/^(?:\d?>|>>|&>)/.test(tok)) {
+      if (/^(?:\d?>|>>|&>)$/.test(tok)) k++;
+      continue;
+    }
+    args.push(tok);
+  }
+  return args;
+}
+
+function extractFormatterTargets(prog: string, args: string[], curDir: string | undefined | null, add: AddShellTarget): void {
+  if (prog === 'prettier') {
+    if (args.some((t) => t === '--write' || t === '-w')) {
+      for (const p of collectShellPositionals(args)) add(p, curDir);
+    }
+  } else if (prog === 'eslint') {
+    if (args.some((t) => t === '--fix' || t === '--fix-type' || t.startsWith('--fix-type='))) {
+      for (const p of collectShellPositionals(args)) add(p, curDir);
+    }
+  } else if (prog === 'biome') {
+    if (args.some((t) => t === '--write' || t === '--apply' || t === '--apply-unsafe')) {
+      const startAt = args[0] && !args[0].startsWith('-') && /^(?:check|format|lint|migrate)$/i.test(args[0]) ? 1 : 0;
+      for (const p of collectShellPositionals(args, startAt)) add(p, curDir);
+    }
+  }
+}
+
+function extractLanguageFormatterTargets(prog: string, args: string[], curDir: string | undefined | null, add: AddShellTarget): void {
+  if (prog === 'ruff') {
+    const sub = (args[0] ?? '').toLowerCase();
+    if (sub === 'format' && !args.some((t) => t === '--check' || t === '--diff')) {
+      for (const p of collectShellPositionals(args, 1)) add(p, curDir);
+    } else if (sub === 'check' && args.some((t) => t === '--fix')) {
+      for (const p of collectShellPositionals(args, 1)) add(p, curDir);
+    }
+  } else if (prog === 'gofmt') {
+    if (args.some((t) => t === '-w')) {
+      for (const p of collectShellPositionals(args)) add(p, curDir);
+    }
+  } else if (prog === 'rustfmt') {
+    if (!args.some((t) => t === '--check')) {
+      for (const p of collectShellPositionals(args)) add(p, curDir);
+    }
+  }
+}
+
+function extractGitTargets(prog: string, args: string[], curDir: string | undefined | null, add: AddShellTarget): void {
+  if (prog !== 'git') return;
+  let g = 0;
+  let gitDir = curDir;
+  while (g < args.length && args[g].startsWith('-')) {
+    if (args[g] === '-C' && args[g + 1] && isConcreteShellFileTarget(args[g + 1])) {
+      const cArg = args[g + 1];
+      gitDir = (gitDir === null && !isAbsolute(cArg) && !/^[a-z]:[\\/]/i.test(cArg))
+        ? null
+        : (normalizeTargetPath(cArg, gitDir ?? undefined) || gitDir);
+      g += 2;
+    } else {
+      g += GIT_VALUE.has(args[g]) ? 2 : 1;
+    }
+  }
+  const sub = (args[g] ?? '').toLowerCase();
+  const rest = args.slice(g + 1);
+  if (sub === 'checkout') {
+    const dd = rest.indexOf('--');
+    if (dd >= 0) {
+      for (const p of rest.slice(dd + 1)) add(p, gitDir);
+    }
+  } else if (sub === 'restore') {
+    const hasStaged = rest.some((t) => t === '--staged' || t === '-S');
+    const hasWorktree = rest.some((t) => t === '--worktree' || t === '-W');
+    if (!hasStaged || hasWorktree) {
+      const gitVal = new Set(['-s', '--source', '--conflict']);
+      for (const p of collectShellPositionals(rest, 0, gitVal)) add(p, gitDir);
+    }
+  } else if (sub === 'rm') {
+    if (!rest.some((t) => t === '--cached' || t === '-n' || t === '--dry-run')) {
+      for (const p of collectShellPositionals(rest, 0, new Set())) add(p, gitDir);
+    }
+  }
+}
+
+function parseSedFilePositionals(args: string[]): string[] {
+  let hasExplicitScript = false;
+  const pos: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const tok = args[k];
+    if (tok === '--') { pos.push(...args.slice(k + 1)); break; }
+    if (tok === '-e' || tok === '-f' || tok === '--expression' || tok === '--file') {
+      hasExplicitScript = true;
+      k++;
+      continue;
+    }
+    if (tok.startsWith('-e') || tok.startsWith('-f') || tok.startsWith('--expression=') || tok.startsWith('--file=')) {
+      hasExplicitScript = true;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    pos.push(tok);
+  }
+  return hasExplicitScript ? pos : pos.slice(1);
+}
+
+function extractSedTargets(prog: string, args: string[], curDir: string | undefined | null, add: AddShellTarget): void {
+  if (prog !== 'sed') return;
+  if (!args.some((t) => /^-(?:[A-Za-z]*i|-in-place)(?:=|$)/.test(t))) return;
+  for (const p of parseSedFilePositionals(args)) add(p, curDir);
+}
+
+function extractFileOpTargets(prog: string, args: string[], curDir: string | undefined | null, add: AddShellTarget): void {
+  if (prog === 'rm' || prog === 'touch' || prog === 'truncate') {
+    const valF = prog === 'truncate' ? new Set(['-s', '--size', '-r', '--reference']) : new Set<string>();
+    for (const p of collectShellPositionals(args, 0, valF)) add(p, curDir);
+  } else if (prog === 'mv') {
+    for (const p of collectShellPositionals(args, 0, new Set(['-t', '--target-directory', '-S', '--suffix']))) add(p, curDir);
+  } else if (prog === 'cp') {
+    const pos = collectShellPositionals(args, 0, new Set(['-t', '--target-directory', '-S', '--suffix']));
+    if (pos.length >= 2) add(pos[pos.length - 1], curDir);
+  }
+}
+
+function extractProgWriteTargets(prog: string, args: string[], curDir: string | undefined | null, add: AddShellTarget): void {
+  extractFormatterTargets(prog, args, curDir, add);
+  extractLanguageFormatterTargets(prog, args, curDir, add);
+  extractGitTargets(prog, args, curDir, add);
+  extractSedTargets(prog, args, curDir, add);
+  extractFileOpTargets(prog, args, curDir, add);
+}
+
 /**
  * Extract concrete canonical file paths modified by a completed mutating shell command
  * (formatters, auto-fixers, git restore/checkout/rm, sed -i, rm/mv/cp/touch, or output redirects).
@@ -168,7 +346,7 @@ export function extractShellWritePaths(command: unknown, baseDir?: string): stri
   const segments = splitSegments(command);
   if (!segments.length || segments.length > 8) return [];
   const found = new Set<string>();
-  const addTarget = (raw: string, dir: string | undefined | null): void => {
+  const add: AddShellTarget = (raw, dir) => {
     if (found.size >= 32 || !isConcreteShellFileTarget(raw)) return;
     if (dir === null && !isAbsolute(raw) && !/^[a-z]:[\\/]/i.test(raw)) return;
     const norm = normalizeTargetPath(raw, dir ?? undefined);
@@ -178,159 +356,20 @@ export function extractShellWritePaths(command: unknown, baseDir?: string): stri
   for (const rawSeg of segments) {
     const seg = rawSeg.trim();
     if (!seg) continue;
-    for (const redir of extractRedirectTargets(seg)) addTarget(redir, curDir);
+    for (const redir of extractRedirectTargets(seg)) add(redir, curDir);
     const words = shellWords(seg).slice(0, 48);
     let idx = skipPrefixWords(words);
     if (idx >= words.length) continue;
     let prog = gitBase(words[idx]);
-    // Track chained `cd <dir>` within the same shell invocation; fail closed (curDir=null) on dynamic/bare cd.
     if (prog === 'cd') {
-      const dirArg = words[idx + 1]?.trim();
-      if (!dirArg || dirArg === '-' || dirArg.startsWith('~') || dirArg.startsWith('-') || dirArg.length > KEY_MAX || /[*?[\]$`<>|\r\n\x00]/.test(dirArg)) {
-        curDir = null;
-      } else if (curDir === null && !isAbsolute(dirArg) && !/^[a-z]:[\\/]/i.test(dirArg)) {
-        curDir = null;
-      } else {
-        const nextDir: string = dirArg === '.' ? (curDir ?? '.') : normalizeTargetPath(dirArg, curDir ?? undefined);
-        curDir = nextDir || null;
-      }
+      curDir = resolveCdTarget(words[idx + 1]?.trim(), curDir);
       continue;
     }
-    // Unwrap npx/bunx and npm/pnpm/yarn/bun exec/dlx launchers to inspect the underlying formatter/linter.
-    if (prog === 'npx' || prog === 'bunx') {
-      idx++;
-      while (idx < words.length && words[idx].startsWith('-')) {
-        idx += (words[idx] === '-p' || words[idx] === '--package') ? 2 : 1;
-      }
-      if (idx >= words.length) continue;
-      prog = gitBase(words[idx]);
-    } else if (prog === 'npm' || prog === 'pnpm' || prog === 'yarn' || prog === 'bun') {
-      const sub = (words[idx + 1] ?? '').toLowerCase();
-      if (sub === 'exec' || sub === 'dlx' || sub === 'x') {
-        idx += 2;
-        while (idx < words.length && words[idx].startsWith('-')) idx++;
-        if (idx >= words.length) continue;
-        prog = gitBase(words[idx]);
-      } else {
-        continue;
-      }
-    }
-    const args: string[] = [];
-    for (let k = idx + 1; k < words.length; k++) {
-      const tok = words[k];
-      if (/^(?:\d?>|>>|&>)/.test(tok)) {
-        if (/^(?:\d?>|>>|&>)$/.test(tok)) k++;
-        continue;
-      }
-      args.push(tok);
-    }
-    const collectPositionals = (list: string[], startAt = 0, valFlags = SHELL_WRITE_VAL_FLAGS): string[] => {
-      const out: string[] = [];
-      let afterDashDash = false;
-      for (let k = startAt; k < list.length; k++) {
-        const tok = list[k];
-        if (!afterDashDash && tok === '--') { afterDashDash = true; continue; }
-        if (!afterDashDash && tok.startsWith('-')) {
-          if (!tok.includes('=') && valFlags.has(tok)) k++;
-          continue;
-        }
-        out.push(tok);
-      }
-      return out;
-    };
-    if (prog === 'prettier') {
-      if (args.some((t) => t === '--write' || t === '-w')) {
-        for (const p of collectPositionals(args)) addTarget(p, curDir);
-      }
-    } else if (prog === 'eslint') {
-      if (args.some((t) => t === '--fix' || t === '--fix-type' || t.startsWith('--fix-type='))) {
-        for (const p of collectPositionals(args)) addTarget(p, curDir);
-      }
-    } else if (prog === 'biome') {
-      if (args.some((t) => t === '--write' || t === '--apply' || t === '--apply-unsafe')) {
-        const startAt = args[0] && !args[0].startsWith('-') && /^(?:check|format|lint|migrate)$/i.test(args[0]) ? 1 : 0;
-        for (const p of collectPositionals(args, startAt)) addTarget(p, curDir);
-      }
-    } else if (prog === 'ruff') {
-      const sub = (args[0] ?? '').toLowerCase();
-      if (sub === 'format' && !args.some((t) => t === '--check' || t === '--diff')) {
-        for (const p of collectPositionals(args, 1)) addTarget(p, curDir);
-      } else if (sub === 'check' && args.some((t) => t === '--fix')) {
-        for (const p of collectPositionals(args, 1)) addTarget(p, curDir);
-      }
-    } else if (prog === 'gofmt') {
-      if (args.some((t) => t === '-w')) {
-        for (const p of collectPositionals(args)) addTarget(p, curDir);
-      }
-    } else if (prog === 'rustfmt') {
-      if (!args.some((t) => t === '--check')) {
-        for (const p of collectPositionals(args)) addTarget(p, curDir);
-      }
-    } else if (prog === 'git') {
-      let g = 0;
-      let gitDir = curDir;
-      while (g < args.length && args[g].startsWith('-')) {
-        if (args[g] === '-C' && args[g + 1] && isConcreteShellFileTarget(args[g + 1])) {
-          const cArg = args[g + 1];
-          gitDir = (gitDir === null && !isAbsolute(cArg) && !/^[a-z]:[\\/]/i.test(cArg))
-            ? null
-            : (normalizeTargetPath(cArg, gitDir ?? undefined) || gitDir);
-          g += 2;
-        } else {
-          g += GIT_VALUE.has(args[g]) ? 2 : 1;
-        }
-      }
-      const sub = (args[g] ?? '').toLowerCase();
-      const rest = args.slice(g + 1);
-      if (sub === 'checkout') {
-        const dd = rest.indexOf('--');
-        if (dd >= 0) {
-          for (const p of rest.slice(dd + 1)) addTarget(p, gitDir);
-        }
-      } else if (sub === 'restore') {
-        const hasStaged = rest.some((t) => t === '--staged' || t === '-S');
-        const hasWorktree = rest.some((t) => t === '--worktree' || t === '-W');
-        if (!hasStaged || hasWorktree) {
-          const gitVal = new Set(['-s', '--source', '--conflict']);
-          for (const p of collectPositionals(rest, 0, gitVal)) addTarget(p, gitDir);
-        }
-      } else if (sub === 'rm') {
-        if (!rest.some((t) => t === '--cached' || t === '-n' || t === '--dry-run')) {
-          for (const p of collectPositionals(rest, 0, new Set())) addTarget(p, gitDir);
-        }
-      }
-    } else if (prog === 'sed') {
-      const hasInPlace = args.some((t) => /^-(?:[A-Za-z]*i|-in-place)(?:=|$)/.test(t));
-      if (hasInPlace) {
-        let hasExplicitScript = false;
-        const pos: string[] = [];
-        for (let k = 0; k < args.length; k++) {
-          const tok = args[k];
-          if (tok === '--') { pos.push(...args.slice(k + 1)); break; }
-          if (tok === '-e' || tok === '-f' || tok === '--expression' || tok === '--file') {
-            hasExplicitScript = true;
-            k++;
-            continue;
-          }
-          if (tok.startsWith('-e') || tok.startsWith('-f') || tok.startsWith('--expression=') || tok.startsWith('--file=')) {
-            hasExplicitScript = true;
-            continue;
-          }
-          if (tok.startsWith('-')) continue;
-          pos.push(tok);
-        }
-        const files = hasExplicitScript ? pos : pos.slice(1);
-        for (const p of files) addTarget(p, curDir);
-      }
-    } else if (prog === 'rm' || prog === 'touch' || prog === 'truncate') {
-      const valF = prog === 'truncate' ? new Set(['-s', '--size', '-r', '--reference']) : new Set<string>();
-      for (const p of collectPositionals(args, 0, valF)) addTarget(p, curDir);
-    } else if (prog === 'mv') {
-      for (const p of collectPositionals(args, 0, new Set(['-t', '--target-directory', '-S', '--suffix']))) addTarget(p, curDir);
-    } else if (prog === 'cp') {
-      const pos = collectPositionals(args, 0, new Set(['-t', '--target-directory', '-S', '--suffix']));
-      if (pos.length >= 2) addTarget(pos[pos.length - 1], curDir);
-    }
+    const launcher = unwrapShellLauncher(prog, idx, words);
+    if (!launcher) continue;
+    prog = launcher.prog;
+    idx = launcher.idx;
+    extractProgWriteTargets(prog, shellArgsAfter(words, idx), curDir, add);
   }
   return [...found];
 }

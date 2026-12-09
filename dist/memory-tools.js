@@ -3,6 +3,255 @@ import { MEMORY_KINDS } from "./memory/types.js";
 import { expandMemoryRecord, formatExpandedDetail, formatTameRecall, recallMemory, TAME_ID_PATTERN, } from "./memory/retrieval.js";
 import { applyUnifiedAllBudget } from "./memory/output-budget.js";
 import { EXPAND_TOOL_NAME, MAX_QUERY, TOOL_NAME, callHook, formatHistoryRows, locationState, sessionIdOf, } from "./memory-helpers.js";
+function assertToolAccess(context, localDir, toolName, isAgentAllowed) {
+    if (context?.signal?.aborted)
+        throw new Error('Cancelled');
+    const ls = locationState(context, localDir);
+    if (ls === 'ambiguous' || ls === 'conflict' || ls === 'foreign')
+        throw new Error(`${toolName} is not available for this location`);
+    if (!isAgentAllowed(context))
+        throw new Error(`${toolName} is not available to this agent`);
+}
+function runExpandDiscovery(input, project, store) {
+    if (input?.tool !== undefined && input?.tool !== null && (typeof input.tool !== 'string' || input.tool.length > 64)) {
+        throw new Error('tool must be a string up to 64 chars');
+    }
+    if (input?.target !== undefined && input?.target !== null && (typeof input.target !== 'string' || input.target.length > 256)) {
+        throw new Error('target must be a string up to 256 chars');
+    }
+    if (input?.limit !== undefined && input?.limit !== null && (typeof input.limit !== 'number' || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 50)) {
+        throw new Error('limit must be an integer between 1 and 50');
+    }
+    if (input?.grep !== undefined && input?.grep !== null) {
+        if (typeof input.grep !== 'string' || !input.grep.trim() || input.grep.length > 200) {
+            throw new Error('grep must be a non-empty string up to 200 chars');
+        }
+        if (input?.maxChars !== undefined && input?.maxChars !== null && (typeof input.maxChars !== 'number' || !Number.isInteger(input.maxChars) || input.maxChars < 200 || input.maxChars > 50000)) {
+            throw new Error('maxChars must be an integer between 200 and 50000');
+        }
+        const out = store.searchVault({
+            project,
+            grep: input.grep,
+            regex: input?.regex === true,
+            caseSensitive: input?.caseSensitive === true,
+            tool: input?.tool,
+            target: input?.target,
+            limit: input?.limit,
+            maxChars: input?.maxChars,
+        });
+        return { content: out.text, output: out };
+    }
+    const out = store.listVault({
+        project,
+        tool: input?.tool,
+        target: input?.target,
+        limit: input?.limit,
+    });
+    return { content: out.text, output: out };
+}
+function runExpandItem(input, context, project, store, hooks) {
+    const id = input?.id;
+    if (typeof id !== 'string' || !id.trim() || id.length > 128)
+        throw new Error('id must be a non-empty string');
+    if (input?.startLine !== undefined && input?.startLine !== null && (typeof input.startLine !== 'number' || !Number.isInteger(input.startLine) || input.startLine < 1)) {
+        throw new Error('startLine must be a positive integer');
+    }
+    if (input?.endLine !== undefined && input?.endLine !== null && (typeof input.endLine !== 'number' || !Number.isInteger(input.endLine) || input.endLine < 1)) {
+        throw new Error('endLine must be a positive integer');
+    }
+    if (input?.grep !== undefined && input?.grep !== null && (typeof input.grep !== 'string' || input.grep.length > 200)) {
+        throw new Error('grep must be a string up to 200 chars');
+    }
+    if (input?.maxChars !== undefined && input?.maxChars !== null && (typeof input.maxChars !== 'number' || !Number.isInteger(input.maxChars) || input.maxChars < 200 || input.maxChars > 50000)) {
+        throw new Error('maxChars must be an integer between 200 and 50000');
+    }
+    const out = store.getVault({
+        project,
+        ref_id: id.trim(),
+        startLine: input?.startLine,
+        endLine: input?.endLine,
+        grep: input?.grep,
+        regex: input?.regex === true,
+        caseSensitive: input?.caseSensitive === true,
+        maxChars: input?.maxChars,
+    });
+    callHook(hooks?.onRecall, {
+        sessionID: context?.sessionID ?? context?.sessionId,
+        found: out.found === true,
+        chars: typeof out.text === 'string' ? out.text.length : 0,
+        mode: out.mode ?? 'item',
+    });
+    return { content: out.text, output: out };
+}
+function parseHistorySearchInput(input, mem) {
+    const recent = input?.recent === true;
+    const q = input?.query;
+    if (!recent) {
+        if (typeof q !== 'string' || !q.trim() || q.length > MAX_QUERY)
+            throw new Error('query must be a non-empty string');
+    }
+    else if (q !== undefined && q !== null && (typeof q !== 'string' || q.length > MAX_QUERY)) {
+        throw new Error('query must be a string up to 500 chars');
+    }
+    const scope = input?.scope === undefined || input?.scope === null ? 'project' : input.scope;
+    if (scope !== 'project' && scope !== 'all')
+        throw new Error('scope must be "project" or "all"');
+    if (scope === 'all' && mem.allowCrossProjectSearch !== true)
+        throw new Error('cross-project search is not enabled (set memory.allowCrossProjectSearch: true)');
+    let section;
+    if (input.section !== undefined && input.section !== null) {
+        section = normalizeSection(input.section);
+        if (!section)
+            throw new Error(`section must be one of: ${SECTION_NAMES.join(', ')}`);
+    }
+    let kind;
+    if (input.kind !== undefined && input.kind !== null) {
+        if (typeof input.kind !== 'string' || !MEMORY_KINDS.includes(input.kind)) {
+            throw new Error(`kind must be one of: ${MEMORY_KINDS.join(', ')}`);
+        }
+        kind = input.kind;
+    }
+    if (input.sessionID !== undefined && input.sessionID !== null && (typeof input.sessionID !== 'string' || !input.sessionID.trim() || input.sessionID.length > 256)) {
+        throw new Error('sessionID must be a non-empty string');
+    }
+    if (input.days !== undefined && input.days !== null && (typeof input.days !== 'number' || !Number.isInteger(input.days) || input.days < 1 || input.days > 3650)) {
+        throw new Error('days must be an integer between 1 and 3650');
+    }
+    if (input.limit !== undefined && input.limit !== null && (typeof input.limit !== 'number' || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 20)) {
+        throw new Error('limit must be an integer between 1 and 20');
+    }
+    return { recent, q, scope, section, kind };
+}
+function runMemoryExpand(input, context, tameOpts, tameStore, tameNamespace, markTameDegraded) {
+    if (typeof input.id !== 'string' || !TAME_ID_PATTERN.test(input.id.trim())) {
+        throw new Error('id must match ^mem_[0-9a-f]{24}$');
+    }
+    if (tameOpts?.mode === 'observe') {
+        return {
+            content: 'Selective memory (TAME) is in observe mode (read-only counters; persistence and recall are disabled).',
+            output: { results: [], detail: null },
+        };
+    }
+    if (!tameStore) {
+        const msg = tameOpts ? 'Selective memory (TAME) is temporarily degraded.' : 'Selective memory (TAME) is not enabled.';
+        return { content: msg, output: { results: [], detail: null } };
+    }
+    try {
+        const callerSid = sessionIdOf(context);
+        const detail = expandMemoryRecord(tameStore, tameNamespace, input.id.trim(), Date.now(), {
+            callerSessionID: callerSid ?? undefined,
+            includeHistorical: input.includeHistorical === true,
+            tokenBudget: tameOpts?.recallEstimatedTokenBudget,
+        });
+        if (!detail) {
+            return { content: `Memory record ${input.id.trim()} not found in this project scope.`, output: { results: [], detail: null } };
+        }
+        return {
+            content: formatExpandedDetail(detail),
+            output: {
+                results: [],
+                detail: detail.record,
+                ...(detail.truncated ? { truncated: true } : {}),
+                untrustedDataNotice: detail.untrustedDataNotice,
+            },
+        };
+    }
+    catch {
+        markTameDegraded();
+        return { content: 'Selective memory (TAME) is temporarily degraded.', output: { results: [], detail: null } };
+    }
+}
+function buildRecallArgs(input, context, parsed, allowAll, limit) {
+    const callerSid = sessionIdOf(context);
+    return {
+        ...(typeof parsed.q === 'string' && parsed.q.trim() ? { query: parsed.q } : {}),
+        recent: parsed.recent,
+        ...(parsed.kind ? { kind: parsed.kind } : {}),
+        ...(typeof input.sessionID === 'string' && input.sessionID.trim() ? { filterSessionID: input.sessionID.trim() } : {}),
+        ...(callerSid ? { callerSessionID: callerSid, currentSessionID: callerSid } : {}),
+        includeHistorical: input.includeHistorical === true,
+        allowAllNamespaces: allowAll,
+        ...(input.days ? { days: input.days } : {}),
+        limit,
+    };
+}
+function runMemorySearch(input, context, parsed, tameOpts, tameStore, tameNamespace, mem, hooks, markTameDegraded) {
+    if (input.section !== undefined && input.section !== null) {
+        throw new Error('section is only supported for compaction summaries (source: "compaction" or "all"), not source: "memory"');
+    }
+    if (input.fullSection === true) {
+        throw new Error('fullSection is only supported for compaction summaries (source: "compaction" or "all"); use id ("mem_...") to expand a selective memory record');
+    }
+    if (tameOpts?.mode === 'observe') {
+        return {
+            content: 'Selective memory (TAME) is in observe mode (read-only counters; persistence and recall are disabled).',
+            output: { results: [], memory: [] },
+        };
+    }
+    if (!tameStore || !tameOpts) {
+        const msg = tameOpts ? 'Selective memory (TAME) is temporarily degraded.' : 'Selective memory (TAME) is not enabled.';
+        return { content: msg, output: { results: [], memory: [] } };
+    }
+    if (parsed.scope === 'all' && tameOpts.allowCrossProjectSearch !== true) {
+        throw new Error('cross-project selective memory search is not enabled (set memory.tame.allowCrossProjectSearch: true)');
+    }
+    const allowAll = parsed.scope === 'all' && mem.allowCrossProjectSearch === true && tameOpts.allowCrossProjectSearch === true;
+    const callerSid = sessionIdOf(context);
+    try {
+        const rec = recallMemory(tameStore, {
+            namespace: tameNamespace,
+            ...buildRecallArgs(input, context, parsed, allowAll, input.limit ?? tameOpts.recallLimit),
+            tokenBudget: tameOpts.recallEstimatedTokenBudget,
+        });
+        callHook(hooks?.onSearch, { sessionID: callerSid, results: rec.results });
+        return {
+            content: formatTameRecall(rec),
+            output: {
+                results: [],
+                memory: [...rec.results],
+                ...(rec.truncated ? { truncated: true } : {}),
+                untrustedDataNotice: rec.untrustedDataNotice,
+            },
+        };
+    }
+    catch {
+        markTameDegraded();
+        return { content: 'Selective memory (TAME) is temporarily degraded.', output: { results: [], memory: [] } };
+    }
+}
+function runUnifiedAllSearch(results, input, context, parsed, tameOpts, tameStore, tameNamespace, mem, hooks, markTameDegraded) {
+    const allowAll = parsed.scope === 'all' && mem.allowCrossProjectSearch === true && tameOpts.allowCrossProjectSearch === true;
+    const callerSid = sessionIdOf(context);
+    const unifiedMaxBytes = Math.max(800, tameOpts.recallEstimatedTokenBudget * 4);
+    try {
+        const rec = recallMemory(tameStore, {
+            namespace: tameNamespace,
+            ...buildRecallArgs(input, context, parsed, allowAll, input.limit ?? tameOpts.recallLimit),
+            tokenBudget: tameOpts.recallEstimatedTokenBudget,
+        });
+        const bounded = applyUnifiedAllBudget({
+            compactionRows: results,
+            tameRecall: rec,
+            formatCompaction: formatHistoryRows,
+            formatTame: formatTameRecall,
+            maxBytes: unifiedMaxBytes,
+        });
+        callHook(hooks?.onSearch, { sessionID: callerSid, results: [...bounded.returnedResults, ...bounded.returnedMemory] });
+        return { content: bounded.content, output: bounded.output };
+    }
+    catch {
+        markTameDegraded();
+        const boundedFallback = applyUnifiedAllBudget({
+            compactionRows: results,
+            tameRecall: null,
+            formatCompaction: formatHistoryRows,
+            formatTame: formatTameRecall,
+            maxBytes: unifiedMaxBytes,
+        });
+        callHook(hooks?.onSearch, { sessionID: callerSid, results: boundedFallback.returnedResults });
+        return { content: boundedFallback.content, output: boundedFallback.output };
+    }
+}
 export function buildExpandToolSpec(deps) {
     const { project, localDir, store, hooks, isAgentAllowed } = deps;
     return {
@@ -47,82 +296,11 @@ export function buildExpandToolSpec(deps) {
         },
         options: { codemode: false },
         execute: async (input, context) => {
-            if (context?.signal?.aborted)
-                throw new Error('Cancelled');
-            const ls = locationState(context, localDir);
-            if (ls === 'ambiguous' || ls === 'conflict' || ls === 'foreign')
-                throw new Error(`${EXPAND_TOOL_NAME} is not available for this location`);
-            if (!isAgentAllowed(context))
-                throw new Error(`${EXPAND_TOOL_NAME} is not available to this agent`);
-            const id = input?.id;
-            if (id === undefined || id === null) {
-                if (input?.tool !== undefined && input?.tool !== null && (typeof input.tool !== 'string' || input.tool.length > 64)) {
-                    throw new Error('tool must be a string up to 64 chars');
-                }
-                if (input?.target !== undefined && input?.target !== null && (typeof input.target !== 'string' || input.target.length > 256)) {
-                    throw new Error('target must be a string up to 256 chars');
-                }
-                if (input?.limit !== undefined && input?.limit !== null && (typeof input.limit !== 'number' || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 50)) {
-                    throw new Error('limit must be an integer between 1 and 50');
-                }
-                if (input?.grep !== undefined && input?.grep !== null) {
-                    if (typeof input.grep !== 'string' || !input.grep.trim() || input.grep.length > 200) {
-                        throw new Error('grep must be a non-empty string up to 200 chars');
-                    }
-                    if (input?.maxChars !== undefined && input?.maxChars !== null && (typeof input.maxChars !== 'number' || !Number.isInteger(input.maxChars) || input.maxChars < 200 || input.maxChars > 50000)) {
-                        throw new Error('maxChars must be an integer between 200 and 50000');
-                    }
-                    const out = store.searchVault({
-                        project,
-                        grep: input.grep,
-                        regex: input?.regex === true,
-                        caseSensitive: input?.caseSensitive === true,
-                        tool: input?.tool,
-                        target: input?.target,
-                        limit: input?.limit,
-                        maxChars: input?.maxChars,
-                    });
-                    return { content: out.text, output: out };
-                }
-                const out = store.listVault({
-                    project,
-                    tool: input?.tool,
-                    target: input?.target,
-                    limit: input?.limit,
-                });
-                return { content: out.text, output: out };
+            assertToolAccess(context, localDir, EXPAND_TOOL_NAME, isAgentAllowed);
+            if (input?.id === undefined || input?.id === null) {
+                return runExpandDiscovery(input, project, store);
             }
-            if (typeof id !== 'string' || !id.trim() || id.length > 128)
-                throw new Error('id must be a non-empty string');
-            if (input?.startLine !== undefined && input?.startLine !== null && (typeof input.startLine !== 'number' || !Number.isInteger(input.startLine) || input.startLine < 1)) {
-                throw new Error('startLine must be a positive integer');
-            }
-            if (input?.endLine !== undefined && input?.endLine !== null && (typeof input.endLine !== 'number' || !Number.isInteger(input.endLine) || input.endLine < 1)) {
-                throw new Error('endLine must be a positive integer');
-            }
-            if (input?.grep !== undefined && input?.grep !== null && (typeof input.grep !== 'string' || input.grep.length > 200)) {
-                throw new Error('grep must be a string up to 200 chars');
-            }
-            if (input?.maxChars !== undefined && input?.maxChars !== null && (typeof input.maxChars !== 'number' || !Number.isInteger(input.maxChars) || input.maxChars < 200 || input.maxChars > 50000)) {
-                throw new Error('maxChars must be an integer between 200 and 50000');
-            }
-            const out = store.getVault({
-                project,
-                ref_id: id.trim(),
-                startLine: input?.startLine,
-                endLine: input?.endLine,
-                grep: input?.grep,
-                regex: input?.regex === true,
-                caseSensitive: input?.caseSensitive === true,
-                maxChars: input?.maxChars,
-            });
-            callHook(hooks?.onRecall, {
-                sessionID: context?.sessionID ?? context?.sessionId,
-                found: out.found === true,
-                chars: typeof out.text === 'string' ? out.text.length : 0,
-                mode: out.mode ?? 'item',
-            });
-            return { content: out.text, output: out };
+            return runExpandItem(input, context, project, store, hooks);
         },
     };
 }
@@ -179,144 +357,19 @@ export function buildHistorySearchToolSpec(deps) {
         },
         options: { codemode: false },
         execute: async (input, context) => {
-            if (context?.signal?.aborted)
-                throw new Error('Cancelled');
-            const ls = locationState(context, localDir);
-            if (ls === 'ambiguous' || ls === 'conflict' || ls === 'foreign')
-                throw new Error(`${TOOL_NAME} is not available for this location`);
-            if (!isAgentAllowed(context))
-                throw new Error(`${TOOL_NAME} is not available to this agent`);
+            assertToolAccess(context, localDir, TOOL_NAME, isAgentAllowed);
             const defaultSource = tameOpts?.enabled && tameOpts.mode === 'active' ? 'all' : 'compaction';
             const source = input?.source === undefined || input?.source === null ? defaultSource : input.source;
             if (source !== 'compaction' && source !== 'memory' && source !== 'all')
                 throw new Error('source must be "compaction", "memory", or "all"');
             const tameStore = getTameStore();
             if (input?.id !== undefined && input?.id !== null) {
-                if (typeof input.id !== 'string' || !TAME_ID_PATTERN.test(input.id.trim())) {
-                    throw new Error('id must match ^mem_[0-9a-f]{24}$');
-                }
-                if (tameOpts?.mode === 'observe') {
-                    return {
-                        content: 'Selective memory (TAME) is in observe mode (read-only counters; persistence and recall are disabled).',
-                        output: { results: [], detail: null },
-                    };
-                }
-                if (!tameStore) {
-                    const msg = tameOpts ? 'Selective memory (TAME) is temporarily degraded.' : 'Selective memory (TAME) is not enabled.';
-                    return { content: msg, output: { results: [], detail: null } };
-                }
-                try {
-                    const callerSid = sessionIdOf(context);
-                    const detail = expandMemoryRecord(tameStore, tameNamespace, input.id.trim(), Date.now(), {
-                        callerSessionID: callerSid ?? undefined,
-                        includeHistorical: input.includeHistorical === true,
-                        tokenBudget: tameOpts?.recallEstimatedTokenBudget,
-                    });
-                    if (!detail) {
-                        return { content: `Memory record ${input.id.trim()} not found in this project scope.`, output: { results: [], detail: null } };
-                    }
-                    return {
-                        content: formatExpandedDetail(detail),
-                        output: {
-                            results: [],
-                            detail: detail.record,
-                            ...(detail.truncated ? { truncated: true } : {}),
-                            untrustedDataNotice: detail.untrustedDataNotice,
-                        },
-                    };
-                }
-                catch {
-                    markTameDegraded();
-                    return { content: 'Selective memory (TAME) is temporarily degraded.', output: { results: [], detail: null } };
-                }
+                return runMemoryExpand(input, context, tameOpts, tameStore, tameNamespace, markTameDegraded);
             }
-            const recent = input?.recent === true;
-            const q = input?.query;
-            if (!recent) {
-                if (typeof q !== 'string' || !q.trim() || q.length > MAX_QUERY)
-                    throw new Error('query must be a non-empty string');
-            }
-            else if (q !== undefined && q !== null && (typeof q !== 'string' || q.length > MAX_QUERY)) {
-                throw new Error('query must be a string up to 500 chars');
-            }
-            const scope = input?.scope === undefined || input?.scope === null ? 'project' : input.scope;
-            if (scope !== 'project' && scope !== 'all')
-                throw new Error('scope must be "project" or "all"');
-            if (scope === 'all' && mem.allowCrossProjectSearch !== true)
-                throw new Error('cross-project search is not enabled (set memory.allowCrossProjectSearch: true)');
-            let section;
-            if (input.section !== undefined && input.section !== null) {
-                section = normalizeSection(input.section);
-                if (!section)
-                    throw new Error(`section must be one of: ${SECTION_NAMES.join(', ')}`);
-            }
-            let kind;
-            if (input.kind !== undefined && input.kind !== null) {
-                if (typeof input.kind !== 'string' || !MEMORY_KINDS.includes(input.kind)) {
-                    throw new Error(`kind must be one of: ${MEMORY_KINDS.join(', ')}`);
-                }
-                kind = input.kind;
-            }
-            if (input.sessionID !== undefined && input.sessionID !== null && (typeof input.sessionID !== 'string' || !input.sessionID.trim() || input.sessionID.length > 256)) {
-                throw new Error('sessionID must be a non-empty string');
-            }
-            if (input.days !== undefined && input.days !== null && (typeof input.days !== 'number' || !Number.isInteger(input.days) || input.days < 1 || input.days > 3650)) {
-                throw new Error('days must be an integer between 1 and 3650');
-            }
-            if (input.limit !== undefined && input.limit !== null && (typeof input.limit !== 'number' || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 20)) {
-                throw new Error('limit must be an integer between 1 and 20');
-            }
+            const parsed = parseHistorySearchInput(input, mem);
+            const { recent, q, scope, section } = parsed;
             if (source === 'memory') {
-                if (input.section !== undefined && input.section !== null) {
-                    throw new Error('section is only supported for compaction summaries (source: "compaction" or "all"), not source: "memory"');
-                }
-                if (input.fullSection === true) {
-                    throw new Error('fullSection is only supported for compaction summaries (source: "compaction" or "all"); use id ("mem_...") to expand a selective memory record');
-                }
-                if (tameOpts?.mode === 'observe') {
-                    return {
-                        content: 'Selective memory (TAME) is in observe mode (read-only counters; persistence and recall are disabled).',
-                        output: { results: [], memory: [] },
-                    };
-                }
-                if (!tameStore || !tameOpts) {
-                    const msg = tameOpts ? 'Selective memory (TAME) is temporarily degraded.' : 'Selective memory (TAME) is not enabled.';
-                    return { content: msg, output: { results: [], memory: [] } };
-                }
-                if (scope === 'all' && tameOpts.allowCrossProjectSearch !== true) {
-                    throw new Error('cross-project selective memory search is not enabled (set memory.tame.allowCrossProjectSearch: true)');
-                }
-                const allowAll = scope === 'all' && mem.allowCrossProjectSearch === true && tameOpts.allowCrossProjectSearch === true;
-                const callerSid = sessionIdOf(context);
-                try {
-                    const rec = recallMemory(tameStore, {
-                        namespace: tameNamespace,
-                        ...(typeof q === 'string' && q.trim() ? { query: q } : {}),
-                        recent,
-                        ...(kind ? { kind } : {}),
-                        ...(typeof input.sessionID === 'string' && input.sessionID.trim() ? { filterSessionID: input.sessionID.trim() } : {}),
-                        ...(callerSid ? { callerSessionID: callerSid, currentSessionID: callerSid } : {}),
-                        includeHistorical: input.includeHistorical === true,
-                        allowAllNamespaces: allowAll,
-                        ...(input.days ? { days: input.days } : {}),
-                        limit: input.limit ?? tameOpts.recallLimit,
-                        tokenBudget: tameOpts.recallEstimatedTokenBudget,
-                    });
-                    callHook(hooks?.onSearch, { sessionID: callerSid, results: rec.results });
-                    return {
-                        content: formatTameRecall(rec),
-                        output: {
-                            results: [],
-                            memory: [...rec.results],
-                            ...(rec.truncated ? { truncated: true } : {}),
-                            untrustedDataNotice: rec.untrustedDataNotice,
-                        },
-                    };
-                }
-                catch {
-                    markTameDegraded();
-                    return { content: 'Selective memory (TAME) is temporarily degraded.', output: { results: [], memory: [] } };
-                }
+                return runMemorySearch(input, context, parsed, tameOpts, tameStore, tameNamespace, mem, hooks, markTameDegraded);
             }
             const results = store.search({
                 project,
@@ -330,45 +383,7 @@ export function buildHistorySearchToolSpec(deps) {
                 ...(input.fullSection === true ? { fullSection: true } : {}),
             });
             if (source === 'all' && tameOpts?.mode === 'active' && tameStore) {
-                const allowAll = scope === 'all' && mem.allowCrossProjectSearch === true && tameOpts.allowCrossProjectSearch === true;
-                const callerSid = sessionIdOf(context);
-                const unifiedMaxBytes = Math.max(800, tameOpts.recallEstimatedTokenBudget * 4);
-                try {
-                    const rec = recallMemory(tameStore, {
-                        namespace: tameNamespace,
-                        ...(typeof q === 'string' && q.trim() ? { query: q } : {}),
-                        recent,
-                        ...(kind ? { kind } : {}),
-                        ...(typeof input.sessionID === 'string' && input.sessionID.trim() ? { filterSessionID: input.sessionID.trim() } : {}),
-                        ...(callerSid ? { callerSessionID: callerSid, currentSessionID: callerSid } : {}),
-                        includeHistorical: input.includeHistorical === true,
-                        allowAllNamespaces: allowAll,
-                        ...(input.days ? { days: input.days } : {}),
-                        limit: input.limit ?? tameOpts.recallLimit,
-                        tokenBudget: tameOpts.recallEstimatedTokenBudget,
-                    });
-                    const bounded = applyUnifiedAllBudget({
-                        compactionRows: results,
-                        tameRecall: rec,
-                        formatCompaction: formatHistoryRows,
-                        formatTame: formatTameRecall,
-                        maxBytes: unifiedMaxBytes,
-                    });
-                    callHook(hooks?.onSearch, { sessionID: callerSid, results: [...bounded.returnedResults, ...bounded.returnedMemory] });
-                    return { content: bounded.content, output: bounded.output };
-                }
-                catch {
-                    markTameDegraded();
-                    const boundedFallback = applyUnifiedAllBudget({
-                        compactionRows: results,
-                        tameRecall: null,
-                        formatCompaction: formatHistoryRows,
-                        formatTame: formatTameRecall,
-                        maxBytes: unifiedMaxBytes,
-                    });
-                    callHook(hooks?.onSearch, { sessionID: callerSid, results: boundedFallback.returnedResults });
-                    return { content: boundedFallback.content, output: boundedFallback.output };
-                }
+                return runUnifiedAllSearch(results, input, context, parsed, tameOpts, tameStore, tameNamespace, mem, hooks, markTameDegraded);
             }
             callHook(hooks?.onSearch, { sessionID: sessionIdOf(context), results });
             return { content: formatHistoryRows(results), output: { results } };

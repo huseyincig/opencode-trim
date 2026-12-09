@@ -274,11 +274,15 @@ export function openTameStore(db, options, trustedNamespace) {
             upsertCursorStmt.run(ns, sessionID, streamKind, null, eventID, now);
         }
     };
-    const applyCandidateInTx = (rawCandidate, ns, ingestOpts, now) => {
+    const normalizeCandidateInput = (rawCandidate) => {
         const normalizedKey = normalizeTypedKey(rawCandidate.key);
         const candidate = normalizedKey !== rawCandidate.key
             ? { ...rawCandidate, ...(normalizedKey ? { key: normalizedKey } : { key: undefined }) }
             : rawCandidate;
+        return { candidate, normalizedKey };
+    };
+    /** Tombstone/receipt short-circuit shared by transactional and observe-mode ingestion. */
+    const candidateShortCircuit = (candidate, ns) => {
         if (checkTombstoneStmt.get(ns, candidate.sourceIdentity)) {
             return {
                 decision: { action: 'REJECT', score: 0, reasonCodes: ['TOMBSTONED_SOURCE_REJECTED'], policyVersion: TAME_POLICY_VERSION },
@@ -301,6 +305,10 @@ export function openTameStore(db, options, trustedNamespace) {
                 evictedCount: 0,
             };
         }
+        return null;
+    };
+    /** Classify the candidate, then plan and apply active-budget eviction before the admission decision is final. */
+    const resolveBudgetedDecision = (candidate, ns, normalizedKey, ingestOpts, now) => {
         const comp = loadComparisonSet(candidate, normalizedKey);
         const rel = classifyCandidateRelation(candidate, comp, { disableNearDedup: ingestOpts.disableNearDedup });
         let decision = decideAdmission(candidate, {
@@ -338,6 +346,16 @@ export function openTameStore(db, options, trustedNamespace) {
                 }
             }
         }
+        return { decision, evictedCount };
+    };
+    const holdCandidate = (candidate, ns, decision, now) => {
+        const candBytes = Buffer.byteLength(candidate.text, 'utf8') + 128;
+        if (!enforceCandidateBudget(ns, candBytes))
+            return;
+        upsertCandidateStmt.run(ns, candidate.sourceIdentity, candidate.sessionID, candidate.kind, decision.score, candidate.text.slice(0, 512), JSON.stringify(decision.reasonCodes), now + options.candidateTtlHours * 3_600_000, candBytes, now);
+    };
+    /** Persist the decided action (insert/link/conflict/hold) and return the touched record id when any. */
+    const applyDecisionSideEffects = (candidate, ns, normalizedKey, decision, now) => {
         let recordID;
         if (decision.action === 'ACCEPT_ACTIVE' || decision.action === 'SUPERSEDE_TYPED') {
             if (decision.action === 'SUPERSEDE_TYPED' && decision.targetRecordID) {
@@ -348,6 +366,7 @@ export function openTameStore(db, options, trustedNamespace) {
             const msgIds = [...new Set(candidate.evidenceRefs.map((r) => r.messageID).filter((x) => Boolean(x)))];
             const validUntil = candidate.validUntil ?? defaultValidUntil(candidate.kind, now, options);
             const condFp = conditionFingerprint(candidate.conditions, candidate.kind);
+            const neededBytes = estimateRecordLogicalBytes(candidate);
             insertMemoryStmt.run(ns, recordID, candidate.projectID, candidate.sessionID, candidate.scope, candidate.scopeID, candidate.kind, normalizedKey ?? null, condFp, candidate.value ?? null, candidate.text, candidate.polarity, JSON.stringify(candidate.conditions), JSON.stringify(msgIds), candidate.sourceRole, candidate.authority, candidate.evidenceLevel, 'ACTIVE', 0, decision.score, now, now, candidate.observedAt, Math.min(candidate.sourceTime ?? candidate.observedAt, now), validUntil, candidate.sourceRevision ?? null, decision.action === 'SUPERSEDE_TYPED' ? (decision.targetRecordID ?? null) : null, hash, decision.policyVersion, JSON.stringify(decision.reasonCodes), neededBytes);
             attachEvidence(ns, recordID, candidate.sourceIdentity, candidate.evidenceRefs, now);
             if (decision.action === 'SUPERSEDE_TYPED' && decision.targetRecordID) {
@@ -370,21 +389,56 @@ export function openTameStore(db, options, trustedNamespace) {
         else if (decision.action === 'MARK_CONFLICT' && decision.targetRecordID) {
             recordID = decision.targetRecordID;
             markConflictStmt.run(ns, recordID);
-            const candBytes = Buffer.byteLength(candidate.text, 'utf8') + 128;
-            if (enforceCandidateBudget(ns, candBytes)) {
-                upsertCandidateStmt.run(ns, candidate.sourceIdentity, candidate.sessionID, candidate.kind, decision.score, candidate.text.slice(0, 512), JSON.stringify(decision.reasonCodes), now + options.candidateTtlHours * 3_600_000, candBytes, now);
-            }
+            holdCandidate(candidate, ns, decision, now);
         }
         else if (decision.action === 'HOLD_CANDIDATE') {
-            const candBytes = Buffer.byteLength(candidate.text, 'utf8') + 128;
-            if (enforceCandidateBudget(ns, candBytes)) {
-                upsertCandidateStmt.run(ns, candidate.sourceIdentity, candidate.sessionID, candidate.kind, decision.score, candidate.text.slice(0, 512), JSON.stringify(decision.reasonCodes), now + options.candidateTtlHours * 3_600_000, candBytes, now);
-            }
+            holdCandidate(candidate, ns, decision, now);
         }
+        return recordID;
+    };
+    const applyCandidateInTx = (rawCandidate, ns, ingestOpts, now) => {
+        const { candidate, normalizedKey } = normalizeCandidateInput(rawCandidate);
+        const shortCircuit = candidateShortCircuit(candidate, ns);
+        if (shortCircuit)
+            return shortCircuit;
+        const { decision, evictedCount } = resolveBudgetedDecision(candidate, ns, normalizedKey, ingestOpts, now);
+        const recordID = applyDecisionSideEffects(candidate, ns, normalizedKey, decision, now);
         if (decision.action !== 'DEFER_BUDGET') {
             insertReceiptStmt.run(ns, candidate.sourceIdentity, TAME_POLICY_VERSION, decision.action, recordID ?? null, now);
         }
         return { decision, ...(recordID ? { recordID } : {}), duplicateReceipt: false, evictedCount };
+    };
+    /** Observe-mode parity: tombstones, receipts, and simulated active-budget admission without any write. */
+    const observeCandidateDryRun = (candidate, normalizedKey, ns, ingestOpts, now) => {
+        const shortCircuit = candidateShortCircuit(candidate, ns);
+        if (shortCircuit)
+            return shortCircuit;
+        const comp = loadComparisonSet(candidate, normalizedKey);
+        const rel = classifyCandidateRelation(candidate, comp, { disableNearDedup: ingestOpts.disableNearDedup });
+        const neededBytes = estimateRecordLogicalBytes(candidate);
+        const prelim = decideAdmission(candidate, {
+            expectedNamespace: ns,
+            exactMatchID: rel.kind === 'exact-duplicate' ? rel.targetID : undefined,
+            relationKind: rel.kind === 'exact-duplicate' ? 'none' : rel.kind,
+            relationTargetID: rel.targetID,
+            canReserveBudget: true,
+            maxRecordBytes: options.recordTargetBytes,
+        }, options);
+        if (prelim.action === 'ACCEPT_ACTIVE' || prelim.action === 'SUPERSEDE_TYPED') {
+            const budget = planBudgetForAdmission(ns, neededBytes, prelim.action === 'SUPERSEDE_TYPED' ? prelim.targetRecordID : undefined, now);
+            if (!budget.canReserve) {
+                const deferred = decideAdmission(candidate, {
+                    expectedNamespace: ns,
+                    exactMatchID: rel.kind === 'exact-duplicate' ? rel.targetID : undefined,
+                    relationKind: rel.kind === 'exact-duplicate' ? 'none' : rel.kind,
+                    relationTargetID: rel.targetID,
+                    canReserveBudget: false,
+                    maxRecordBytes: options.recordTargetBytes,
+                }, options);
+                return { decision: deferred, duplicateReceipt: false, evictedCount: 0 };
+            }
+        }
+        return { decision: prelim, duplicateReceipt: false, evictedCount: 0 };
     };
     return {
         /**
@@ -451,64 +505,13 @@ export function openTameStore(db, options, trustedNamespace) {
                     evictedCount: 0,
                 };
             }
-            const normalizedKey = normalizeTypedKey(rawCandidate.key);
-            const candidate = normalizedKey !== rawCandidate.key
-                ? { ...rawCandidate, ...(normalizedKey ? { key: normalizedKey } : { key: undefined }) }
-                : rawCandidate;
+            const { candidate, normalizedKey } = normalizeCandidateInput(rawCandidate);
             const now = ingestOpts.now ?? candidate.observedAt ?? Date.now();
             const expectedNs = trustedNamespace ?? ingestOpts.expectedNamespace ?? candidate.namespace;
             const ns = expectedNs;
             const streamKind = ingestOpts.streamKind ?? 'events';
             if (ingestOpts.dryRun === true) {
-                // Observe-mode parity: check tombstones, receipts, AND simulated active eviction!
-                if (checkTombstoneStmt.get(ns, candidate.sourceIdentity)) {
-                    return {
-                        decision: { action: 'REJECT', score: 0, reasonCodes: ['TOMBSTONED_SOURCE_REJECTED'], policyVersion: TAME_POLICY_VERSION },
-                        duplicateReceipt: true,
-                        evictedCount: 0,
-                    };
-                }
-                const existingReceipt = checkReceiptStmt.get(ns, candidate.sourceIdentity, TAME_POLICY_VERSION);
-                if (existingReceipt) {
-                    return {
-                        decision: {
-                            action: existingReceipt.action,
-                            score: 0,
-                            ...(existingReceipt.record_id ? { targetRecordID: String(existingReceipt.record_id) } : {}),
-                            reasonCodes: ['DUPLICATE_RECEIPT_NOOP'],
-                            policyVersion: TAME_POLICY_VERSION,
-                        },
-                        ...(existingReceipt.record_id ? { recordID: String(existingReceipt.record_id) } : {}),
-                        duplicateReceipt: true,
-                        evictedCount: 0,
-                    };
-                }
-                const comp = loadComparisonSet(candidate, normalizedKey);
-                const rel = classifyCandidateRelation(candidate, comp, { disableNearDedup: ingestOpts.disableNearDedup });
-                const neededBytes = estimateRecordLogicalBytes(candidate);
-                const prelim = decideAdmission(candidate, {
-                    expectedNamespace: ns,
-                    exactMatchID: rel.kind === 'exact-duplicate' ? rel.targetID : undefined,
-                    relationKind: rel.kind === 'exact-duplicate' ? 'none' : rel.kind,
-                    relationTargetID: rel.targetID,
-                    canReserveBudget: true,
-                    maxRecordBytes: options.recordTargetBytes,
-                }, options);
-                if (prelim.action === 'ACCEPT_ACTIVE' || prelim.action === 'SUPERSEDE_TYPED') {
-                    const budget = planBudgetForAdmission(ns, neededBytes, prelim.action === 'SUPERSEDE_TYPED' ? prelim.targetRecordID : undefined, now);
-                    if (!budget.canReserve) {
-                        const deferred = decideAdmission(candidate, {
-                            expectedNamespace: ns,
-                            exactMatchID: rel.kind === 'exact-duplicate' ? rel.targetID : undefined,
-                            relationKind: rel.kind === 'exact-duplicate' ? 'none' : rel.kind,
-                            relationTargetID: rel.targetID,
-                            canReserveBudget: false,
-                            maxRecordBytes: options.recordTargetBytes,
-                        }, options);
-                        return { decision: deferred, duplicateReceipt: false, evictedCount: 0 };
-                    }
-                }
-                return { decision: prelim, duplicateReceipt: false, evictedCount: 0 };
+                return observeCandidateDryRun(candidate, normalizedKey, ns, ingestOpts, now);
             }
             db.exec('BEGIN IMMEDIATE');
             try {

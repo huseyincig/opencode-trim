@@ -10,6 +10,7 @@ import type {
   CaptureEnvelope,
   EvidenceLevel,
   ExtractedCandidate,
+  IntentClass,
   MemoryKind,
   MemoryScope,
   Polarity,
@@ -180,28 +181,27 @@ function clipClean(text: string, maxChars: number): string {
  * Remains strictly REPORTED here; promotion to CORROBORATED occurs only in runtime.ts when
  * real completed session tool executions and session.execution.succeeded corroborate the turn.
  */
-function extractFinalReportCandidate(
-  prose: string,
-  envelope: CaptureEnvelope,
-  baseSrcId: string,
-  targetBytes: number,
-): ExtractedCandidate | null {
-  if (envelope.kind !== 'assistant-text' || envelope.role !== 'assistant' || envelope.isSynthetic) return null;
-  if (prose.length < 240) return null;
-  const fullFolded = foldCanonical(prose);
-  if (FAKE_APPROVAL_RE.test(fullFolded)) return null;
+type ReportSection = {
+  start: number;
+  end: number;
+  title: string;
+  priority: boolean;
+  isBold: boolean;
+};
 
-  const rawLines = prose.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (rawLines.length < 3) return null;
+type BuiltReportSection = {
+  start: number;
+  priority: boolean;
+  full: string;
+  compact: string;
+};
 
-  type ReportSection = {
-    start: number;
-    end: number;
-    title: string;
-    priority: boolean;
-    isBold: boolean;
-  };
-
+function scanReportSections(rawLines: readonly string[]): {
+  sections: ReportSection[];
+  priorityMdCount: number;
+  boldHeadingCount: number;
+  bulletCount: number;
+} {
   const sections: ReportSection[] = [];
   let priorityMdCount = 0;
   let boldHeadingCount = 0;
@@ -233,115 +233,143 @@ function extractFinalReportCandidate(
   for (let i = 0; i < sections.length; i++) {
     sections[i].end = i + 1 < sections.length ? sections[i + 1].start : rawLines.length;
   }
+  return { sections, priorityMdCount, boldHeadingCount, bulletCount };
+}
 
+function buildSectionSummaries(rawLines: readonly string[], usableSections: readonly ReportSection[]): BuiltReportSection[] {
+  const denseSections = usableSections.length >= 4;
+  const maxBulletsPerSec = denseSections ? 1 : 2;
+  const bulletMaxChars = denseSections ? 150 : 175;
+  const built: BuiltReportSection[] = [];
+  for (const sec of usableSections) {
+    const secBullets: string[] = [];
+    for (let j = sec.start + 1; j < sec.end && secBullets.length < maxBulletsPerSec; j++) {
+      const line = rawLines[j];
+      if (/^#{1,6}\s+/.test(line)) break;
+      if (MD_TABLE_SEPARATOR_RE.test(line)) continue;
+      if (COLON_SUBLABEL_RE.test(line) && j + 1 < sec.end && !/^#{1,6}\s+/.test(rawLines[j + 1])) continue;
+      const stripped = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
+      if (stripped.length < 12) continue;
+      secBullets.push(clipClean(stripped, bulletMaxChars));
+    }
+    if (secBullets.length === 0) continue;
+    const full = normalizeText(`[${sec.title}] ${secBullets.join('; ')}`);
+    const compact = normalizeText(`[${sec.title}] ${secBullets[0]}`);
+    if (full) built.push({ start: sec.start, priority: sec.priority, full, compact });
+  }
+  return built;
+}
+
+function fitSectionBudget(
+  built: readonly BuiltReportSection[],
+  openingPresent: boolean,
+  initialBytes: number,
+  maxSummaryBytes: number,
+): string[] {
+  let usedBytes = initialBytes;
+  const selected: Array<{ start: number; text: string }> = [];
+  const selectedStarts = new Set<number>();
+  const trySelect = (item: BuiltReportSection, maxCount: number): boolean => {
+    if (selected.length >= maxCount || selectedStarts.has(item.start)) return false;
+    const sepBytes = openingPresent || selected.length > 0 ? 3 : 0;
+    for (const text of [item.full, item.compact]) {
+      const need = sepBytes + Buffer.byteLength(text, 'utf8');
+      if (usedBytes + need <= maxSummaryBytes) {
+        selected.push({ start: item.start, text });
+        selectedStarts.add(item.start);
+        usedBytes += need;
+        return true;
+      }
+    }
+    const remaining = maxSummaryBytes - usedBytes - sepBytes;
+    if (remaining < 96) return false;
+    const clipped = normalizeText(clipClean(item.compact, Math.floor(remaining * 0.85)));
+    const clippedNeed = sepBytes + Buffer.byteLength(clipped, 'utf8');
+    if (clipped.length < 24 || usedBytes + clippedNeed > maxSummaryBytes) return false;
+    selected.push({ start: item.start, text: clipped });
+    selectedStarts.add(item.start);
+    usedBytes += clippedNeed;
+    return true;
+  };
+  for (const item of built) if (item.priority) trySelect(item, 4);
+  for (const item of built) if (!item.priority) trySelect(item, 6);
+  selected.sort((a, b) => a.start - b.start);
+  return selected.map((item) => item.text);
+}
+
+function collectFallbackReportLines(
+  rawLines: readonly string[],
+  openingLine: string,
+  summaryParts: string[],
+  initialBytes: number,
+  maxSummaryBytes: number,
+): void {
+  let usedBytes = initialBytes;
+  let added = 0;
+  for (const line of rawLines) {
+    if (line === openingLine || /^#{1,6}\s+/.test(line) || MD_TABLE_SEPARATOR_RE.test(line)) continue;
+    const stripped = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
+    if (stripped.length < 16) continue;
+    const clean = normalizeText(clipClean(stripped, 200));
+    if (!clean) continue;
+    const sep = summaryParts.length > 0 ? ' | ' : '';
+    const need = Buffer.byteLength(sep + clean, 'utf8');
+    if (usedBytes + need > maxSummaryBytes) break;
+    summaryParts.push(clean);
+    usedBytes += need;
+    added += 1;
+    if (added >= 4) break;
+  }
+}
+
+function qualifiesAsFinalReport(
+  priorityMdCount: number,
+  boldHeadingCount: number,
+  bulletCount: number,
+  rawLineCount: number,
+  openingFolded: string,
+  entityCount: number,
+): boolean {
+  if (priorityMdCount > 0) return bulletCount >= 1 || rawLineCount >= 4;
+  if (!FINAL_REPORT_COMPLETION_RE.test(openingFolded)) return false;
+  if (TRANSIENT_PROGRESS_RE.test(openingFolded)) return false;
+  if (DELEGATION_HANDOFF_OPENING_RE.test(openingFolded) && !VERIFIED_CLOSURE_RE.test(openingFolded)) return false;
+  return bulletCount >= 2 || entityCount >= 2 || boldHeadingCount >= 2;
+}
+
+function extractFinalReportCandidate(
+  prose: string,
+  envelope: CaptureEnvelope,
+  baseSrcId: string,
+  targetBytes: number,
+): ExtractedCandidate | null {
+  if (envelope.kind !== 'assistant-text' || envelope.role !== 'assistant' || envelope.isSynthetic) return null;
+  if (prose.length < 240) return null;
+  const fullFolded = foldCanonical(prose);
+  if (FAKE_APPROVAL_RE.test(fullFolded)) return null;
+
+  const rawLines = prose.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (rawLines.length < 3) return null;
+
+  const { sections, priorityMdCount, boldHeadingCount, bulletCount } = scanReportSections(rawLines);
   const openingLine = rawLines.find((l) => !/^#{1,6}\s+/.test(l)) ?? '';
   const openingFolded = foldCanonical(openingLine);
-  const hasCompletionOpening = FINAL_REPORT_COMPLETION_RE.test(openingFolded);
   const entities = extractEntities(prose.slice(0, 4096));
-
-  // Reject transient progress chatter and delegation handoffs when there are no structured report headings.
-  if (priorityMdCount === 0) {
-    if (!hasCompletionOpening) return null;
-    if (TRANSIENT_PROGRESS_RE.test(openingFolded)) return null;
-    if (DELEGATION_HANDOFF_OPENING_RE.test(openingFolded) && !VERIFIED_CLOSURE_RE.test(openingFolded)) return null;
-    if (bulletCount < 2 && entities.length < 2 && boldHeadingCount < 2) return null;
-  } else if (bulletCount < 1 && rawLines.length < 4) {
+  if (!qualifiesAsFinalReport(priorityMdCount, boldHeadingCount, bulletCount, rawLines.length, openingFolded, entities.length)) {
     return null;
   }
 
   const maxSummaryBytes = Math.min(1100, Math.max(384, targetBytes));
-  const openingPart =
-    openingLine && !openingLine.endsWith('?') ? normalizeText(clipClean(openingLine, 220)) : '';
-  let usedBytes = openingPart ? Buffer.byteLength(openingPart, 'utf8') : 0;
-
-  const summaryParts: string[] = [];
-  if (openingPart) summaryParts.push(openingPart);
-
+  const openingPart = openingLine && !openingLine.endsWith('?') ? normalizeText(clipClean(openingLine, 220)) : '';
+  const usedBytes = openingPart ? Buffer.byteLength(openingPart, 'utf8') : 0;
+  const summaryParts: string[] = openingPart ? [openingPart] : [];
   const usableSections = sections.filter((s) => !s.isBold || boldHeadingCount >= 2 || priorityMdCount > 0);
+
   if (usableSections.length > 0) {
-    const denseSections = usableSections.length >= 4;
-    const maxBulletsPerSec = denseSections ? 1 : 2;
-    const bulletMaxChars = denseSections ? 150 : 175;
-
-    type BuiltSection = { start: number; priority: boolean; full: string; compact: string };
-    const built: BuiltSection[] = [];
-    for (const sec of usableSections) {
-      const secBullets: string[] = [];
-      for (let j = sec.start + 1; j < sec.end && secBullets.length < maxBulletsPerSec; j++) {
-        const line = rawLines[j];
-        if (/^#{1,6}\s+/.test(line)) break;
-        if (MD_TABLE_SEPARATOR_RE.test(line)) continue;
-        // Skip label-only lines ending with ':' when another non-heading line follows inside the same section.
-        if (COLON_SUBLABEL_RE.test(line) && j + 1 < sec.end && !/^#{1,6}\s+/.test(rawLines[j + 1])) continue;
-        const stripped = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
-        if (stripped.length < 12) continue;
-        secBullets.push(clipClean(stripped, bulletMaxChars));
-      }
-      if (secBullets.length === 0) continue;
-      const full = normalizeText(`[${sec.title}] ${secBullets.join('; ')}`);
-      const compact = normalizeText(`[${sec.title}] ${secBullets[0]}`);
-      if (full) built.push({ start: sec.start, priority: sec.priority, full, compact });
-    }
-
-    const selected: Array<{ start: number; text: string }> = [];
-    const selectedStarts = new Set<number>();
-    const trySelect = (item: BuiltSection, maxCount: number): boolean => {
-      if (selected.length >= maxCount || selectedStarts.has(item.start)) return false;
-      const sepBytes = openingPart || selected.length > 0 ? 3 : 0; // ' | '
-      const fullNeed = sepBytes + Buffer.byteLength(item.full, 'utf8');
-      if (usedBytes + fullNeed <= maxSummaryBytes) {
-        selected.push({ start: item.start, text: item.full });
-        selectedStarts.add(item.start);
-        usedBytes += fullNeed;
-        return true;
-      }
-      const compactNeed = sepBytes + Buffer.byteLength(item.compact, 'utf8');
-      if (usedBytes + compactNeed <= maxSummaryBytes) {
-        selected.push({ start: item.start, text: item.compact });
-        selectedStarts.add(item.start);
-        usedBytes += compactNeed;
-        return true;
-      }
-      const remaining = maxSummaryBytes - usedBytes - sepBytes;
-      if (remaining >= 96) {
-        const clipped = normalizeText(clipClean(item.compact, Math.floor(remaining * 0.85)));
-        const clippedNeed = sepBytes + Buffer.byteLength(clipped, 'utf8');
-        if (clipped.length >= 24 && usedBytes + clippedNeed <= maxSummaryBytes) {
-          selected.push({ start: item.start, text: clipped });
-          selectedStarts.add(item.start);
-          usedBytes += clippedNeed;
-          return true;
-        }
-      }
-      return false;
-    };
-
-    // Pass 1: Guarantee matched priority report sections (Verification, Implementation, Findings, etc.).
-    for (const item of built) {
-      if (item.priority) trySelect(item, 4);
-    }
-    // Pass 2: Fill remaining budget with custom deliverable/numbered sections in document order.
-    for (const item of built) {
-      if (!item.priority) trySelect(item, 6);
-    }
-    selected.sort((a, b) => a.start - b.start);
-    for (const item of selected) summaryParts.push(item.text);
+    const built = buildSectionSummaries(rawLines, usableSections);
+    summaryParts.push(...fitSectionBudget(built, Boolean(openingPart), usedBytes, maxSummaryBytes));
   } else {
-    let added = 0;
-    for (const line of rawLines) {
-      if (line === openingLine || /^#{1,6}\s+/.test(line) || MD_TABLE_SEPARATOR_RE.test(line)) continue;
-      const stripped = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
-      if (stripped.length < 16) continue;
-      const clean = normalizeText(clipClean(stripped, 200));
-      if (!clean) continue;
-      const sep = summaryParts.length > 0 ? ' | ' : '';
-      const need = Buffer.byteLength(sep + clean, 'utf8');
-      if (usedBytes + need > maxSummaryBytes) break;
-      summaryParts.push(clean);
-      usedBytes += need;
-      added += 1;
-      if (added >= 4) break;
-    }
+    collectFallbackReportLines(rawLines, openingLine, summaryParts, usedBytes, maxSummaryBytes);
   }
 
   const summary = normalizeText(summaryParts.join(' | '));
@@ -413,17 +441,149 @@ function splitUnits(prose: string, maxBytes: number): Array<{ text: string; refO
   return units;
 }
 
-function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): ExtractedCandidate[] {
+interface ToolEvidenceScan {
+  readonly scope: MemoryScope;
+  readonly scopeID: string;
+  readonly srcId: string;
+  readonly cmd: string;
+  readonly testsCount: string | undefined;
+  readonly passCount: string | undefined;
+  readonly failCount: string | undefined;
+  readonly skippedCount: string | undefined;
+  readonly todoCount: string | undefined;
+  readonly cancelledCount: string | undefined;
+  readonly firstErrorLine: string | undefined;
+  readonly hasBailoutOrError: boolean;
+  readonly hasFullZeroFailSummary: boolean;
+}
+
+function passesToolEvidenceGate(envelope: CaptureEnvelope): boolean {
   // Strictly allow VERIFIED_ARTIFACT extraction ONLY from verified, actually executed shell tools
   // correlated to a real callID in the same session.
   const toolName = typeof envelope.toolName === 'string' ? envelope.toolName.trim().toLowerCase() : '';
-  if (!SHELL_TOOL_NAMES.has(toolName)) return [];
-  if (envelope.executed !== true) return [];
-  if (envelope.rawSecretFlag === true) return [];
+  if (!SHELL_TOOL_NAMES.has(toolName)) return false;
+  if (envelope.executed !== true) return false;
+  if (envelope.rawSecretFlag === true) return false;
   const hasCorrelatedCall =
     (typeof envelope.callID === 'string' && envelope.callID.trim().length > 0) ||
     envelope.evidenceRefs.some((r) => r.sessionID === envelope.sessionID && typeof r.callID === 'string' && r.callID.trim().length > 0);
-  if (!hasCorrelatedCall) return [];
+  return hasCorrelatedCall;
+}
+
+function buildToolFailureCandidate(
+  envelope: CaptureEnvelope,
+  targetBytes: number,
+  scan: ToolEvidenceScan,
+  cmdKey: string | undefined,
+): ExtractedCandidate[] {
+  const summary = normalizeText(
+    `Tool failure${scan.cmd ? ` (${scan.cmd})` : ''}${typeof envelope.exitCode === 'number' ? ` exit=${envelope.exitCode}` : ''}${scan.firstErrorLine ? `: ${scan.firstErrorLine}` : ''}`,
+  ).slice(0, Math.min(512, targetBytes));
+  if (summary.length < 16) return [];
+  return [
+    {
+      namespace: envelope.namespace,
+      projectID: envelope.projectID,
+      sessionID: envelope.sessionID,
+      scope: scan.scope,
+      scopeID: scan.scopeID,
+      kind: 'FAILURE',
+      ...(cmdKey ? { key: cmdKey, value: `exit=${envelope.exitCode ?? 'err'}` } : {}),
+      text: summary,
+      polarity: 'negative',
+      conditions: envelope.sourceRevision ? [`rev:${envelope.sourceRevision}`] : [],
+      entities: extractEntities(summary),
+      sourceRole: 'tool',
+      authority: 'VERIFIED_ARTIFACT',
+      evidenceLevel: 'DIRECT',
+      observedAt: envelope.observedAt,
+      sourceTime: envelope.sourceTime,
+      sourceRevision: envelope.sourceRevision,
+      sourceIdentity: `${scan.srcId}:failure`,
+      evidenceRefs: envelope.evidenceRefs,
+      parserReasons: ['TOOL_FAILURE_SUMMARY'],
+    },
+  ];
+}
+
+function buildToolVerificationCandidate(
+  envelope: CaptureEnvelope,
+  targetBytes: number,
+  scan: ToolEvidenceScan,
+  runner: { safe: boolean; piped: boolean; baseCmd: string },
+  cmdKey: string | undefined,
+): ExtractedCandidate | null {
+  // Strict ExecutionProof for VERIFICATION:
+  // requires executed===true, completed status, explicit exitCode===0, non-truncated output, safe recognized runner command,
+  // explicit pass>0, explicit fail===0 (OR verified full zero-fail runner summary line), consistent totals, and zero cancel/bailout.
+  const hasExplicitZeroExit = envelope.exitCode === 0;
+  const passNum = scan.passCount !== undefined ? Number(scan.passCount) : 0;
+  const testsNum = scan.testsCount !== undefined ? Number(scan.testsCount) : undefined;
+  const skipNum = scan.skippedCount !== undefined ? Number(scan.skippedCount) : 0;
+  const todoNum = scan.todoCount !== undefined ? Number(scan.todoCount) : 0;
+  const hasExplicitZeroFail = runner.piped
+    ? scan.failCount !== undefined && Number(scan.failCount) === 0 && !scan.firstErrorLine
+    : (scan.failCount !== undefined && Number(scan.failCount) === 0) ||
+      (scan.failCount === undefined && scan.hasFullZeroFailSummary && !scan.firstErrorLine);
+  const totalsConsistent =
+    testsNum === undefined ||
+    (passNum > 0 && passNum <= testsNum && passNum + skipNum + todoNum === testsNum);
+  const hasConsistentCounts =
+    passNum > 0 &&
+    hasExplicitZeroFail &&
+    (scan.cancelledCount === undefined || Number(scan.cancelledCount) === 0) &&
+    totalsConsistent &&
+    !scan.hasBailoutOrError;
+
+  if (
+    envelope.toolStatus !== 'completed' ||
+    !hasExplicitZeroExit ||
+    envelope.outputTruncated === true ||
+    !runner.safe ||
+    !hasConsistentCounts
+  ) {
+    return null;
+  }
+
+  const summary = normalizeText(
+    `Verification passed${scan.cmd ? ` (${scan.cmd})` : ''}: ${scan.testsCount ? `tests=${scan.testsCount} ` : ''}pass=${scan.passCount} fail=${scan.failCount ?? '0'}${envelope.sourceRevision ? ` @${envelope.sourceRevision}` : ''}`,
+  ).slice(0, Math.min(512, targetBytes));
+  return {
+    namespace: envelope.namespace,
+    projectID: envelope.projectID,
+    sessionID: envelope.sessionID,
+    scope: scan.scope,
+    scopeID: scan.scopeID,
+    kind: 'VERIFICATION',
+    key: cmdKey,
+    value: `pass=${scan.passCount},fail=${scan.failCount ?? '0'}`,
+    text: summary,
+    polarity: 'positive',
+    conditions: envelope.sourceRevision ? [`rev:${envelope.sourceRevision}`] : [],
+    entities: extractEntities(summary),
+    sourceRole: 'tool',
+    authority: 'VERIFIED_ARTIFACT',
+    evidenceLevel: 'DIRECT',
+    observedAt: envelope.observedAt,
+    sourceTime: envelope.sourceTime,
+    sourceRevision: envelope.sourceRevision,
+    sourceIdentity: `${scan.srcId}:verification`,
+    evidenceRefs: envelope.evidenceRefs,
+    parserReasons: ['TOOL_VERIFICATION_SUMMARY'],
+  };
+}
+
+function buildToolOutputCandidates(envelope: CaptureEnvelope, targetBytes: number, scan: ToolEvidenceScan): ExtractedCandidate[] {
+  const isFailed = typeof envelope.exitCode === 'number' && Number.isFinite(envelope.exitCode) && envelope.exitCode !== 0;
+  const runner = parseVerificationRunner(scan.cmd);
+  const cmdKey = verificationCommandKey(runner.baseCmd || scan.cmd);
+  if (isFailed) return buildToolFailureCandidate(envelope, targetBytes, scan, cmdKey);
+  const verified = buildToolVerificationCandidate(envelope, targetBytes, scan, runner, cmdKey);
+  return verified ? [verified] : [];
+}
+
+function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): ExtractedCandidate[] {
+  if (!passesToolEvidenceGate(envelope)) return [];
 
   const raw = typeof envelope.content === 'string' ? envelope.content.slice(0, MAX_EXTRACT_INPUT_CHARS) : '';
   const cmd = typeof envelope.command === 'string' ? normalizeText(envelope.command).slice(0, 200) : '';
@@ -469,101 +629,11 @@ function extractToolEvidence(envelope: CaptureEnvelope, targetBytes: number): Ex
     }
   }
 
-  // Require real executed non-zero shell exitCode for verified FAILURE (never promote unexecuted or tool-wrapper errors).
-  const isFailed = typeof envelope.exitCode === 'number' && Number.isFinite(envelope.exitCode) && envelope.exitCode !== 0;
-  const runner = parseVerificationRunner(cmd);
-  const cmdKey = verificationCommandKey(runner.baseCmd || cmd);
-  if (isFailed) {
-    const summary = normalizeText(
-      `Tool failure${cmd ? ` (${cmd})` : ''}${typeof envelope.exitCode === 'number' ? ` exit=${envelope.exitCode}` : ''}${firstErrorLine ? `: ${firstErrorLine}` : ''}`,
-    ).slice(0, Math.min(512, targetBytes));
-    if (summary.length < 16) return [];
-    return [
-      {
-        namespace: envelope.namespace,
-        projectID: envelope.projectID,
-        sessionID: envelope.sessionID,
-        scope,
-        scopeID,
-        kind: 'FAILURE',
-        ...(cmdKey ? { key: cmdKey, value: `exit=${envelope.exitCode ?? 'err'}` } : {}),
-        text: summary,
-        polarity: 'negative',
-        conditions: envelope.sourceRevision ? [`rev:${envelope.sourceRevision}`] : [],
-        entities: extractEntities(summary),
-        sourceRole: 'tool',
-        authority: 'VERIFIED_ARTIFACT',
-        evidenceLevel: 'DIRECT',
-        observedAt: envelope.observedAt,
-        sourceTime: envelope.sourceTime,
-        sourceRevision: envelope.sourceRevision,
-        sourceIdentity: `${srcId}:failure`,
-        evidenceRefs: envelope.evidenceRefs,
-        parserReasons: ['TOOL_FAILURE_SUMMARY'],
-      },
-    ];
-  }
-
-  // Strict ExecutionProof for VERIFICATION:
-  // requires executed===true, completed status, explicit exitCode===0, non-truncated output, safe recognized runner command,
-  // explicit pass>0, explicit fail===0 (OR verified full zero-fail runner summary line), consistent totals, and zero cancel/bailout.
-  const hasExplicitZeroExit = envelope.exitCode === 0;
-  const passNum = passCount !== undefined ? Number(passCount) : 0;
-  const testsNum = testsCount !== undefined ? Number(testsCount) : undefined;
-  const skipNum = skippedCount !== undefined ? Number(skippedCount) : 0;
-  const todoNum = todoCount !== undefined ? Number(todoCount) : 0;
-  const hasExplicitZeroFail = runner.piped
-    ? failCount !== undefined && Number(failCount) === 0 && !firstErrorLine
-    : (failCount !== undefined && Number(failCount) === 0) ||
-      (failCount === undefined && hasFullZeroFailSummary && !firstErrorLine);
-  const totalsConsistent =
-    testsNum === undefined ||
-    (passNum > 0 && passNum <= testsNum && passNum + skipNum + todoNum === testsNum);
-  const hasConsistentCounts =
-    passNum > 0 &&
-    hasExplicitZeroFail &&
-    (cancelledCount === undefined || Number(cancelledCount) === 0) &&
-    totalsConsistent &&
-    !hasBailoutOrError;
-
-  if (
-    envelope.toolStatus === 'completed' &&
-    hasExplicitZeroExit &&
-    envelope.outputTruncated !== true &&
-    runner.safe &&
-    hasConsistentCounts
-  ) {
-    const summary = normalizeText(
-      `Verification passed${cmd ? ` (${cmd})` : ''}: ${testsCount ? `tests=${testsCount} ` : ''}pass=${passCount} fail=${failCount ?? '0'}${envelope.sourceRevision ? ` @${envelope.sourceRevision}` : ''}`,
-    ).slice(0, Math.min(512, targetBytes));
-    return [
-      {
-        namespace: envelope.namespace,
-        projectID: envelope.projectID,
-        sessionID: envelope.sessionID,
-        scope,
-        scopeID,
-        kind: 'VERIFICATION',
-        key: cmdKey,
-        value: `pass=${passCount},fail=${failCount ?? '0'}`,
-        text: summary,
-        polarity: 'positive',
-        conditions: envelope.sourceRevision ? [`rev:${envelope.sourceRevision}`] : [],
-        entities: extractEntities(summary),
-        sourceRole: 'tool',
-        authority: 'VERIFIED_ARTIFACT',
-        evidenceLevel: 'DIRECT',
-        observedAt: envelope.observedAt,
-        sourceTime: envelope.sourceTime,
-        sourceRevision: envelope.sourceRevision,
-        sourceIdentity: `${srcId}:verification`,
-        evidenceRefs: envelope.evidenceRefs,
-        parserReasons: ['TOOL_VERIFICATION_SUMMARY'],
-      },
-    ];
-  }
-
-  return [];
+  const scan: ToolEvidenceScan = {
+    scope, scopeID, srcId, cmd, testsCount, passCount, failCount, skippedCount,
+    todoCount, cancelledCount, firstErrorLine, hasBailoutOrError, hasFullZeroFailSummary,
+  };
+  return buildToolOutputCandidates(envelope, targetBytes, scan);
 }
 
 export function extractCandidates(
@@ -587,40 +657,8 @@ export function extractCandidates(
 
   // Short approval check runs ONLY when the entire unstripped user message (no quotes/code) is a short approval without '?'.
   const normWhole = normalizeText(prose);
-  if (
-    envelope.kind === 'user-delivered' &&
-    envelope.role === 'user' &&
-    !envelope.isSynthetic &&
-    quotedSegments.length === 0 &&
-    codeBlocks.length === 0 &&
-    normWhole.length <= 64 &&
-    SHORT_APPROVAL_RE.test(foldCanonical(normWhole))
-  ) {
-    return [
-      {
-        namespace: envelope.namespace,
-        projectID: envelope.projectID,
-        sessionID: envelope.sessionID,
-        scope: 'session',
-        scopeID: envelope.sessionID,
-        kind: 'DECISION',
-        text: normWhole,
-        rawQuote: normWhole,
-        polarity: 'positive',
-        conditions: [],
-        entities: [],
-        sourceRole: 'user',
-        authority: 'USER_EXPLICIT',
-        evidenceLevel: 'DIRECT',
-        observedAt: envelope.observedAt,
-        sourceTime: envelope.sourceTime,
-        sourceRevision: envelope.sourceRevision,
-        isShortApproval: true,
-        sourceIdentity: `${baseSrcId}:0`,
-        evidenceRefs: envelope.evidenceRefs,
-        parserReasons: ['USER_SHORT_APPROVAL'],
-      },
-    ];
+  if (isShortApprovalEnvelope(envelope, quotedSegments, codeBlocks, normWhole)) {
+    return [buildShortApprovalCandidate(envelope, baseSrcId, normWhole)];
   }
 
   const reportCandidate = extractFinalReportCandidate(prose, envelope, baseSrcId, targetBytes);
@@ -634,121 +672,193 @@ export function extractCandidates(
 
   for (const unit of units) {
     if (candidates.length >= MAX_CANDIDATES_PER_ENVELOPE) break;
-    const text = normalizeText(unit.text);
-    if (text.length < 8) continue;
-    const unquoted = normalizeText(maskInlineQuotesAndCode(text));
-    const lower = foldCanonical(unquoted);
-    const intent = classifyIntent(text, unquoted);
-    const polarity = detectPolarity(unquoted);
-    const conditions = extractConditions(unquoted);
-    const entities = extractEntities(text);
-    const { scope, scopeID } = inferScope(unquoted, envelope.sessionID, envelope.projectID);
-
-    let kind: MemoryKind | null = null;
-    let authority: Authority = 'AGENT_OBSERVATION';
-    let evidenceLevel: EvidenceLevel = 'REPORTED';
-    let isProposal = false;
-    const parserReasons: string[] = [];
-
-    if (envelope.kind === 'user-delivered' && envelope.role === 'user' && !envelope.isSynthetic) {
-      // Questions, inline quotes, examples, and hypotheticals NEVER become USER_EXPLICIT directives.
-      if (intent === 'QUESTION' || intent === 'QUOTE_EXAMPLE' || intent === 'HYPOTHETICAL' || intent === 'AMBIGUOUS') {
-        continue;
-      }
-      authority = 'USER_EXPLICIT';
-      evidenceLevel = 'DIRECT';
-      if (intent === 'REVOCATION') {
-        kind = 'CONSTRAINT';
-        parserReasons.push('USER_REVOCATION_SIGNAL');
-      } else if (USER_CONSTRAINT_RE.test(lower)) {
-        kind = 'CONSTRAINT';
-        parserReasons.push('USER_CONSTRAINT_SIGNAL');
-      } else if (USER_PREFERENCE_RE.test(lower)) {
-        kind = 'PREFERENCE';
-        parserReasons.push('USER_PREFERENCE_SIGNAL');
-      } else if (USER_DECISION_RE.test(lower)) {
-        kind = 'DECISION';
-        parserReasons.push('USER_DECISION_SIGNAL');
-      } else if (SAFE_CONFIG_KEY_RE.test(unquoted)) {
-        kind = 'DECISION';
-        parserReasons.push('USER_CONFIG_SIGNAL');
-      }
-    } else if (envelope.kind === 'assistant-text' && envelope.role === 'assistant') {
-      const lowerFull = foldCanonical(text);
-      // Assistant text NEVER gets USER_EXPLICIT authority, even if it claims "user approved" or "per user approval".
-      // String anchors (file:line / TS1234) are NOT proof: assistant claims stay REPORTED until corroborated by real artifact join.
-      if (FAKE_APPROVAL_RE.test(lowerFull)) {
-        kind = 'OBSERVATION';
-        authority = 'AGENT_OBSERVATION';
-        evidenceLevel = 'REPORTED';
-        parserReasons.push('ASSISTANT_UNVERIFIED_APPROVAL_CLAIM');
-      } else if (ASSISTANT_LESSON_RE.test(lowerFull) && !IN_PROGRESS_DIAGNOSTIC_RE.test(lowerFull)) {
-        kind = 'LESSON';
-        authority = 'AGENT_OBSERVATION';
-        evidenceLevel = 'REPORTED';
-        parserReasons.push('ASSISTANT_LESSON_SIGNAL');
-      } else if (ASSISTANT_ARCH_RE.test(lowerFull) && !IN_PROGRESS_DIAGNOSTIC_RE.test(lowerFull)) {
-        kind = 'ARCHITECTURE';
-        authority = 'AGENT_OBSERVATION';
-        evidenceLevel = 'REPORTED';
-        parserReasons.push('ASSISTANT_ARCH_SIGNAL');
-      } else if (ASSISTANT_PROPOSAL_RE.test(lowerFull)) {
-        kind = 'DECISION';
-        authority = 'AGENT_PROPOSAL';
-        evidenceLevel = 'REPORTED';
-        isProposal = true;
-        parserReasons.push('ASSISTANT_PROPOSAL_SIGNAL');
-      } else if (ASSISTANT_WORKING_RE.test(lowerFull)) {
-        kind = 'WORKING_STATE';
-        authority = 'AGENT_OBSERVATION';
-        evidenceLevel = 'REPORTED';
-        parserReasons.push('ASSISTANT_WORKING_STATE');
-      } else if (entities.length >= 2) {
-        kind = 'REFERENCE';
-        authority = 'AGENT_OBSERVATION';
-        evidenceLevel = 'REPORTED';
-        parserReasons.push('ASSISTANT_ENTITY_REFERENCE');
-      }
-    } else if (envelope.isSynthetic) {
-      authority = 'UNTRUSTED_EXTERNAL';
-      evidenceLevel = 'UNKNOWN';
-      kind = 'OBSERVATION';
-      parserReasons.push('SYNTHETIC_MESSAGE');
-    }
-
-    if (!kind) continue;
-    const { key, value } = inferTypedKeyValue(unquoted, text, kind, polarity, intent);
-    const isRefOnly = unit.refOnly || envelopeTruncated;
-    if (isRefOnly) parserReasons.push('OVERSIZED_UNIT_REF_ONLY');
-
-    candidates.push({
-      namespace: envelope.namespace,
-      projectID: envelope.projectID,
-      sessionID: envelope.sessionID,
-      scope,
-      scopeID,
-      kind,
-      intent,
-      ...(key ? { key } : {}),
-      ...(value ? { value } : {}),
-      text,
-      rawQuote: text.slice(0, 240),
-      polarity,
-      conditions,
-      entities,
-      sourceRole: envelope.role,
-      authority,
-      evidenceLevel,
-      observedAt: envelope.observedAt,
-      sourceTime: envelope.sourceTime,
-      sourceRevision: envelope.sourceRevision,
-      ...(isProposal ? { isProposal: true } : {}),
-      ...(isRefOnly ? { refOnly: true } : {}),
-      sourceIdentity: `${baseSrcId}:${unitIdx++}`,
-      evidenceRefs: envelope.evidenceRefs,
-      parserReasons,
-    });
+    const candidate = buildUnitCandidate(envelope, unit, baseSrcId, unitIdx, envelopeTruncated);
+    if (candidate === null || candidate === 'skip') continue;
+    candidates.push(candidate);
+    unitIdx += 1;
   }
 
   return candidates;
+}
+
+interface UnitClassification {
+  readonly kind: MemoryKind;
+  readonly authority: Authority;
+  readonly evidenceLevel: EvidenceLevel;
+  readonly isProposal: boolean;
+  readonly parserReasons: string[];
+}
+
+const SKIP_UNIT = 'skip' as const;
+
+function isShortApprovalEnvelope(
+  envelope: CaptureEnvelope,
+  quotedSegments: readonly string[],
+  codeBlocks: readonly string[],
+  normWhole: string,
+): boolean {
+  return envelope.kind === 'user-delivered' &&
+    envelope.role === 'user' &&
+    !envelope.isSynthetic &&
+    quotedSegments.length === 0 &&
+    codeBlocks.length === 0 &&
+    normWhole.length <= 64 &&
+    SHORT_APPROVAL_RE.test(foldCanonical(normWhole));
+}
+
+function buildShortApprovalCandidate(envelope: CaptureEnvelope, baseSrcId: string, text: string): ExtractedCandidate {
+  return {
+    namespace: envelope.namespace,
+    projectID: envelope.projectID,
+    sessionID: envelope.sessionID,
+    scope: 'session',
+    scopeID: envelope.sessionID,
+    kind: 'DECISION',
+    text,
+    rawQuote: text,
+    polarity: 'positive',
+    conditions: [],
+    entities: [],
+    sourceRole: 'user',
+    authority: 'USER_EXPLICIT',
+    evidenceLevel: 'DIRECT',
+    observedAt: envelope.observedAt,
+    sourceTime: envelope.sourceTime,
+    sourceRevision: envelope.sourceRevision,
+    isShortApproval: true,
+    sourceIdentity: `${baseSrcId}:0`,
+    evidenceRefs: envelope.evidenceRefs,
+    parserReasons: ['USER_SHORT_APPROVAL'],
+  };
+}
+
+function classifyUserUnit(
+  unquoted: string,
+  lower: string,
+  intent: IntentClass,
+): UnitClassification | typeof SKIP_UNIT | null {
+  // Questions, inline quotes, examples, and hypotheticals NEVER become USER_EXPLICIT directives.
+  if (intent === 'QUESTION' || intent === 'QUOTE_EXAMPLE' || intent === 'HYPOTHETICAL' || intent === 'AMBIGUOUS') {
+    return SKIP_UNIT;
+  }
+  const parserReasons: string[] = [];
+  let kind: MemoryKind | null = null;
+  if (intent === 'REVOCATION') {
+    kind = 'CONSTRAINT';
+    parserReasons.push('USER_REVOCATION_SIGNAL');
+  } else if (USER_CONSTRAINT_RE.test(lower)) {
+    kind = 'CONSTRAINT';
+    parserReasons.push('USER_CONSTRAINT_SIGNAL');
+  } else if (USER_PREFERENCE_RE.test(lower)) {
+    kind = 'PREFERENCE';
+    parserReasons.push('USER_PREFERENCE_SIGNAL');
+  } else if (USER_DECISION_RE.test(lower)) {
+    kind = 'DECISION';
+    parserReasons.push('USER_DECISION_SIGNAL');
+  } else if (SAFE_CONFIG_KEY_RE.test(unquoted)) {
+    kind = 'DECISION';
+    parserReasons.push('USER_CONFIG_SIGNAL');
+  }
+  if (!kind) return null;
+  return { kind, authority: 'USER_EXPLICIT', evidenceLevel: 'DIRECT', isProposal: false, parserReasons };
+}
+
+function classifyAssistantUnit(text: string, entities: readonly string[]): UnitClassification | null {
+  const lowerFull = foldCanonical(text);
+  // Assistant text NEVER gets USER_EXPLICIT authority, even if it claims "user approved" or "per user approval".
+  // String anchors (file:line / TS1234) are NOT proof: assistant claims stay REPORTED until corroborated by real artifact join.
+  if (FAKE_APPROVAL_RE.test(lowerFull)) {
+    return { kind: 'OBSERVATION', authority: 'AGENT_OBSERVATION', evidenceLevel: 'REPORTED', isProposal: false, parserReasons: ['ASSISTANT_UNVERIFIED_APPROVAL_CLAIM'] };
+  }
+  if (ASSISTANT_LESSON_RE.test(lowerFull) && !IN_PROGRESS_DIAGNOSTIC_RE.test(lowerFull)) {
+    return { kind: 'LESSON', authority: 'AGENT_OBSERVATION', evidenceLevel: 'REPORTED', isProposal: false, parserReasons: ['ASSISTANT_LESSON_SIGNAL'] };
+  }
+  if (ASSISTANT_ARCH_RE.test(lowerFull) && !IN_PROGRESS_DIAGNOSTIC_RE.test(lowerFull)) {
+    return { kind: 'ARCHITECTURE', authority: 'AGENT_OBSERVATION', evidenceLevel: 'REPORTED', isProposal: false, parserReasons: ['ASSISTANT_ARCH_SIGNAL'] };
+  }
+  if (ASSISTANT_PROPOSAL_RE.test(lowerFull)) {
+    return { kind: 'DECISION', authority: 'AGENT_PROPOSAL', evidenceLevel: 'REPORTED', isProposal: true, parserReasons: ['ASSISTANT_PROPOSAL_SIGNAL'] };
+  }
+  if (ASSISTANT_WORKING_RE.test(lowerFull)) {
+    return { kind: 'WORKING_STATE', authority: 'AGENT_OBSERVATION', evidenceLevel: 'REPORTED', isProposal: false, parserReasons: ['ASSISTANT_WORKING_STATE'] };
+  }
+  if (entities.length >= 2) {
+    return { kind: 'REFERENCE', authority: 'AGENT_OBSERVATION', evidenceLevel: 'REPORTED', isProposal: false, parserReasons: ['ASSISTANT_ENTITY_REFERENCE'] };
+  }
+  return null;
+}
+
+function classifySyntheticUnit(): UnitClassification {
+  return { kind: 'OBSERVATION', authority: 'UNTRUSTED_EXTERNAL', evidenceLevel: 'UNKNOWN', isProposal: false, parserReasons: ['SYNTHETIC_MESSAGE'] };
+}
+
+function classifyUnit(
+  envelope: CaptureEnvelope,
+  text: string,
+  unquoted: string,
+  lower: string,
+  intent: IntentClass,
+  entities: readonly string[],
+): UnitClassification | typeof SKIP_UNIT | null {
+  if (envelope.kind === 'user-delivered' && envelope.role === 'user' && !envelope.isSynthetic) {
+    return classifyUserUnit(unquoted, lower, intent);
+  }
+  if (envelope.kind === 'assistant-text' && envelope.role === 'assistant') {
+    return classifyAssistantUnit(text, entities);
+  }
+  if (envelope.isSynthetic) return classifySyntheticUnit();
+  return null;
+}
+
+function buildUnitCandidate(
+  envelope: CaptureEnvelope,
+  unit: { text: string; refOnly: boolean },
+  baseSrcId: string,
+  unitIdx: number,
+  envelopeTruncated: boolean,
+): ExtractedCandidate | typeof SKIP_UNIT | null {
+  const text = normalizeText(unit.text);
+  if (text.length < 8) return SKIP_UNIT;
+  const unquoted = normalizeText(maskInlineQuotesAndCode(text));
+  const lower = foldCanonical(unquoted);
+  const intent = classifyIntent(text, unquoted);
+  const polarity = detectPolarity(unquoted);
+  const conditions = extractConditions(unquoted);
+  const entities = extractEntities(text);
+  const { scope, scopeID } = inferScope(unquoted, envelope.sessionID, envelope.projectID);
+  const classification = classifyUnit(envelope, text, unquoted, lower, intent, entities);
+  if (classification === SKIP_UNIT || classification === null) return classification;
+
+  const { kind, authority, evidenceLevel, isProposal, parserReasons } = classification;
+  const { key, value } = inferTypedKeyValue(unquoted, text, kind, polarity, intent);
+  const isRefOnly = unit.refOnly || envelopeTruncated;
+  if (isRefOnly) parserReasons.push('OVERSIZED_UNIT_REF_ONLY');
+
+  return {
+    namespace: envelope.namespace,
+    projectID: envelope.projectID,
+    sessionID: envelope.sessionID,
+    scope,
+    scopeID,
+    kind,
+    intent,
+    ...(key ? { key } : {}),
+    ...(value ? { value } : {}),
+    text,
+    rawQuote: text.slice(0, 240),
+    polarity,
+    conditions,
+    entities,
+    sourceRole: envelope.role,
+    authority,
+    evidenceLevel,
+    observedAt: envelope.observedAt,
+    sourceTime: envelope.sourceTime,
+    sourceRevision: envelope.sourceRevision,
+    ...(isProposal ? { isProposal: true } : {}),
+    ...(isRefOnly ? { refOnly: true } : {}),
+    sourceIdentity: `${baseSrcId}:${unitIdx}`,
+    evidenceRefs: envelope.evidenceRefs,
+    parserReasons,
+  };
 }

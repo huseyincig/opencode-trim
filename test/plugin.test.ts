@@ -115,3 +115,74 @@ test('control: confirmed root session still prunes at critical pressure',async()
 test('control: pruneSubagents always prunes regardless of lookup failure',async()=>{
   assert.ok(await runLookupScenario(undefined,'always')>0);
 });
+
+// Regression: compaction cleanup must clear `nativeSeeded` too, otherwise the
+// next turn skips the one-shot reseed (`!nativeBySession.has && !nativeSeeded.has`)
+// and loses real provider tokens until a step.ended arrives.
+function compactionChannel() {
+  const queue: any[] = [];
+  const waiters: Array<(result: any) => void> = [];
+  const state = { nextCalls: 0 };
+  const stream = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          state.nextCalls += 1;
+          if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
+          return new Promise((resolve) => waiters.push(resolve));
+        },
+        return() { return Promise.resolve({ value: undefined, done: true }); },
+      };
+    },
+  };
+  return {
+    state,
+    subscribe() { return stream; },
+    push(event: any) {
+      const waiter = waiters.shift();
+      if (waiter) waiter({ value: event, done: false });
+      else queue.push(event);
+    },
+  };
+}
+function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const tick = () => {
+      if (predicate()) return resolve();
+      if (Date.now() - started > timeoutMs) return reject(new Error('timed out waiting for the event pump'));
+      setTimeout(tick, 5);
+    };
+    tick();
+  });
+}
+test('post-compaction native reseed fires on the first turn after compaction',async()=>{
+  const channel = compactionChannel();
+  let contextCb: any;
+  let contextReads = 0;
+  const ctx: any = {
+    options: { maxTokens:'250k', pruneSubagents:'never', protectRecentMessages:4, protectRecentTokens:1024, keepRecentToolResults:1, pruneAfterToolChars:10000, pruneMinResultChars:200, prunePreviewLines:0, tui:{enabled:false}, memory:{enabled:false} },
+    model: { list: async () => ({ data: [] }) },
+    tool: { hook: async () => ({ dispose: async () => {} }) },
+    session: {
+      hook: async (name: string, fn: any) => { if (name === 'context') contextCb = fn; return { dispose: async () => {} }; },
+      get: async ({ sessionID }: any) => ({ id: sessionID }),
+      context: async () => {
+        contextReads += 1;
+        return [{ id:'m-end', type:'assistant', tokens:{ input:1200, cache:{ read:64000, write:0 } } }];
+      },
+    },
+    event: { subscribe: () => channel.subscribe() },
+  };
+  const stop = await setupTrim(ctx);
+  const model = { providerID:'p', id:'m' };
+  const messages = [{ id:'u1', role:'user', content:[{ type:'text', text:'hello' }] }];
+  await contextCb({ sessionID:'ses_reseed', model, tools:{}, system:[], messages });
+  assert.equal(contextReads, 1, 'first turn seeds native tokens from session.context');
+  await waitFor(() => channel.state.nextCalls >= 1);
+  channel.push({ type:'session.compaction.ended', data:{ sessionID:'ses_reseed' } });
+  await waitFor(() => channel.state.nextCalls >= 2);
+  await contextCb({ sessionID:'ses_reseed', model, tools:{}, system:[], messages });
+  assert.equal(contextReads, 2, 'native tokens must reseed again after compaction');
+  await stop();
+});

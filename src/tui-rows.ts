@@ -5,27 +5,19 @@ import { contextMetrics, historyOf, nativeLimitOf, nativeOf, totalSaved } from "
 
 export const SECTION_TITLES: Record<string, string> = { context: "Context", optimization: "Optimization", compaction: "Compaction", memory: "Memory" }
 
-export function buildRows(raw: any, now: number = Date.now(), options: any = {}): any[] {
-  const native = nativeOf(options)
-  const nativeLimit = nativeLimitOf(options)
-  const snap = normalizeSnapshot(raw)
-  const rows: any[] = []
-  const row = (section: string, key: string, label: string, value: string, tone: string = "base", extra: { line?: string } = {}) =>
-    rows.push({ section, key, kind: "stat", label, value, text: value, tone, line: extra.line ?? (label + " " + value).trim() })
-  if (!snap) {
-    row("context", "ctx", "--", "--", "muted", { line: "-- --" })
-    return rows
-  }
+function contextRows(row: any, snap: any, native: any, nativeLimit: any): void {
   const c = snap.context
   const cm = contextMetrics(snap, native, nativeLimit)
-  if (c.known || native !== null) {
-    const est = native !== null ? fmtCount(native) : c.estimatedTokens !== null ? "~" + fmtCount(c.estimatedTokens) : "--"
-    const limV = native !== null ? (nativeLimit ?? c.limitTokens) : c.limitTokens
-    const lim = limV !== null && limV > 0 ? fmtCount(limV) : "--"
-    const pct = cm ? cm.percent + "%" : "--"
-    row("context", "ctx", pct, est === "--" ? "--" : `${est}/${lim}`, !cm ? "muted" : cm.over ? "warning" : "base")
-    if (cm && cm.over) row("context", "over", "over", (native !== null ? "" : "~") + fmtCount(cm.over), "warning")
-  }
+  if (!(c.known || native !== null)) return
+  const est = native !== null ? fmtCount(native) : c.estimatedTokens !== null ? "~" + fmtCount(c.estimatedTokens) : "--"
+  const limV = native !== null ? (nativeLimit ?? c.limitTokens) : c.limitTokens
+  const lim = limV !== null && limV > 0 ? fmtCount(limV) : "--"
+  const pct = cm ? cm.percent + "%" : "--"
+  row("context", "ctx", pct, est === "--" ? "--" : `${est}/${lim}`, !cm ? "muted" : cm.over ? "warning" : "base")
+  if (cm && cm.over) row("context", "over", "over", (native !== null ? "" : "~") + fmtCount(cm.over), "warning")
+}
+
+function optimizationRows(row: any, snap: any): void {
   const act = (k: boolean, runs: number | null, unit: string, sav: number | null): string | null => {
     if (!k || !runs) return null
     return `${fmtCount(runs)} ${unit}` + (sav ? " -" + fmtChars(sav) : "")
@@ -39,6 +31,9 @@ export function buildRows(raw: any, now: number = Date.now(), options: any = {})
   const policy = deriveCachePolicy(snap)
   if (policy) row("optimization", "cache", "cache", policy)
   else if (snap.pruning.known && snap.pruning.calls) row("optimization", "cache", "cache", "--", "muted")
+}
+
+function compactionRows(row: any, snap: any, options: any): void {
   const k = snap.compaction
   const ck = k.known
   if (k.running === true) row("compaction", "running", "compact", "running", "warning")
@@ -66,6 +61,9 @@ export function buildRows(raw: any, now: number = Date.now(), options: any = {})
       row("compaction", "last", "last", `${fmtAge(Math.max(0, ref - hist.lastAt))} ago${hist.lastReason ? " " + hist.lastReason : ""}`)
     }
   }
+}
+
+function memoryRows(row: any, snap: any): void {
   const m = snap.memory
   if (m.error) row("memory", "mem", "memory", "error " + m.error, "error")
   else if (m.enabled === false) row("memory", "mem", "memory", "off", "muted")
@@ -76,6 +74,23 @@ export function buildRows(raw: any, now: number = Date.now(), options: any = {})
     row("memory", "mem", `${fmtCount(m.summaries ?? 0)} summaries`, parts.join(" | "))
   } else if (m.enabled === true) row("memory", "mem", "memory", "idle", "muted")
   else row("memory", "mem", "memory", "--", "muted")
+}
+
+export function buildRows(raw: any, now: number = Date.now(), options: any = {}): any[] {
+  const native = nativeOf(options)
+  const nativeLimit = nativeLimitOf(options)
+  const snap = normalizeSnapshot(raw)
+  const rows: any[] = []
+  const row = (section: string, key: string, label: string, value: string, tone: string = "base", extra: { line?: string } = {}) =>
+    rows.push({ section, key, kind: "stat", label, value, text: value, tone, line: extra.line ?? (label + " " + value).trim() })
+  if (!snap) {
+    row("context", "ctx", "--", "--", "muted", { line: "-- --" })
+    return rows
+  }
+  contextRows(row, snap, native, nativeLimit)
+  optimizationRows(row, snap)
+  compactionRows(row, snap, options)
+  memoryRows(row, snap)
   return rows
 }
 

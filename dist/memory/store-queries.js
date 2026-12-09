@@ -197,21 +197,40 @@ export function createTameQueries(db, isClosed) {
                 return;
             recordAccessStmt.run(now, namespace, id, now, ACCESS_COOLDOWN_MS);
         },
-        recordAccessBatch(namespace, ids, now = Date.now()) {
+        recordAccessBatch(namespace, ids, now = Date.now(), onError) {
             if (isClosed() || ids.length === 0)
-                return;
-            db.exec('BEGIN IMMEDIATE');
+                return false;
+            try {
+                db.exec('BEGIN IMMEDIATE');
+            }
+            catch (err) {
+                if (onError) {
+                    try {
+                        onError(err);
+                    }
+                    catch { }
+                }
+                return false;
+            }
             try {
                 for (const id of ids) {
                     recordAccessStmt.run(now, namespace, id, now, ACCESS_COOLDOWN_MS);
                 }
                 db.exec('COMMIT');
+                return true;
             }
-            catch {
+            catch (err) {
                 try {
                     db.exec('ROLLBACK');
                 }
                 catch { }
+                if (onError) {
+                    try {
+                        onError(err);
+                    }
+                    catch { }
+                }
+                return false;
             }
         },
         getCursor(namespace, sessionID, streamKind = 'events') {

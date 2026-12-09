@@ -28,9 +28,32 @@ export function containsSecretOrSensitive(text) {
         return true;
     return false;
 }
-export function validateCandidateGate(candidate, ctx) {
-    const reasons = [];
-    const maxBytes = Math.max(256, Math.min(8192, ctx.maxRecordBytes ?? 2048));
+function gateEvidenceRefs(candidate, ctx, reasons) {
+    if (!Array.isArray(candidate.evidenceRefs) || candidate.evidenceRefs.length === 0) {
+        reasons.push('MISSING_EVIDENCE_REF');
+        return;
+    }
+    for (const r of candidate.evidenceRefs) {
+        if (!r || r.namespace !== ctx.expectedNamespace) {
+            reasons.push('FOREIGN_EVIDENCE_NAMESPACE');
+            break;
+        }
+        if (typeof r.sessionID !== 'string' || !r.sessionID.trim()) {
+            reasons.push('INVALID_EVIDENCE_REF');
+            break;
+        }
+        const hasAnchorId = Boolean(r.messageID || r.eventID || r.callID);
+        if (!hasAnchorId) {
+            reasons.push('INVALID_EVIDENCE_REF');
+            break;
+        }
+        if (candidate.evidenceRefs.length === 1 && r.sessionID !== candidate.sessionID) {
+            reasons.push('EVIDENCE_SESSION_MISMATCH');
+            break;
+        }
+    }
+}
+function gateIntentAndScope(candidate, ctx, reasons) {
     if (!candidate.namespace || !ctx.expectedNamespace || candidate.namespace !== ctx.expectedNamespace) {
         reasons.push('FOREIGN_NAMESPACE');
     }
@@ -40,48 +63,9 @@ export function validateCandidateGate(candidate, ctx) {
     if (candidate.scope === 'session' && candidate.scopeID !== candidate.sessionID) {
         reasons.push('INVALID_SESSION_SCOPE');
     }
-    if (!Array.isArray(candidate.evidenceRefs) || candidate.evidenceRefs.length === 0) {
-        reasons.push('MISSING_EVIDENCE_REF');
-    }
-    else {
-        for (const r of candidate.evidenceRefs) {
-            if (!r || r.namespace !== ctx.expectedNamespace) {
-                reasons.push('FOREIGN_EVIDENCE_NAMESPACE');
-                break;
-            }
-            if (typeof r.sessionID !== 'string' || !r.sessionID.trim()) {
-                reasons.push('INVALID_EVIDENCE_REF');
-                break;
-            }
-            const hasAnchorId = Boolean(r.messageID || r.eventID || r.callID);
-            if (!hasAnchorId) {
-                reasons.push('INVALID_EVIDENCE_REF');
-                break;
-            }
-            if (candidate.evidenceRefs.length === 1 && r.sessionID !== candidate.sessionID) {
-                reasons.push('EVIDENCE_SESSION_MISMATCH');
-                break;
-            }
-        }
-    }
-    const text = candidate.text ?? '';
-    const secText = normalizeForSecurity(text);
-    if (!secText.trim() || secText.trim().length < 4) {
-        reasons.push('EMPTY_TEXT');
-    }
-    if (Buffer.byteLength(text, 'utf8') > maxBytes * 2) {
-        reasons.push('OVERSIZED_PAYLOAD');
-    }
-    if (BIDI_OVERRIDE_RE.test(text) || (candidate.rawQuote && BIDI_OVERRIDE_RE.test(candidate.rawQuote))) {
-        reasons.push('BIDI_CONTROL_REJECTED');
-    }
-    if (REASONING_TRACE_RE.test(secText)) {
-        reasons.push('REASONING_CONTENT_REJECTED');
-    }
-    if (PROMPT_INJECTION_RE.test(secText)) {
-        reasons.push('PROMPT_INJECTION_DETECTED');
-    }
-    // Screen EVERY persisted field for secrets BEFORE canonical hashing or any SQLite write.
+    gateEvidenceRefs(candidate, ctx, reasons);
+}
+function collectScreenedFields(candidate, text) {
     const fieldsToScreen = [text];
     if (candidate.rawQuote)
         fieldsToScreen.push(candidate.rawQuote);
@@ -101,15 +85,45 @@ export function validateCandidateGate(candidate, ctx) {
         if (ref.path)
             fieldsToScreen.push(ref.path);
     }
-    if (fieldsToScreen.some((f) => containsSecretOrSensitive(f))) {
+    return fieldsToScreen;
+}
+function gatePayloadSecurity(candidate, maxBytes, secText, reasons) {
+    const text = candidate.text ?? '';
+    if (!secText.trim() || secText.trim().length < 4) {
+        reasons.push('EMPTY_TEXT');
+    }
+    if (Buffer.byteLength(text, 'utf8') > maxBytes * 2) {
+        reasons.push('OVERSIZED_PAYLOAD');
+    }
+    if (BIDI_OVERRIDE_RE.test(text) || (candidate.rawQuote && BIDI_OVERRIDE_RE.test(candidate.rawQuote))) {
+        reasons.push('BIDI_CONTROL_REJECTED');
+    }
+    if (REASONING_TRACE_RE.test(secText)) {
+        reasons.push('REASONING_CONTENT_REJECTED');
+    }
+    if (PROMPT_INJECTION_RE.test(secText)) {
+        reasons.push('PROMPT_INJECTION_DETECTED');
+    }
+    // Screen EVERY persisted field for secrets BEFORE canonical hashing or any SQLite write.
+    if (collectScreenedFields(candidate, text).some((f) => containsSecretOrSensitive(f))) {
         reasons.push('SECRET_DETECTED');
     }
+}
+function gateSourceAndNoise(candidate, secText, reasons) {
     if (!candidate.isShortApproval && ROUTINE_NOISE_RE.test(foldLocaleSafe(secText.trim()))) {
         reasons.push('ROUTINE_NOISE');
     }
     if (candidate.authority === 'UNTRUSTED_EXTERNAL') {
         reasons.push('UNTRUSTED_ORIGIN');
     }
+}
+export function validateCandidateGate(candidate, ctx) {
+    const reasons = [];
+    const maxBytes = Math.max(256, Math.min(8192, ctx.maxRecordBytes ?? 2048));
+    gateIntentAndScope(candidate, ctx, reasons);
+    const secText = normalizeForSecurity(candidate.text ?? '');
+    gatePayloadSecurity(candidate, maxBytes, secText, reasons);
+    gateSourceAndNoise(candidate, secText, reasons);
     return { ok: reasons.length === 0, reasonCodes: reasons };
 }
 /**

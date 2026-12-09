@@ -1,4 +1,4 @@
-import { splitLines, isImportant, familyLimits } from "./util.js";
+import { splitLines, isImportant, finishProgress } from "./util.js";
 /** docker: strip pull/build layer progress; keep errors, failing steps, image ids/digests and final status. */
 export const id = "docker";
 export const priority = 60;
@@ -13,15 +13,6 @@ const NOISE = [
     /^[ \t]{0,32}\[?[=>.-]{6,64}\]?[ \t]{1,16}[\d.]{1,12}[ \t]?[kMG]?B\/[\d.]{1,12}[ \t]?[kMG]?B[ \t]*$/,
 ];
 export function match(ctx) { return ctx.program === "docker" || ctx.program === "docker-compose" || ctx.program === "podman"; }
-function finish(text, kept, dropped, tool, ctx) {
-    const { maxLines, maxChars } = familyLimits(ctx);
-    if (dropped < 2)
-        return text;
-    if (kept.length > maxLines - 2)
-        return text;
-    const out = `[${dropped} ${tool} progress rows omitted]\n${kept.join("\n")}`;
-    return out.length > maxChars || out.split("\n").length > maxLines ? text : out;
-}
 export function compress(text, ctx) {
     if (typeof text !== "string" || !SUMMARY_ROW.test(text))
         return text;
@@ -34,5 +25,5 @@ export function compress(text, ctx) {
         }
         kept.push(line);
     }
-    return finish(text, kept, dropped, "docker", ctx);
+    return finishProgress(text, kept, dropped, "docker", ctx);
 }

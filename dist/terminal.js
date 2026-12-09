@@ -1,7 +1,7 @@
 import { skipPrefixWords } from "./git.js";
-import { SUMMARY as D_SUMMARY, FAILURE as D_FAILURE, WARNING as D_WARNING, STACK as D_STACK, CODE as D_CODE, SUCCESS_ROW, isImportantLine } from "./diagnostics.js";
+import { SUMMARY as D_SUMMARY, SUMMARY_LOOSE, FAILURE as D_FAILURE, WARNING as D_WARNING, STACK as D_STACK, CODE as D_CODE, SUCCESS_ROW, isImportantLine } from "./diagnostics.js";
 const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)|[PX^_][\s\S]{0,4096}?\x1b\\|[@-_])/g;
-export const SUMMARY = /(?:^\s*(?:Test Files|Test Suites:|Tests|Ran|BUILD\s+(?:SUCCESSFUL|FAILED)|Found\s+\d+\s+errors?|Checked\s+\d+\s+files?|Code style|Successfully installed|Installed\s+\d+\s+packages?|=+\s*\d+\s+(?:passed|failed)|exit\s*(?:code|status)|finished|completed|success|done)\b|\b\d+\s+(?:passed|failed|skipped|errors?|warnings?)\b)/im;
+export const SUMMARY = SUMMARY_LOOSE;
 /** Central rule: failure/warning/summary/stack/anchor/code lines (unified with src/diagnostics.ts). */
 export function importantLine(line) {
     if (D_FAILURE.test(line) || D_WARNING.test(line) || SUMMARY.test(line) || D_STACK.test(line) || D_SUMMARY.test(line))
@@ -110,7 +110,7 @@ export function resolveProgram(tokens) {
             continue;
         }
         const word = String(tokens[i]).toLowerCase();
-        if (word === "python" || word === "python3" || word === "py") {
+        if (/^(?:python(?:\d+(?:\.\d+)*)?|py)$/.test(word)) {
             if (tokens[i + 1] === "-m" && tokens[i + 2])
                 return tokens[i + 2].toLowerCase();
             return word;

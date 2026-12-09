@@ -1,4 +1,4 @@
-import { splitLines, isImportant } from "./util.js";
+import { splitLines, dropMatching, render } from "./util.js";
 /** bun: drop install/extract progress; keep errors, warnings and summaries. */
 export const id = "bun";
 export const priority = 70;
@@ -10,17 +10,8 @@ const NOISE = [
 ];
 export function match(ctx) { return ctx.program === "bun"; }
 export function compress(text) {
-    const rows = splitLines(text);
-    const kept = [];
-    let dropped = 0;
-    for (const line of rows) {
-        if (!isImportant(line) && NOISE.some((re) => re.test(line))) {
-            dropped++;
-            continue;
-        }
-        kept.push(line);
-    }
+    const { rows: kept, dropped } = dropMatching(splitLines(text), (line) => NOISE.some((re) => re.test(line)));
     if (!dropped)
         return text;
-    return `[${dropped} bun install progress lines omitted]\n${kept.join("\n")}`;
+    return `[${dropped} bun install progress lines omitted]\n${render(kept)}`;
 }

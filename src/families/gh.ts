@@ -1,4 +1,4 @@
-import { compactRows, familyLimits, foldMatching, isNoiseMeter, splitLines, type FamilyContext } from "./util.ts";
+import { compactRowsCapped, familyLimits, foldMatching, isNoiseMeter, splitLines, type FamilyContext } from "./util.ts";
 
 export const id = "gh";
 export const priority = 84;
@@ -15,5 +15,5 @@ export function match(ctx: FamilyContext): boolean {
 export function compress(text: string, ctx?: FamilyContext): string {
   const { maxLines } = familyLimits(ctx);
   const { text: folded } = foldMatching(splitLines(text), (l) => POLL_NOISE.test(l.trim()) || isNoiseMeter(l), "status polling lines omitted");
-  return compactRows(folded.split("\n"), Math.min(maxLines, 140));
+  return compactRowsCapped(folded.split("\n"), maxLines, 140);
 }

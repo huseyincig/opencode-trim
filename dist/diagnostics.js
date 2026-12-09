@@ -9,6 +9,10 @@ export const ANCHOR = /[\w.@~-]{1,100}(?:[\\/][\w.@~+-]{1,100}){1,30}:\d{1,7}(?:
 export const STACK = /^\s{0,20}(?:at [^\n]{1,300}:\d{1,7}(?::\d{1,5})?\)?\s*$|File "[^"\n]{1,300}", line \d{1,7}|Caused by:|The above exception was the direct cause|During handling of the above exception)/;
 export const SUMMARY = /^\s{0,20}(?:Tests?:\s{1,12}\d|Test Suites?:\s{1,12}\d|Test Files\s{1,12}\d|Ran \d{1,7} tests?\b|\d{1,7} (?:passing|failing|passed|failed|tests? (?:passed|failed))\b|=+ .{0,200}\b(?:passed|failed|error|errors)\b.{0,200}=+\s*$|test result:|# (?:pass|fail|tests) \d|Found \d{1,7} errors?\b|Build (?:succeeded|failed)\b|BUILD (?:SUCCESSFUL|FAILED)\b|Checked \d{1,7} files?\b|added \d{1,7} packages?\b|up to date,? audited|\d{1,7} (?:vulnerabilit(?:y|ies)|packages? (?:are )?looking for funding))/i;
 export const SUCCESS_ROW = /^\s{0,20}(?:[✓✔√]|ok\b|PASS\b)/;
+// Broader progress-style summary matcher shared by terminal/filter/family heuristics.
+// Canonical SUMMARY above stays strict for manifest classification; this one also
+// accepts reducer-style rows ("finished", "done", "N passed") used by CLI tools.
+export const SUMMARY_LOOSE = /(?:^\s*(?:Test Files|Test Suites:|Tests|Ran|BUILD\s+(?:SUCCESSFUL|FAILED)|Found\s+\d+\s+errors?|Checked\s+\d+\s+files?|Code style|Successfully installed|Installed\s+\d+\s+packages?|=+\s*\d+\s+(?:passed|failed)|exit\s*(?:code|status)|finished|completed|success|done)\b|\b\d+\s+(?:passed|failed|skipped|errors?|warnings?)\b)/im;
 const EXIT = /^\s{0,20}(?:\[?Process exited with code (-?\d{1,5})\]?|exit code:?\s{0,3}(-?\d{1,5})|exited with (?:code|status) (-?\d{1,5}))\b/im;
 const EXIT_LINE = /^\s{0,20}\[?(?:Process exited with code|exit code:?|exited with (?:code|status))\s{0,3}(-?\d{1,5})\b/i;
 const cut = (s) => (typeof s === 'string' && s.length > MAX_LINE ? s.slice(0, MAX_LINE) : String(s ?? ''));
@@ -182,4 +186,14 @@ export function parseExitCode(text) {
             return Number(m[1] ?? m[2] ?? m[3]);
     }
     return null;
+}
+export function hasNonZeroExitCode(text) {
+    const s = String(text ?? '');
+    const tail = s.length > 20000 ? s.slice(-20000) : s;
+    for (const line of tail.split('\n')) {
+        const m = EXIT.exec(cut(line));
+        if (m && Number(m[1] ?? m[2] ?? m[3]) !== 0)
+            return true;
+    }
+    return false;
 }

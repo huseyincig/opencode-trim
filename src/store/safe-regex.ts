@@ -26,6 +26,79 @@ function atomsDisjoint(a: AtomClass, b: AtomClass, caseSensitive: boolean): bool
   return false;
 }
 
+interface QuantifierScan {
+  readonly next: number;
+  readonly quantified: boolean;
+  readonly optionalOnly: boolean;
+  readonly unboundedOrWide: boolean;
+  readonly hasRepetition: boolean;
+  readonly unsafe: boolean;
+}
+
+const NO_QUANTIFIER = (next: number): QuantifierScan => ({
+  next,
+  quantified: false,
+  optionalOnly: false,
+  unboundedOrWide: false,
+  hasRepetition: false,
+  unsafe: false,
+});
+
+/** Parse a single quantifier starting at `start`, preserving the original accept/reject thresholds. */
+function scanQuantifier(pattern: string, start: number): QuantifierScan {
+  if (start >= pattern.length) return NO_QUANTIFIER(start);
+  const q = pattern[start];
+  if (q === '+' || q === '*') {
+    let next = start + 1;
+    if (next < pattern.length && pattern[next] === '?') next++;
+    return { next, quantified: true, optionalOnly: false, unboundedOrWide: true, hasRepetition: true, unsafe: false };
+  }
+  if (q === '?') {
+    let next = start + 1;
+    if (next < pattern.length && pattern[next] === '?') next++;
+    return { next, quantified: false, optionalOnly: true, unboundedOrWide: false, hasRepetition: true, unsafe: false };
+  }
+  if (q !== '{') return NO_QUANTIFIER(start);
+  const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(start));
+  if (!m) return NO_QUANTIFIER(start);
+  const min = Number(m[1]);
+  const hasComma = m[0].includes(',');
+  const max = m[2] === '' ? Infinity : m[2] !== undefined ? Number(m[2]) : min;
+  if (!Number.isFinite(min) || min > 100 || (Number.isFinite(max) && max > 100) || (Number.isFinite(max) && max < min)) {
+    return { ...NO_QUANTIFIER(start), unsafe: true };
+  }
+  const hasRepetition = max > 1 || (hasComma && max !== min);
+  let quantified = false;
+  let optionalOnly = false;
+  let unboundedOrWide = false;
+  if (hasComma && (max === Infinity || max > min)) {
+    if (min === 0 && max === 1) {
+      optionalOnly = true;
+    } else {
+      quantified = true;
+      unboundedOrWide = max === Infinity || max - min >= 10;
+    }
+  }
+  let next = start + m[0].length;
+  if (next < pattern.length && pattern[next] === '?') next++;
+  return { next, quantified, optionalOnly, unboundedOrWide, hasRepetition, unsafe: false };
+}
+
+/** Consume a `[...]` character class, returning the index after `]` and whether it is a wildcard class. */
+function scanCharacterClass(pattern: string, start: number): { next: number; unterminated: boolean; wildcard: boolean } {
+  let i = start + 1;
+  if (i < pattern.length && pattern[i] === '^') i++;
+  if (i < pattern.length && pattern[i] === ']') i++;
+  while (i < pattern.length && pattern[i] !== ']') {
+    if (pattern[i] === '\\') i += 2;
+    else i++;
+  }
+  if (i >= pattern.length) return { next: i, unterminated: true, wildcard: false };
+  const cls = pattern.slice(start, i + 1);
+  const wildcard = /^\[\^/.test(cls) || /\\s\\S|\\S\\s|\\d\\D|\\D\\d|\\w\\W|\\W\\w/.test(cls);
+  return { next: i + 1, unterminated: false, wildcard };
+}
+
 export function isUnsafeGrepRegex(pattern: string, caseSensitive: boolean): boolean {
   // Reject backreferences and lookarounds unconditionally.
   if (/\\[1-9]|\(\?[<!=]/.test(pattern)) return true;
@@ -54,21 +127,11 @@ export function isUnsafeGrepRegex(pattern: string, caseSensitive: boolean): bool
       else if (esc === 'b' || esc === 'B') { prevQuantClass = null; continue; }
       else atomClass = `lit:${esc}`;
     } else if (ch === '[') {
-      const start = i;
-      i++;
-      if (i < pattern.length && pattern[i] === '^') i++;
-      if (i < pattern.length && pattern[i] === ']') i++;
-      while (i < pattern.length && pattern[i] !== ']') {
-        if (pattern[i] === '\\') i += 2;
-        else i++;
-      }
-      if (i >= pattern.length) return true;
-      const cls = pattern.slice(start, i + 1);
-      i++;
+      const scanned = scanCharacterClass(pattern, i);
+      if (scanned.unterminated) return true;
+      i = scanned.next;
       atomClass = 'any';
-      if (/^\[\^/.test(cls) || /\\s\\S|\\S\\s|\\d\\D|\\D\\d|\\w\\W|\\W\\w/.test(cls)) {
-        isWildcardAtom = true;
-      }
+      isWildcardAtom = scanned.wildcard;
     } else if (ch === '(') {
       if (groupStack.length >= 4) return true;
       groupStack.push({ hasQuant: false, hasAlt: false });
@@ -107,42 +170,13 @@ export function isUnsafeGrepRegex(pattern: string, caseSensitive: boolean): bool
     let optionalOnly = false;
     let unboundedOrWide = false;
     let hasRepetition = false;
-    if (i < pattern.length) {
-      const q = pattern[i];
-      if (q === '+' || q === '*') {
-        quantified = true;
-        hasRepetition = true;
-        unboundedOrWide = true;
-        i++;
-        if (i < pattern.length && pattern[i] === '?') i++;
-      } else if (q === '?') {
-        optionalOnly = true;
-        hasRepetition = true;
-        i++;
-        if (i < pattern.length && pattern[i] === '?') i++;
-      } else if (q === '{') {
-        const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i));
-        if (m) {
-          const min = Number(m[1]);
-          const hasComma = m[0].includes(',');
-          const max = m[2] === '' ? Infinity : m[2] !== undefined ? Number(m[2]) : min;
-          if (!Number.isFinite(min) || min > 100 || (Number.isFinite(max) && max > 100) || (Number.isFinite(max) && max < min)) {
-            return true;
-          }
-          if (max > 1 || (hasComma && max !== min)) hasRepetition = true;
-          if (hasComma && (max === Infinity || max > min)) {
-            if (min === 0 && max === 1) {
-              optionalOnly = true;
-            } else {
-              quantified = true;
-              unboundedOrWide = max === Infinity || max - min >= 10;
-            }
-          }
-          i += m[0].length;
-          if (i < pattern.length && pattern[i] === '?') i++;
-        }
-      }
-    }
+    const quant = scanQuantifier(pattern, i);
+    if (quant.unsafe) return true;
+    i = quant.next;
+    quantified = quant.quantified;
+    optionalOnly = quant.optionalOnly;
+    unboundedOrWide = quant.unboundedOrWide;
+    hasRepetition = quant.hasRepetition;
     // Star-height > 1 or quantified alternation inside a group (at any nesting depth) -> reject.
     if (closedGroup && hasRepetition && (closedGroup.hasQuant || closedGroup.hasAlt)) {
       return true;

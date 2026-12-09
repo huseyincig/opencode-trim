@@ -143,3 +143,60 @@ test('WP04: compressOutput wires normalizeTerminalText to collapse CR progress f
   assert.match(res.text, /Build complete/);
   assert.doesNotMatch(res.text, /Downloading asset 20%/);
 });
+
+test('WP04: failedExit detects bracketed, colonless, status and negative exit codes when exitCode is undefined', () => {
+  const failedExit = (compressMod as any).failedExit;
+  assert.equal(typeof failedExit, 'function', 'failedExit must be exported for contract tests');
+  for (const output of [
+    '[Process exited with code 1]',
+    'exit code 1',
+    'exited with status 1',
+    '[Process exited with code -1]',
+    'exit code: -2',
+  ]) {
+    assert.equal(failedExit(undefined, output), true, output);
+  }
+  // An explicit numeric exit code always wins over output scanning.
+  assert.equal(failedExit(0, '[Process exited with code 1]'), false);
+  assert.equal(failedExit(3, ''), true);
+  // Legacy non-numeric failure markers remain honored when no exit notice exists.
+  assert.equal(failedExit(undefined, 'npm error code ELIFECYCLE'), true);
+  assert.equal(failedExit(undefined, 'command failed: build'), true);
+  assert.equal(failedExit(undefined, 'all good'), false);
+});
+
+test('WP04: tree family compacts large listings and preserves error diagnostics', () => {
+  const rows = ['tree: /workspace/private: Permission denied'];
+  for (let i = 0; i < 200; i++) rows.push(`├── src/module_${String(i).padStart(3, '0')}.ts`);
+  rows.push('200 directories, 400 files');
+  const text = rows.join('\n');
+
+  const res = compressMod.compressOutput({ command: 'tree -L 4', text, exitCode: 0, options: opts });
+  assert.equal(res.changed, true);
+  assert.equal(res.reason, 'family:tree');
+  assert.match(res.text, /Permission denied/);
+  assert.match(res.text, /module_000\.ts/);
+  assert.match(res.text, /module_199\.ts/);
+  assert.match(res.text, /lines omitted/);
+});
+
+test('DEBUG-RED-1: playwright keeps summary-shaped passing lines so family compression is not silently bypassed', () => {
+  const lines = [
+    'Running 40 tests using 4 workers',
+    ...Array.from({ length: 35 }, (_, i) => `  ✓  ${i + 1} [chromium] › e2e/spec_${i}.spec.ts:12:5 › test case ${i} (420ms)`),
+    '  ✓ 35 passed (1.2s)',
+    '  ✓ 5 passed (0.5s)',
+    '40 passed (1.7s)',
+  ];
+  const res = compressMod.compressOutput({ command: 'playwright test', text: lines.join('\n'), exitCode: 0, options: opts });
+  assert.equal(res.changed, true, `playwright family must compress instead of bypassing, got reason=${res.reason}`);
+  assert.equal(res.reason, 'family:playwright');
+  assert.match(res.text, /✓ 35 passed \(1\.2s\)/);
+  assert.match(res.text, /40 passed \(1\.7s\)/);
+});
+
+test('DEBUG-RED-3: failedExit stays true when compound output has an earlier non-zero exit notice before a trailing exit 0', () => {
+  const failedExit = (compressMod as any).failedExit;
+  const compound = 'step 1 failed\nProcess exited with code 1\ncleanup ran\nProcess exited with code 0\n';
+  assert.equal(failedExit(undefined, compound), true, 'earlier non-zero exit notice must not be masked by trailing exit 0');
+});

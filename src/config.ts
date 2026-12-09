@@ -277,55 +277,79 @@ function parsePruneAtValue(raw: unknown): { cap?: number; ratioCap?: number } {
   }
   throw new TypeError('opencode-trim: invalid pruneAt');
 }
-export function parseOptions(options: Record<string, any> = {}): TrimOptions {
-  if (!options || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('opencode-trim options must be an object');
-  const unknown=Object.keys(options).filter(key=>!Object.hasOwn(DEFAULTS,key)&&!EXTRA_OPTION_KEYS.has(key));
-  if (unknown.length) throw new Error(`opencode-trim: unknown options: ${unknown.join(', ')}`);
-  const result: Record<string, any> = {...DEFAULTS,...options};
-  if (options.contextWindowCap !== undefined) {
-    result.contextWindowCap = parseTokenValue(options.contextWindowCap, 'contextWindowCap');
-  }
-  if (options.maxTokens !== undefined) {
-    result.contextWindowCap = parseTokenValue(options.maxTokens, 'maxTokens');
-  }
+const BOOLEAN_OPTION_KEYS = [
+  'enabled','shell','shellObserver','toolFiltering','pruning','compactionInputPruning',
+  'autoCompact','reduceTool','purgeErrorInputs','pruneHistoricalReasoning',
+  'pruneUnrelatedDiagnostics','supersedeWrites','pruneOldToolInputs',
+  'pruneDelegationBriefs','pruneAgedDiffs','pruneResolvedErrors','adaptivePruning',
+] as const;
+
+const RATIO_BOUNDS = [
+  ['minSavingsRatio',0,0.9],
+  ['pressureStartRatio',0.2,0.9],
+  ['pressureForceRatio',0.5,0.98],
+  ['pressureCriticalRatio',0.7,0.999],
+] as const;
+
+function applyWindowShorthands(options: Record<string, any>, result: Record<string, any>): void {
+  if (options.contextWindowCap !== undefined) result.contextWindowCap = parseTokenValue(options.contextWindowCap, 'contextWindowCap');
+  if (options.maxTokens !== undefined) result.contextWindowCap = parseTokenValue(options.maxTokens, 'maxTokens');
   if (options.pruneAt !== undefined) {
     const parsed = parsePruneAtValue(options.pruneAt);
     if (parsed.cap !== undefined) result.contextWindowCap = parsed.cap;
     if (parsed.ratioCap !== undefined) result.contextWindowRatioCap = parsed.ratioCap;
   }
-  for(const key of ['enabled','shell','shellObserver','toolFiltering','pruning','compactionInputPruning','autoCompact','reduceTool','purgeErrorInputs','pruneHistoricalReasoning','pruneUnrelatedDiagnostics','supersedeWrites','pruneOldToolInputs','pruneDelegationBriefs','pruneAgedDiffs','pruneResolvedErrors','adaptivePruning']) {
-    if(typeof result[key] !== 'boolean') throw new TypeError(`opencode-trim: ${key} must be boolean`);
+}
+
+function validateScalarOptions(result: Record<string, any>): void {
+  for (const key of BOOLEAN_OPTION_KEYS) {
+    if (typeof result[key] !== 'boolean') throw new TypeError(`opencode-trim: ${key} must be boolean`);
   }
   if (result.pruneSubagents !== 'never' && result.pruneSubagents !== 'emergency' && result.pruneSubagents !== 'always') {
     throw new TypeError('opencode-trim: pruneSubagents must be "never", "emergency", or "always"');
   }
-  if (!Number.isSafeInteger(result.virtualizeOutputChars) || (result.virtualizeOutputChars !== 0 && (result.virtualizeOutputChars < 4000 || result.virtualizeOutputChars > 500000))) {
+  const v = result.virtualizeOutputChars;
+  if (!Number.isSafeInteger(v) || (v !== 0 && (v < 4000 || v > 500000))) {
     throw new TypeError('opencode-trim: virtualizeOutputChars must be 0 or 4000..500000');
   }
-  for(const [field,[min,max]] of Object.entries(ranges)) {
-    if(!Number.isSafeInteger(result[field])||result[field]<min||result[field]>max) {
+  for (const [field, [min, max]] of Object.entries(ranges)) {
+    if (!Number.isSafeInteger(result[field]) || result[field] < min || result[field] > max) {
       throw new TypeError(`opencode-trim: ${field} outside ${min}..${max}`);
     }
   }
   if (result.maxInputScanChars < result.maxOutputChars) throw new Error('opencode-trim: maxInputScanChars must be >= maxOutputChars');
   if (result.minOutputChars > result.maxInputScanChars) throw new Error('opencode-trim: minOutputChars must be <= maxInputScanChars');
   if (result.minOutputChars > result.maxOutputChars) throw new Error('opencode-trim: minOutputChars must be <= maxOutputChars');
-  for (const [field,min,max] of (
-[
-    ['minSavingsRatio',0,0.9],['pressureStartRatio',0.2,0.9],
-    ['pressureForceRatio',0.5,0.98],['pressureCriticalRatio',0.7,0.999],
-  ] as const)) {
-    if(typeof result[field]!=='number' || !Number.isFinite(result[field]) || result[field]<min || result[field]>max)
+}
+
+function validateRatioAndToolOptions(result: Record<string, any>): void {
+  for (const [field, min, max] of RATIO_BOUNDS) {
+    if (typeof result[field] !== 'number' || !Number.isFinite(result[field]) || result[field] < min || result[field] > max) {
       throw new TypeError(`opencode-trim: invalid ${field}`);
+    }
   }
-  if(!(result.pressureStartRatio < result.pressureForceRatio && result.pressureForceRatio < result.pressureCriticalRatio))
+  if (!(result.pressureStartRatio < result.pressureForceRatio && result.pressureForceRatio < result.pressureCriticalRatio)) {
     throw new Error('opencode-trim: pressure ratios must be strictly increasing');
-  if(!Array.isArray(result.pruneEligibleTools)||result.pruneEligibleTools.length>40||
-    !result.pruneEligibleTools.every(x=>typeof x==='string' && simpleTool.test(x)))
+  }
+  if (!Array.isArray(result.pruneEligibleTools) || result.pruneEligibleTools.length > 40 ||
+    !result.pruneEligibleTools.every((x: unknown) => typeof x === 'string' && simpleTool.test(x))) {
     throw new TypeError('opencode-trim: pruneEligibleTools must contain simple tool names');
-  return Object.freeze({...(result as TrimOptions),
-    memory:validateMemory(result.memory),
-    tui:validateTui(result.tui),
-    pruneEligibleTools:Object.freeze([...new Set(result.pruneEligibleTools.map(x=>x.toLowerCase()))]),
-    filterRules:Object.freeze(validateRules(result.filterRules))});
+  }
+}
+
+export function parseOptions(options: Record<string, any> = {}): TrimOptions {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('opencode-trim options must be an object');
+  const unknown = Object.keys(options).filter((key) => !Object.hasOwn(DEFAULTS, key) && !EXTRA_OPTION_KEYS.has(key));
+  if (unknown.length) throw new Error(`opencode-trim: unknown options: ${unknown.join(', ')}`);
+  const result: Record<string, any> = { ...DEFAULTS, ...options };
+  applyWindowShorthands(options, result);
+  validateScalarOptions(result);
+  validateRatioAndToolOptions(result);
+  return Object.freeze({
+    ...(result as TrimOptions),
+    memory: validateMemory(result.memory),
+    tui: validateTui(result.tui),
+    pruneEligibleTools: Object.freeze([...new Set<string>(result.pruneEligibleTools.map((x: string) => x.toLowerCase()))]),
+    filterRules: Object.freeze(validateRules(result.filterRules)),
+  });
 }

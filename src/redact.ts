@@ -53,98 +53,116 @@ function lineIndentAt(s: string, pos: number): number {
   return n;
 }
 
+interface ValueSpan { end: number; closed: boolean }
+
+const COOKIE_STOP = /[\r\n}\]"']/;
+const AUTH_STOP = /[\r\n,}\]"']/;
+const PLAIN_STOP = /[\s,;&}\])]/;
+
+/** Balanced `{...}` / `[...]` scan that tolerates nested quoted strings and escapes. */
+function scanBracketValue(s: string, i: number, limit: number): ValueSpan {
+  const stack: string[] = [];
+  let quote = '';
+  for (let j = i; j < limit; j++) {
+    const ch = s[j];
+    if (quote) {
+      if (ch === '\\') j++;
+      else if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '{' || ch === '[') {
+      if (stack.length >= MAX_SCAN_DEPTH) return { end: s.length, closed: false };
+      stack.push(ch === '{' ? '}' : ']');
+    } else if (ch === '}' || ch === ']') {
+      if (stack.pop() !== ch) return { end: s.length, closed: false };
+      if (!stack.length) return { end: j + 1, closed: true };
+    }
+  }
+  return { end: s.length, closed: false };
+}
+
+/** Single-line quoted value, or a TOML/Python triple-quoted multiline string. */
+function scanQuotedValue(s: string, i: number, limit: number): ValueSpan {
+  const c = s[i];
+  const triple = c + c + c;
+  if (s.startsWith(triple, i)) {
+    for (let j = i + 3; j < limit; j++) {
+      if (s[j] === '\\') j++;
+      else if (s.startsWith(triple, j)) return { end: j + 3, closed: true };
+    }
+    return { end: s.length, closed: false };
+  }
+  for (let j = i + 1; j < limit; j++) {
+    if (s[j] === '\\') j++;
+    else if (s[j] === c) return { end: j + 1, closed: true };
+    else if (s[j] === '\n') break;
+  }
+  return { end: s.length, closed: false };
+}
+
+/** YAML block scalar (`|` / `>` with optional chomping/indent indicators); null when not a block header. */
+function scanYamlBlockValue(s: string, i: number, limit: number, keyStart: number): ValueSpan | null {
+  const eol = s.indexOf('\n', i);
+  const header = eol < 0 ? s.slice(i) : s.slice(i, eol);
+  if (!/^[|>][+-]?\d*(?:[ \t]*#[^\r\n]*)?\r?$/.test(header)) return null;
+  if (eol < 0) return { end: s.length, closed: true };
+  const keyIndent = lineIndentAt(s, keyStart);
+  let j = eol + 1;
+  let lastEnd = eol;
+  while (j < limit) {
+    let nextNl = s.indexOf('\n', j);
+    if (nextNl < 0) nextNl = s.length;
+    const line = s.slice(j, nextNl);
+    if (/^[ \t]*\r?$/.test(line)) {
+      lastEnd = nextNl;
+      j = nextNl + 1;
+      continue;
+    }
+    let ind = 0;
+    while (ind < line.length && (line[ind] === ' ' || line[ind] === '\t')) ind++;
+    if (ind <= keyIndent) break;
+    lastEnd = nextNl;
+    j = nextNl + 1;
+  }
+  if (j >= limit && limit < s.length) return { end: s.length, closed: false };
+  return { end: lastEnd, closed: true };
+}
+
+function scanUntilStop(s: string, i: number, limit: number, stop: RegExp): ValueSpan {
+  let j = i;
+  while (j < limit && !stop.test(s[j])) j++;
+  if (j >= limit && limit < s.length) return { end: s.length, closed: false };
+  return { end: j, closed: true };
+}
+
+/**
+ * HTTP Cookie / Set-Cookie spans `;`-separated pairs until EOL or a closing delimiter; Authorization spans
+ * scheme + credential token. Null for ordinary keys.
+ */
+function scanHeaderValue(s: string, i: number, limit: number, keyName: string): ValueSpan | null {
+  const lowerKey = keyName.toLowerCase();
+  if (/(?:^|[-_])cookie$/.test(lowerKey)) return scanUntilStop(s, i, limit, COOKIE_STOP);
+  if (/^authorization$/.test(lowerKey)) return scanUntilStop(s, i, limit, AUTH_STOP);
+  return null;
+}
+
 /**
  * Value starting at i: `end` is exclusive; `end === i` means no value. `closed:false` means the value
  * could not be delimited safely (unclosed, mismatched, too deep, or beyond the scan window): callers
  * must fail closed and redact through the end of the text. Never throws.
  */
-function valueEnd(s: string, i: number, keyName: string = '', keyStart: number = i): { end: number; closed: boolean } {
+function valueEnd(s: string, i: number, keyName: string = '', keyStart: number = i): ValueSpan {
   const limit = Math.min(s.length, i + MAX_SCAN_CHARS);
   const c = s[i];
   if (c === undefined) return { end: i, closed: true };
-  if (c === '{' || c === '[') {
-    const stack: string[] = [];
-    let quote = '';
-    for (let j = i; j < limit; j++) {
-      const ch = s[j];
-      if (quote) {
-        if (ch === '\\') j++;
-        else if (ch === quote) quote = '';
-      } else if (ch === '"' || ch === "'") quote = ch;
-      else if (ch === '{' || ch === '[') {
-        if (stack.length >= MAX_SCAN_DEPTH) return { end: s.length, closed: false };
-        stack.push(ch === '{' ? '}' : ']');
-      } else if (ch === '}' || ch === ']') {
-        if (stack.pop() !== ch) return { end: s.length, closed: false };
-        if (!stack.length) return { end: j + 1, closed: true };
-      }
-    }
-    return { end: s.length, closed: false };
-  }
-  if (c === '"' || c === "'") {
-    // TOML / Python triple-quoted multiline string ("""...""" or '''...''')
-    const triple = c + c + c;
-    if (s.startsWith(triple, i)) {
-      for (let j = i + 3; j < limit; j++) {
-        if (s[j] === '\\') j++;
-        else if (s.startsWith(triple, j)) return { end: j + 3, closed: true };
-      }
-      return { end: s.length, closed: false };
-    }
-    for (let j = i + 1; j < limit; j++) {
-      if (s[j] === '\\') j++;
-      else if (s[j] === c) return { end: j + 1, closed: true };
-      else if (s[j] === '\n') break;
-    }
-    return { end: s.length, closed: false };
-  }
-  // YAML block scalar (`|` / `>` with optional chomping/indent indicators)
+  if (c === '{' || c === '[') return scanBracketValue(s, i, limit);
+  if (c === '"' || c === "'") return scanQuotedValue(s, i, limit);
   if (c === '|' || c === '>') {
-    let eol = s.indexOf('\n', i);
-    const header = eol < 0 ? s.slice(i) : s.slice(i, eol);
-    if (/^[|>][+-]?\d*(?:[ \t]*#[^\r\n]*)?\r?$/.test(header)) {
-      if (eol < 0) return { end: s.length, closed: true };
-      const keyIndent = lineIndentAt(s, keyStart);
-      let j = eol + 1;
-      let lastEnd = eol;
-      while (j < limit) {
-        let nextNl = s.indexOf('\n', j);
-        if (nextNl < 0) nextNl = s.length;
-        const line = s.slice(j, nextNl);
-        if (/^[ \t]*\r?$/.test(line)) {
-          lastEnd = nextNl;
-          j = nextNl + 1;
-          continue;
-        }
-        let ind = 0;
-        while (ind < line.length && (line[ind] === ' ' || line[ind] === '\t')) ind++;
-        if (ind <= keyIndent) break;
-        lastEnd = nextNl;
-        j = nextNl + 1;
-      }
-      if (j >= limit && limit < s.length) return { end: s.length, closed: false };
-      return { end: lastEnd, closed: true };
-    }
+    const yaml = scanYamlBlockValue(s, i, limit, keyStart);
+    if (yaml) return yaml;
   }
-  const lowerKey = keyName.toLowerCase();
-  // HTTP Cookie / Set-Cookie header values span `;`-separated pairs until EOL or closing delimiter
-  if (/(?:^|[-_])cookie$/.test(lowerKey)) {
-    let j = i;
-    while (j < limit && !/[\r\n}\]"']/.test(s[j])) j++;
-    if (j >= limit && limit < s.length) return { end: s.length, closed: false };
-    return { end: j, closed: true };
-  }
-  // HTTP Authorization header with scheme + credential token (e.g. `Authorization: ApiKey <secret>`, `Token <secret>`)
-  if (/^authorization$/.test(lowerKey)) {
-    let j = i;
-    while (j < limit && !/[\r\n,}\]"']/.test(s[j])) j++;
-    if (j >= limit && limit < s.length) return { end: s.length, closed: false };
-    return { end: j, closed: true };
-  }
-  let j = i;
-  while (j < limit && !/[\s,;&}\])]/.test(s[j])) j++;
-  if (j >= limit && limit < s.length) return { end: s.length, closed: false };
-  return { end: j, closed: true };
+  const header = scanHeaderValue(s, i, limit, keyName);
+  if (header) return header;
+  return scanUntilStop(s, i, limit, PLAIN_STOP);
 }
 
 function redactStructured(text: string): string {

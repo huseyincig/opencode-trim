@@ -284,6 +284,150 @@ export function createTameRuntime(deps) {
             return null;
         }
         : undefined;
+    const trackTurnToolEvidence = (envelope) => {
+        if (envelope.kind === 'user-delivered' && !envelope.isSynthetic) {
+            recentToolEvidence.delete(envelope.sessionID);
+            return;
+        }
+        if (envelope.kind !== 'tool-evidence' ||
+            envelope.toolStatus !== 'completed' ||
+            envelope.executed !== true ||
+            envelope.namespace !== tameNamespace)
+            return;
+        const validRefs = envelope.evidenceRefs.filter((r) => r && r.namespace === tameNamespace && r.sessionID === envelope.sessionID && typeof r.callID === 'string' && r.callID.trim().length > 0);
+        if (validRefs.length === 0)
+            return;
+        const nowTool = envelope.observedAt || Date.now();
+        const prev = recentToolEvidence.get(envelope.sessionID);
+        const merged = prev && nowTool - prev.updatedAt <= RECENT_TOOL_TTL_MS ? [...prev.refs] : [];
+        for (const ref of validRefs) {
+            if (!merged.some((x) => x.callID === ref.callID))
+                merged.push(ref);
+        }
+        while (merged.length > MAX_RECENT_TOOL_REFS)
+            merged.shift();
+        recentToolEvidence.delete(envelope.sessionID);
+        if (recentToolEvidence.size >= MAX_RECENT_TOOL_SESSIONS) {
+            recentToolEvidence.delete(recentToolEvidence.keys().next().value);
+        }
+        recentToolEvidence.set(envelope.sessionID, { refs: merged, updatedAt: nowTool });
+    };
+    const getTurnToolCorroboration = (envelope) => {
+        if (envelope.kind !== 'assistant-text' ||
+            envelope.executionOutcome === 'failed' ||
+            envelope.executionOutcome === 'interrupted' ||
+            envelope.namespace !== tameNamespace)
+            return null;
+        const rec = recentToolEvidence.get(envelope.sessionID);
+        if (!rec || (envelope.observedAt || Date.now()) - rec.updatedAt > RECENT_TOOL_TTL_MS)
+            return null;
+        return rec.refs.length > 0 ? rec.refs : null;
+    };
+    const canCorroborateAssistantCandidate = (cand) => cand.authority === 'AGENT_OBSERVATION' &&
+        cand.evidenceLevel === 'REPORTED' &&
+        (cand.kind === 'ARCHITECTURE' || cand.kind === 'LESSON') &&
+        !cand.refOnly &&
+        !cand.parserReasons.includes('ASSISTANT_UNVERIFIED_APPROVAL_CLAIM') &&
+        (cand.parserReasons.includes('ASSISTANT_FINAL_REPORT') ||
+            cand.parserReasons.includes('ASSISTANT_ARCH_SIGNAL') ||
+            cand.parserReasons.includes('ASSISTANT_LESSON_SIGNAL'));
+    const resolveTurnCandidates = (envelope, cands) => {
+        const hasShortApproval = cands.some((c) => c.isShortApproval);
+        const hasProposal = cands.some((c) => c.isProposal);
+        if ((envelope.kind === 'user-delivered' && !hasShortApproval) || (envelope.kind === 'assistant-text' && !hasProposal)) {
+            openProposals.delete(envelope.sessionID);
+        }
+        const toolCorroboration = getTurnToolCorroboration(envelope);
+        const resolved = [];
+        for (const rawCand of cands) {
+            let cand = rawCand;
+            if (cand.isProposal) {
+                const cur = openProposals.get(cand.sessionID) ?? [];
+                cur.push(cand);
+                if (cur.length > 4)
+                    cur.shift();
+                openProposals.delete(cand.sessionID);
+                if (openProposals.size >= 64)
+                    openProposals.delete(openProposals.keys().next().value);
+                openProposals.set(cand.sessionID, cur);
+            }
+            else if (cand.isShortApproval) {
+                const corr = correlateShortApproval(cand, openProposals.get(cand.sessionID) ?? []);
+                if (corr.ok && corr.promoted) {
+                    cand = corr.promoted;
+                    openProposals.delete(cand.sessionID);
+                }
+            }
+            else if (toolCorroboration && canCorroborateAssistantCandidate(cand)) {
+                const mergedRefs = [...cand.evidenceRefs];
+                for (const tr of toolCorroboration) {
+                    if (!mergedRefs.some((r) => r.callID && r.callID === tr.callID))
+                        mergedRefs.push(tr);
+                }
+                cand = {
+                    ...cand,
+                    evidenceLevel: 'CORROBORATED',
+                    evidenceRefs: mergedRefs,
+                    parserReasons: [...cand.parserReasons, 'SESSION_TOOL_CORROBORATED'],
+                };
+            }
+            resolved.push(cand);
+        }
+        return resolved;
+    };
+    const evaluateObserveCandidates = (resolvedCands) => {
+        if (!tameOpts)
+            return;
+        for (const cand of resolvedCands) {
+            if (observeSeen.has(cand.sourceIdentity))
+                continue;
+            observeSeen.add(cand.sourceIdentity);
+            if (observeSeen.size > 512)
+                observeSeen.delete(observeSeen.values().next().value);
+            const decision = decideAdmission(cand, { expectedNamespace: tameNamespace, relationKind: 'none', canReserveBudget: true, maxRecordBytes: tameOpts.recordTargetBytes }, tameOpts);
+            if (decision.action === 'ACCEPT_ACTIVE' || decision.action === 'SUPERSEDE_TYPED')
+                tameCounters.accepted += 1;
+            else if (decision.action === 'LINK_DUPLICATE')
+                tameCounters.linked += 1;
+            else if (decision.action === 'HOLD_CANDIDATE' || decision.action === 'MARK_CONFLICT')
+                tameCounters.observedCandidates += 1;
+            else if (decision.action === 'REJECT')
+                tameCounters.rejected += 1;
+        }
+    };
+    const persistActiveEnvelope = (envelope, resolvedCands, startEpoch) => {
+        const eventKey = envelope.eventID ?? `${envelope.sessionID}:${envelope.kind}:${envelope.messageID ?? ''}:${envelope.ordinal ?? envelope.callID ?? 0}`;
+        const nowMs = Date.now();
+        try {
+            const envRes = tameStore.ingestEnvelope({
+                namespace: tameNamespace,
+                sessionID: envelope.sessionID,
+                eventKey,
+                eventID: envelope.eventID,
+                sequence: envelope.sequence,
+                candidates: resolvedCands,
+                now: nowMs,
+                dryRun: false,
+            });
+            if (envRes.committed) {
+                if (retryQueue.some((r) => r.sessionID === envelope.sessionID))
+                    gapUnknown = true;
+                applyCommittedCounts(envRes.results);
+                if (retryQueue.length > 0 && envRes.evictedCount > 0)
+                    flushRetriesInternal(nowMs, false);
+            }
+            else if (envRes.deferred) {
+                tameCounters.deferred += 1;
+                budgetBlocked = true;
+                lastErrorCode = 'ACTIVE_BUDGET_EXHAUSTED';
+                enqueueDeferredRetry({ eventKey, eventID: envelope.eventID, sequence: envelope.sequence, sessionID: envelope.sessionID, epoch: startEpoch, candidates: resolvedCands }, nowMs);
+            }
+        }
+        catch {
+            tameDbError = true;
+            lastErrorCode = 'INGEST_TX_FAILED';
+        }
+    };
     return {
         getStore: () => tameStore,
         markDegraded: (code) => { tameDbError = true; if (code)
@@ -309,171 +453,22 @@ export function createTameRuntime(deps) {
                 isChildSession: resolveChild,
                 resolveMessageFallback: resolveFallback,
                 onEnvelope: async (envelope) => {
-                    if (!tameOpts)
+                    if (!tameOpts || (tameOpts.mode !== 'observe' && !tameStore))
                         return;
-                    if (tameOpts.mode !== 'observe' && !tameStore)
-                        return;
-                    const startEpoch = sessionEpochs.get(envelope.sessionID) ?? 0;
                     if (typeof envelope.content === 'string' && (envelope.content.includes('<recent_work>') || envelope.content.includes('[opencode-trim: historical memory records'))) {
                         return;
                     }
-                    if (envelope.kind === 'user-delivered' && !envelope.isSynthetic) {
-                        // Reset per-turn tool corroboration on every genuine new user turn so
-                        // subsequent pure-chat turns cannot borrow tool executions from prior turns.
-                        recentToolEvidence.delete(envelope.sessionID);
-                    }
-                    // Track real completed tool executions per session so final end-of-work reports can be genuinely corroborated.
-                    if (envelope.kind === 'tool-evidence' &&
-                        envelope.toolStatus === 'completed' &&
-                        envelope.executed === true &&
-                        envelope.namespace === tameNamespace) {
-                        const validRefs = envelope.evidenceRefs.filter((r) => r && r.namespace === tameNamespace && r.sessionID === envelope.sessionID && typeof r.callID === 'string' && r.callID.trim().length > 0);
-                        if (validRefs.length > 0) {
-                            const nowTool = envelope.observedAt || Date.now();
-                            const prev = recentToolEvidence.get(envelope.sessionID);
-                            const merged = prev && nowTool - prev.updatedAt <= RECENT_TOOL_TTL_MS ? [...prev.refs] : [];
-                            for (const ref of validRefs) {
-                                if (!merged.some((x) => x.callID === ref.callID))
-                                    merged.push(ref);
-                            }
-                            while (merged.length > MAX_RECENT_TOOL_REFS)
-                                merged.shift();
-                            recentToolEvidence.delete(envelope.sessionID);
-                            if (recentToolEvidence.size >= MAX_RECENT_TOOL_SESSIONS) {
-                                recentToolEvidence.delete(recentToolEvidence.keys().next().value);
-                            }
-                            recentToolEvidence.set(envelope.sessionID, { refs: merged, updatedAt: nowTool });
-                        }
-                    }
+                    const startEpoch = sessionEpochs.get(envelope.sessionID) ?? 0;
+                    trackTurnToolEvidence(envelope);
                     const cands = extractCandidates(envelope, { recordTargetBytes: tameOpts.recordTargetBytes });
-                    // Epoch fence: if session was deleted/moved/reverted during extraction, drop stale envelope.
                     if ((sessionEpochs.get(envelope.sessionID) ?? 0) !== startEpoch)
                         return;
-                    const hasShortApproval = cands.some((c) => c.isShortApproval);
-                    const hasProposal = cands.some((c) => c.isProposal);
-                    if (envelope.kind === 'user-delivered' && !hasShortApproval) {
-                        openProposals.delete(envelope.sessionID);
-                    }
-                    else if (envelope.kind === 'assistant-text' && !hasProposal) {
-                        openProposals.delete(envelope.sessionID);
-                    }
-                    const toolCorroboration = envelope.kind === 'assistant-text' &&
-                        envelope.executionOutcome !== 'failed' &&
-                        envelope.executionOutcome !== 'interrupted' &&
-                        envelope.namespace === tameNamespace
-                        ? (() => {
-                            const rec = recentToolEvidence.get(envelope.sessionID);
-                            if (!rec || (envelope.observedAt || Date.now()) - rec.updatedAt > RECENT_TOOL_TTL_MS)
-                                return null;
-                            return rec.refs.length > 0 ? rec.refs : null;
-                        })()
-                        : null;
-                    const resolvedCands = [];
-                    for (const rawCand of cands) {
-                        let cand = rawCand;
-                        if (cand.isProposal) {
-                            const cur = openProposals.get(cand.sessionID) ?? [];
-                            cur.push(cand);
-                            if (cur.length > 4)
-                                cur.shift();
-                            openProposals.delete(cand.sessionID);
-                            if (openProposals.size >= 64)
-                                openProposals.delete(openProposals.keys().next().value);
-                            openProposals.set(cand.sessionID, cur);
-                        }
-                        else if (cand.isShortApproval) {
-                            const cur = openProposals.get(cand.sessionID) ?? [];
-                            const corr = correlateShortApproval(cand, cur);
-                            if (corr.ok && corr.promoted) {
-                                cand = corr.promoted;
-                                openProposals.delete(cand.sessionID);
-                            }
-                        }
-                        else if (toolCorroboration &&
-                            cand.authority === 'AGENT_OBSERVATION' &&
-                            cand.evidenceLevel === 'REPORTED' &&
-                            (cand.kind === 'ARCHITECTURE' || cand.kind === 'LESSON') &&
-                            !cand.refOnly &&
-                            !cand.parserReasons.includes('ASSISTANT_UNVERIFIED_APPROVAL_CLAIM') &&
-                            (cand.parserReasons.includes('ASSISTANT_FINAL_REPORT') ||
-                                cand.parserReasons.includes('ASSISTANT_ARCH_SIGNAL') ||
-                                cand.parserReasons.includes('ASSISTANT_LESSON_SIGNAL'))) {
-                            const mergedRefs = [...cand.evidenceRefs];
-                            for (const tr of toolCorroboration) {
-                                if (!mergedRefs.some((r) => r.callID && r.callID === tr.callID))
-                                    mergedRefs.push(tr);
-                            }
-                            cand = {
-                                ...cand,
-                                evidenceLevel: 'CORROBORATED',
-                                evidenceRefs: mergedRefs,
-                                parserReasons: [...cand.parserReasons, 'SESSION_TOOL_CORROBORATED'],
-                            };
-                        }
-                        resolvedCands.push(cand);
-                    }
-                    // T19: Pure in-memory shadow evaluation in observe mode (zero DB I/O).
+                    const resolvedCands = resolveTurnCandidates(envelope, cands);
                     if (tameOpts.mode === 'observe') {
-                        for (const cand of resolvedCands) {
-                            if (observeSeen.has(cand.sourceIdentity))
-                                continue;
-                            observeSeen.add(cand.sourceIdentity);
-                            if (observeSeen.size > 512)
-                                observeSeen.delete(observeSeen.values().next().value);
-                            const decision = decideAdmission(cand, { expectedNamespace: tameNamespace, relationKind: 'none', canReserveBudget: true, maxRecordBytes: tameOpts.recordTargetBytes }, tameOpts);
-                            if (decision.action === 'ACCEPT_ACTIVE' || decision.action === 'SUPERSEDE_TYPED')
-                                tameCounters.accepted += 1;
-                            else if (decision.action === 'LINK_DUPLICATE')
-                                tameCounters.linked += 1;
-                            else if (decision.action === 'HOLD_CANDIDATE' || decision.action === 'MARK_CONFLICT')
-                                tameCounters.observedCandidates += 1;
-                            else if (decision.action === 'REJECT')
-                                tameCounters.rejected += 1;
-                        }
+                        evaluateObserveCandidates(resolvedCands);
                         return;
                     }
-                    const eventKey = envelope.eventID ?? `${envelope.sessionID}:${envelope.kind}:${envelope.messageID ?? ''}:${envelope.ordinal ?? envelope.callID ?? 0}`;
-                    const nowMs = Date.now();
-                    try {
-                        const envRes = tameStore.ingestEnvelope({
-                            namespace: tameNamespace,
-                            sessionID: envelope.sessionID,
-                            eventKey,
-                            eventID: envelope.eventID,
-                            sequence: envelope.sequence,
-                            candidates: resolvedCands,
-                            now: nowMs,
-                            dryRun: false,
-                        });
-                        if (envRes.committed) {
-                            // If a newer event committed while an earlier deferred envelope for the same session is pending, flag gapUnknown honestly.
-                            if (retryQueue.some((r) => r.sessionID === envelope.sessionID)) {
-                                gapUnknown = true;
-                            }
-                            applyCommittedCounts(envRes.results);
-                            if (retryQueue.length > 0 && envRes.evictedCount > 0) {
-                                flushRetriesInternal(nowMs, false);
-                            }
-                        }
-                        else if (envRes.deferred) {
-                            // K04: Transaction rolled back -> NEVER count rolled-back decisions as accepted/linked!
-                            tameCounters.deferred += 1;
-                            budgetBlocked = true;
-                            lastErrorCode = 'ACTIVE_BUDGET_EXHAUSTED';
-                            enqueueDeferredRetry({
-                                eventKey,
-                                eventID: envelope.eventID,
-                                sequence: envelope.sequence,
-                                sessionID: envelope.sessionID,
-                                epoch: startEpoch,
-                                candidates: resolvedCands,
-                            }, nowMs);
-                        }
-                    }
-                    catch {
-                        tameDbError = true;
-                        lastErrorCode = 'INGEST_TX_FAILED';
-                    }
+                    persistActiveEnvelope(envelope, resolvedCands, startEpoch);
                 },
                 onLifecycle: async (ev) => {
                     openProposals.delete(ev.sessionID);

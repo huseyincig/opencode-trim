@@ -44,6 +44,39 @@ export type {
   VaultListResult,
 };
 
+function ensureStoreDirectory(dbPath: string): void {
+  const dir = dirname(dbPath);
+  // Only tighten a directory we create ourselves; never chmod a pre-existing (possibly shared) one.
+  const existed = existsSync(dir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!existed) {
+    try { chmodSync(dir, 0o700); } catch {}
+  }
+}
+
+function bootstrapStoreRepos(
+  db: DatabaseSync,
+  dbPath: string,
+  memory: boolean,
+  ctx: StoreContext,
+  project?: string,
+) {
+  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+  db.exec('PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;');
+  initSchema(db);
+  if (!memory) secureFile(dbPath);
+  const historyRepo = createHistoryRepo(db, ctx);
+  const vaultRepo = createVaultRepo(db, ctx);
+  const sessionRepo = createSessionStateRepo(db, ctx);
+  if (typeof project === 'string' && project) {
+    const cutoff = Date.now() - ctx.retentionMs;
+    historyRepo.pruneHistory(cutoff, project);
+    vaultRepo.pruneVault(cutoff, project);
+    sessionRepo.pruneSessionState(cutoff, project);
+  }
+  return { historyRepo, vaultRepo, sessionRepo };
+}
+
 export function openMemoryStore({
   dbPath,
   retentionDays = 90,
@@ -54,18 +87,9 @@ export function openMemoryStore({
 }: { dbPath?: string; retentionDays?: number; maxResults?: number; maxSnippetChars?: number; maxVaultRows?: number; project?: string } = {}) {
   if (typeof dbPath !== 'string' || !dbPath) throw new TypeError('dbPath is required');
   const memory = dbPath === ':memory:';
-  if (!memory) {
-    const dir = dirname(dbPath);
-    // Only tighten a directory we create ourselves; never chmod a pre-existing (possibly shared) one.
-    const existed = existsSync(dir);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (!existed) {
-      try {
-        chmodSync(dir, 0o700);
-      } catch {}
-    }
-  }
+  if (!memory) ensureStoreDirectory(dbPath);
   const retentionMs = clampInt(retentionDays, 90, 1, 36500) * DAY_MS;
+  let closed = false;
   const ctx: StoreContext = {
     dbPath,
     memory,
@@ -77,31 +101,15 @@ export function openMemoryStore({
     isClosed: () => closed,
   };
 
-  let closed = false;
   const db = new DatabaseSync(dbPath);
-  let historyRepo: ReturnType<typeof createHistoryRepo>;
-  let vaultRepo: ReturnType<typeof createVaultRepo>;
-  let sessionRepo: ReturnType<typeof createSessionStateRepo>;
+  let repos: ReturnType<typeof bootstrapStoreRepos>;
   try {
-    db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-    db.exec('PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;');
-    initSchema(db);
-    if (!memory) secureFile(dbPath);
-
-    historyRepo = createHistoryRepo(db, ctx);
-    vaultRepo = createVaultRepo(db, ctx);
-    sessionRepo = createSessionStateRepo(db, ctx);
-
-    if (typeof project === 'string' && project) {
-      const cutoff = Date.now() - retentionMs;
-      historyRepo.pruneHistory(cutoff, project);
-      vaultRepo.pruneVault(cutoff, project);
-      sessionRepo.pruneSessionState(cutoff, project);
-    }
+    repos = bootstrapStoreRepos(db, dbPath, memory, ctx, project);
   } catch (error) {
     try { db.close(); } catch {}
     throw error;
   }
+  const { historyRepo, vaultRepo, sessionRepo } = repos;
 
   return {
     archive: historyRepo.archive,

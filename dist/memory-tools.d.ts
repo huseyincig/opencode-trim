@@ -280,6 +280,12 @@ export declare function buildHistorySearchToolSpec(deps: MemoryToolDeps): {
     } | {
         content: string;
         output: {
+            results: never[];
+            memory: never[];
+        };
+    } | {
+        content: string;
+        output: {
             readonly results: any[];
             readonly memory: import("./memory/types.ts").TameRecallItem[];
             readonly truncated?: boolean;
@@ -289,7 +295,6 @@ export declare function buildHistorySearchToolSpec(deps: MemoryToolDeps): {
         content: string;
         output: {
             results: any;
-            detail?: undefined;
         };
     }>;
 };

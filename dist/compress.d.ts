@@ -21,6 +21,7 @@ export interface CompressionCacheStats {
 }
 export declare function clearCompressionCache(): void;
 export declare function compressionCacheStats(): CompressionCacheStats;
+export declare function failedExit(exitCode: number | undefined, output: string): boolean;
 export declare function compressionStatusOf(res: CompressionResult | null | undefined): CompressionStatus;
 export declare function compressOutput({ command, text, exitCode, options, externalFailureNotice }: {
     command?: string;

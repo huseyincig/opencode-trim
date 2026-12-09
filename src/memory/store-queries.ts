@@ -245,16 +245,33 @@ export function createTameQueries(db: DatabaseSync, isClosed: () => boolean) {
       recordAccessStmt.run(now, namespace, id, now, ACCESS_COOLDOWN_MS);
     },
 
-    recordAccessBatch(namespace: string, ids: readonly string[], now: number = Date.now()): void {
-      if (isClosed() || ids.length === 0) return;
-      db.exec('BEGIN IMMEDIATE');
+    recordAccessBatch(
+      namespace: string,
+      ids: readonly string[],
+      now: number = Date.now(),
+      onError?: (err: unknown) => void,
+    ): boolean {
+      if (isClosed() || ids.length === 0) return false;
+      try {
+        db.exec('BEGIN IMMEDIATE');
+      } catch (err) {
+        if (onError) {
+          try { onError(err); } catch {}
+        }
+        return false;
+      }
       try {
         for (const id of ids) {
           recordAccessStmt.run(now, namespace, id, now, ACCESS_COOLDOWN_MS);
         }
         db.exec('COMMIT');
-      } catch {
+        return true;
+      } catch (err) {
         try { db.exec('ROLLBACK'); } catch {}
+        if (onError) {
+          try { onError(err); } catch {}
+        }
+        return false;
       }
     },
 

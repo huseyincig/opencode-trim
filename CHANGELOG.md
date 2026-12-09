@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.7 — 2026-12-09
+
+- **Mesh protection fixes (`src/tool-processor.ts`, `src/prune/collectors.ts`):** Mesh-protected `read` outputs now skip read-envelope compaction, and mesh-protected `write`/`edit` tool inputs are skipped by superseded write-input pruning.
+- **Compression & exit-code accuracy (`src/compress.ts`, `src/diagnostics.ts`, `src/terminal.ts`, `src/filters.ts`, `src/families/playwright.ts`):** `failedExit` now detects bracketed (`[Process exited with code 1]`), colonless (`exit code 1`), `status`, negative (`-1`), and compound outputs with a non-zero exit followed by `0`; Python family matching now recognizes versioned binaries (`python3.11`, `py`); Playwright compression preserves `passed` summary lines instead of rejecting compression.
+- **Compaction, TUI & TAME runtime fixes (`src/plugin.ts`, `src/stats.ts`, `src/tui-snapshot.ts`, `src/tui.tsx`, `src/memory/store-queries.ts`):** Compaction cleanup now resets `nativeSeeded` in both compaction paths; TAME snapshot normalization preserves `gapUnknown`, `budgetBlocked`, `promptHookRegistered`, and `streamConnected` flags for `/trim`; TUI refreshes on `session.moved` and `session.revert.committed`; `recordAccessBatch` returns `false` on SQLite failure/rollback instead of swallowing errors silently.
+- **Modularization & cleanup (`src/prune/pipeline.ts`, `src/memory/*`, `src/families/*`, `src/store/*`, `AUDIT.md`):** Extracted pruning pipeline helpers, removed dead internal helpers and duplicated family boilerplate, and aligned stale `AUDIT.md` file references.
+- **Tests:** `823 / 823` passing across `65` suites (added TUI runtime, TAME budget/capture/runtime, and SQLite store coverage suites; `npm run check`, `npm run bench`, `npm run pack:dry`).
+
 ## 0.14.6 — 2026-12-06
 
 - **Plugin Mesh `v1` / `1.0.0` (`mesh/`, `scripts/check.ts`):** Updated the vendored manifest-verified plugin mesh to wire major `1` (`Symbol.for("opencode.mesh.v1")`, `BRIDGE_REVISION: 1.0.0`, 17 SHA-256-checked files).

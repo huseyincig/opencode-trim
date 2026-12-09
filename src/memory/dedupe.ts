@@ -119,20 +119,6 @@ export function jaccardSimilarity(a: string, b: string): number {
   return setOverlap(tokenShingles(ta, 3), tokenShingles(tb, 3)).jaccard;
 }
 
-function nonRevisionConditions(list: readonly string[]): string[] {
-  return list
-    .map((x) => foldCanonical(normalizeText(x)))
-    .filter((x) => x.length > 0 && !x.startsWith('rev:'))
-    .sort();
-}
-
-function sameConditions(a: readonly string[], b: readonly string[], ignoreRevision: boolean = false): boolean {
-  const sa = ignoreRevision ? nonRevisionConditions(a) : [...a].map((x) => foldCanonical(normalizeText(x))).sort();
-  const sb = ignoreRevision ? nonRevisionConditions(b) : [...b].map((x) => foldCanonical(normalizeText(x))).sort();
-  if (sa.length !== sb.length) return false;
-  return sa.every((v, i) => v === sb[i]);
-}
-
 function isConflictingPolarity(a: Polarity, b: Polarity): boolean {
   if (a === b) return false;
   if ((a === 'positive' && b === 'negative') || (a === 'negative' && b === 'positive')) return true;
@@ -154,77 +140,75 @@ export interface RelationResult {
   readonly similarity?: number;
 }
 
-export function classifyCandidateRelation(
-  candidate: ExtractedCandidate,
-  existingRecords: readonly MemoryRecord[],
-  opts?: { nearThreshold?: number; disableNearDedup?: boolean },
-): RelationResult {
-  const nearThreshold = opts?.nearThreshold ?? 0.85;
-  const candKey = normalizeTypedKey(candidate.key);
-  const candCondFp = conditionFingerprint(candidate.conditions, candidate.kind);
-  const candCanon = canonicalPayload(candidate);
-  const candHash = createHash('sha256').update(candCanon).digest('hex');
-  const candTime = candidate.sourceTime ?? candidate.observedAt;
-
-  const scoped = existingRecords.filter(
-    (r) =>
-      r.status === 'ACTIVE' &&
-      r.namespace === candidate.namespace &&
-      r.scope === candidate.scope &&
-      r.scopeID === candidate.scopeID &&
-      r.kind === candidate.kind,
-  );
-
-  // L1: Exact duplicate (hash + canonical verification).
+function findExactDuplicate(
+  scoped: readonly MemoryRecord[],
+  candHash: string,
+  candCanon: string,
+): RelationResult | undefined {
   for (const r of scoped) {
     if (r.contentHash === candHash && canonicalPayload(r) === candCanon) {
       return { kind: 'exact-duplicate', targetID: r.id, similarity: 1 };
     }
   }
+  return undefined;
+}
 
-  // L2: Condition-bound typed key/value relation with chronology guard & authority dominance.
-  if (candKey) {
-    const isVerif = candidate.kind === 'VERIFICATION' || candidate.kind === 'FAILURE';
-    for (const r of scoped) {
-      if (normalizeTypedKey(r.key) !== candKey) continue;
-      const recCondFp = conditionFingerprint(r.conditions, r.kind);
-      // Distinct conditions on the same typed key occupy separate conditional slots (never clobber global rules).
-      if (recCondFp !== candCondFp) continue;
+function isAuthorizedReplacement(candidate: ExtractedCandidate, existing: MemoryRecord): boolean {
+  const candRank = AUTHORITY_RANK[candidate.authority] ?? 0;
+  const existingRank = AUTHORITY_RANK[existing.authority] ?? 0;
+  return (
+    candRank >= existingRank &&
+    candRank >= 4 &&
+    (candidate.evidenceLevel === 'DIRECT' || candidate.evidenceLevel === 'CORROBORATED')
+  );
+}
 
-      const recTime = Math.max(r.observedAt, r.validFrom ?? 0);
-      // Chronology guard: older replay event MUST NEVER supersede a newer active decision.
-      if (candTime < recTime) {
-        return { kind: 'stale-older-event', targetID: r.id };
-      }
+function classifyTypedRelation(
+  candidate: ExtractedCandidate,
+  scoped: readonly MemoryRecord[],
+  candKey: string,
+  candCondFp: string,
+  candTime: number,
+): RelationResult | undefined {
+  const isVerif = candidate.kind === 'VERIFICATION' || candidate.kind === 'FAILURE';
+  for (const r of scoped) {
+    if (normalizeTypedKey(r.key) !== candKey) continue;
+    const recCondFp = conditionFingerprint(r.conditions, r.kind);
+    // Distinct conditions on the same typed key occupy separate conditional slots (never clobber global rules).
+    if (recCondFp !== candCondFp) continue;
 
-      const sameVal = (r.value ?? '') === (candidate.value ?? '');
-      const samePol = r.polarity === candidate.polarity;
-      const newRevisionProof = Boolean(
-        isVerif &&
-        candidate.sourceRevision &&
-        r.sourceRevision !== candidate.sourceRevision,
-      );
-      if (sameVal && samePol && !newRevisionProof) {
-        return { kind: 'same-typed-value', targetID: r.id };
-      }
-
-      const candRank = AUTHORITY_RANK[candidate.authority] ?? 0;
-      const existingRank = AUTHORITY_RANK[r.authority] ?? 0;
-      const authorized =
-        candRank >= existingRank &&
-        candRank >= 4 &&
-        (candidate.evidenceLevel === 'DIRECT' || candidate.evidenceLevel === 'CORROBORATED');
-      if (authorized) {
-        return { kind: 'authorized-typed-replacement', targetID: r.id };
-      }
-      return { kind: 'contradiction-unproven', targetID: r.id };
+    const recTime = Math.max(r.observedAt, r.validFrom ?? 0);
+    // Chronology guard: older replay event MUST NEVER supersede a newer active decision.
+    if (candTime < recTime) {
+      return { kind: 'stale-older-event', targetID: r.id };
     }
-  }
 
-  if (opts?.disableNearDedup === true) {
-    return { kind: 'none' };
-  }
+    const sameVal = (r.value ?? '') === (candidate.value ?? '');
+    const samePol = r.polarity === candidate.polarity;
+    const newRevisionProof = Boolean(
+      isVerif &&
+      candidate.sourceRevision &&
+      r.sourceRevision !== candidate.sourceRevision,
+    );
+    if (sameVal && samePol && !newRevisionProof) {
+      return { kind: 'same-typed-value', targetID: r.id };
+    }
 
+    if (isAuthorizedReplacement(candidate, r)) {
+      return { kind: 'authorized-typed-replacement', targetID: r.id };
+    }
+    return { kind: 'contradiction-unproven', targetID: r.id };
+  }
+  return undefined;
+}
+
+function findNearDuplicate(
+  candidate: ExtractedCandidate,
+  scoped: readonly MemoryRecord[],
+  candKey: string | undefined,
+  candCondFp: string,
+  nearThreshold: number,
+): RelationResult | undefined {
   // L3: Bounded approximate lexical match over active same-scope records.
   let bestNear: { id: string; sim: number } | null = null;
   const candToks = new Set(tokenizeForSimilarity(candidate.text));
@@ -251,9 +235,48 @@ export function classifyCandidateRelation(
     }
   }
 
-  if (bestNear) {
-    return { kind: 'near-duplicate', targetID: bestNear.id, similarity: bestNear.sim };
+  return bestNear
+    ? { kind: 'near-duplicate', targetID: bestNear.id, similarity: bestNear.sim }
+    : undefined;
+}
+
+export function classifyCandidateRelation(
+  candidate: ExtractedCandidate,
+  existingRecords: readonly MemoryRecord[],
+  opts?: { nearThreshold?: number; disableNearDedup?: boolean },
+): RelationResult {
+  const nearThreshold = opts?.nearThreshold ?? 0.85;
+  const candKey = normalizeTypedKey(candidate.key);
+  const candCondFp = conditionFingerprint(candidate.conditions, candidate.kind);
+  const candCanon = canonicalPayload(candidate);
+  const candHash = createHash('sha256').update(candCanon).digest('hex');
+  const candTime = candidate.sourceTime ?? candidate.observedAt;
+
+  const scoped = existingRecords.filter(
+    (r) =>
+      r.status === 'ACTIVE' &&
+      r.namespace === candidate.namespace &&
+      r.scope === candidate.scope &&
+      r.scopeID === candidate.scopeID &&
+      r.kind === candidate.kind,
+  );
+
+  // L1: Exact duplicate (hash + canonical verification).
+  const exact = findExactDuplicate(scoped, candHash, candCanon);
+  if (exact) return exact;
+
+  // L2: Condition-bound typed key/value relation with chronology guard & authority dominance.
+  if (candKey) {
+    const typed = classifyTypedRelation(candidate, scoped, candKey, candCondFp, candTime);
+    if (typed) return typed;
   }
+
+  if (opts?.disableNearDedup === true) {
+    return { kind: 'none' };
+  }
+
+  const near = findNearDuplicate(candidate, scoped, candKey, candCondFp, nearThreshold);
+  if (near) return near;
 
   return { kind: 'none' };
 }

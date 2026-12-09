@@ -291,134 +291,207 @@ export function sumPrunedMsgChars(messages: unknown): number {
   for(const m of messages) total+=getPrunedMsgChars(m);
   return total;
 }
+
+interface RequestMeasurement {
+  estimatedTokens: number;
+  estimatedChars: number;
+  overheadTokens: number;
+  systemChars: number;
+  chatChars: number;
+  toolChars: number;
+  mediaPresent: boolean;
+  toolCharsByName: Map<string, number>;
+  toolSchemaChars: number;
+  toolCount: number;
+  lastReportedBase: number | undefined;
+  lastFromNative: boolean;
+  trailingAfterReported: number;
+  prunedCharsSoFar: number;
+}
+
+const SAFE_TOOL_NAME = /^[a-z0-9_.:-]{1,32}$/i;
+
+function isToolPart(p: any): boolean {
+  const t = typeof p?.type === 'string' ? p.type.toLowerCase() : '';
+  return t === 'tool' || t === 'tool-call' || t === 'tool_use' || t === 'tool-result' || t === 'tool_result' || t === 'tool-invocation' || t === 'dynamic-tool';
+}
+
+function addToolChars(toolCharsByName: Map<string, number>, rawName: unknown, chars: number): void {
+  if (chars <= 0) return;
+  const raw = typeof rawName === 'string' ? rawName.trim().toLowerCase() : '';
+  const key = raw && SAFE_TOOL_NAME.test(raw) ? raw : 'tool';
+  toolCharsByName.set(key, (toolCharsByName.get(key) ?? 0) + chars);
+}
+
+function measureSystemParts(parts: any, calibratedCpt: number | undefined, m: RequestMeasurement): void {
+  for (const part of parts) {
+    const text = typeof part === 'string'
+      ? part.slice(0, 600_000)
+      : obj(part) && typeof part.text === 'string'
+        ? part.text.slice(0, 600_000)
+        : limitedStringify(part);
+    m.estimatedChars += text.length;
+    m.systemChars += text.length;
+    const tok = estimateTokens(text, calibratedCpt);
+    m.estimatedTokens += tok;
+    m.overheadTokens += tok;
+  }
+}
+
+function measureContentParts(content: any[], msg: any, role: string, isToolMsg: boolean, isSysMsg: boolean, calibratedCpt: number | undefined, m: RequestMeasurement): number {
+  let tokens = 0;
+  for (const part of content) {
+    if (!obj(part)) continue;
+    const measured = measurePart(part, 600_000, calibratedCpt);
+    if (measured.media) m.mediaPresent = true;
+    m.estimatedChars += measured.chars;
+    if (isToolMsg || isToolPart(part)) {
+      m.toolChars += measured.chars;
+      addToolChars(m.toolCharsByName, part.toolName ?? part.name ?? part.tool ?? msg?.toolName ?? msg?.tool ?? role, measured.chars);
+    } else if (isSysMsg) m.systemChars += measured.chars;
+    else m.chatChars += measured.chars;
+    tokens += measured.tokens;
+  }
+  return tokens;
+}
+
+function measureMessageContent(msg: any, role: string, calibratedCpt: number | undefined, m: RequestMeasurement): number {
+  const isToolMsg = role === 'tool' || role === 'shell';
+  const isSysMsg = role === 'system' || role === 'skill';
+  let msgTokens = 12;
+  if (typeof msg?.reasoning_content === 'string') {
+    const rtext = msg.reasoning_content.slice(0, 600_000);
+    m.estimatedChars += rtext.length;
+    m.chatChars += rtext.length;
+    msgTokens += estimateTokens(rtext, calibratedCpt);
+  }
+  const content = msg?.content;
+  if (typeof content === 'string') {
+    const text = content.slice(0, 600_000);
+    m.estimatedChars += text.length;
+    if (isToolMsg) { m.toolChars += text.length; addToolChars(m.toolCharsByName, msg?.tool ?? msg?.name ?? role, text.length); }
+    else if (isSysMsg) m.systemChars += text.length;
+    else m.chatChars += text.length;
+    msgTokens += estimateTokens(text, calibratedCpt);
+  } else if (Array.isArray(content)) {
+    msgTokens += measureContentParts(content, msg, role, isToolMsg, isSysMsg, calibratedCpt, m);
+  }
+  return msgTokens;
+}
+
+function applyReportedTokens(msg: any, msgTokens: number, calibratedCpt: number | undefined, native: NativeTokenInfo | undefined, m: RequestMeasurement): void {
+  let reported = extractMsgReportedTokens(msg);
+  let fromNative = false;
+  if (reported === undefined && native?.tokens && typeof msg?.id === 'string') {
+    const v = native.tokens.get(msg.id);
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) { reported = v; fromNative = true; }
+  }
+  if (reported !== undefined) {
+    // Real counts already include drops applied in the request they measured; only newer drops are subtracted.
+    const newlyPruned = fromNative ? Math.max(0, m.prunedCharsSoFar - (native?.baselineChars ?? 0)) : m.prunedCharsSoFar;
+    const reclaimedTokens = Math.floor(newlyPruned / (calibratedCpt ?? 3));
+    m.lastReportedBase = Math.max(0, reported - reclaimedTokens);
+    m.lastFromNative = fromNative;
+    m.trailingAfterReported = 0;
+  } else if (m.lastReportedBase !== undefined) {
+    m.trailingAfterReported += msgTokens;
+  }
+}
+
+function measureMessages(messages: any, calibratedCpt: number | undefined, native: NativeTokenInfo | undefined, m: RequestMeasurement): void {
+  for (const msg of messages) {
+    m.prunedCharsSoFar += getPrunedMsgChars(msg);
+    const role = String(msg?.role ?? msg?.type ?? '').toLowerCase();
+    const msgTokens = measureMessageContent(msg, role, calibratedCpt, m);
+    m.estimatedTokens += msgTokens;
+    applyReportedTokens(msg, msgTokens, calibratedCpt, native, m);
+  }
+}
+
+function measureToolSchemas(tools: any, calibratedCpt: number | undefined, m: RequestMeasurement): void {
+  for (const [name, tool] of Object.entries(tools ?? {})) {
+    m.toolCount++;
+    const text = limitedStringify(tool);
+    const len = name.length + text.length;
+    m.toolSchemaChars += len;
+    m.estimatedChars += len;
+    m.systemChars += len;
+    const tok = estimateTokens(name, calibratedCpt) + estimateTokens(text, calibratedCpt);
+    m.estimatedTokens += tok;
+    m.overheadTokens += tok;
+  }
+}
+
+function measurePromptParts(event: any, calibratedCpt: number | undefined, native?: NativeTokenInfo): RequestMeasurement {
+  const m: RequestMeasurement = {
+    estimatedTokens: 0,
+    estimatedChars: 0,
+    overheadTokens: 0,
+    systemChars: 0,
+    chatChars: 0,
+    toolChars: 0,
+    mediaPresent: false,
+    toolCharsByName: new Map<string, number>(),
+    toolSchemaChars: 0,
+    toolCount: 0,
+    lastReportedBase: undefined,
+    lastFromNative: false,
+    trailingAfterReported: 0,
+    prunedCharsSoFar: 0,
+  };
+  measureSystemParts(event?.system ?? [], calibratedCpt, m);
+  measureMessages(event?.messages ?? [], calibratedCpt, native, m);
+  measureToolSchemas(event?.tools, calibratedCpt, m);
+  return m;
+}
+
+interface WindowBudget {
+  context: number | undefined;
+  usable: number | undefined;
+  ratio: number | undefined;
+}
+
+function resolveWindowBudget(model: ResolvedModelLimit, options: any, effectiveTokens: number): WindowBudget {
+  const context = model.context;
+  const cappedModelOutput = context && model.output ? Math.min(model.output, Math.floor(context * 0.25)) : (model.output ?? 0);
+  const rawReserve = Math.max(options.outputReserveTokens, cappedModelOutput);
+  const uncappedHeadroom = model.capped && context && model.uncappedContext && model.uncappedContext > context ? model.uncappedContext - context : 0;
+  const reserve = Math.max(0, rawReserve - uncappedHeadroom);
+  const usable = context && context > reserve ? context - reserve : undefined;
+  const ratio = usable ? effectiveTokens / usable : undefined;
+  return { context, usable, ratio };
+}
+
+function computePressureBands(m: RequestMeasurement, native: NativeTokenInfo | undefined): { topTools: ToolBloatEntry[]; reportedTokens: number | undefined; effectiveTokens: number } {
+  const topTools: ToolBloatEntry[] = [...m.toolCharsByName.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 3)
+    .map(([name, chars]) => ({ name, chars }));
+  const overheadDelta = m.lastFromNative && typeof native?.baselineOverheadTokens === 'number' && Number.isFinite(native.baselineOverheadTokens)
+    ? Math.max(0, m.overheadTokens - native.baselineOverheadTokens) : 0;
+  const reportedTokens = m.lastReportedBase !== undefined ? m.lastReportedBase + m.trailingAfterReported + overheadDelta : undefined;
+  // Real counts for the latest assistant step are authoritative (they match the OpenCode screen); the byte estimate
+  // is only a floor for provider counts embedded in messages and the fallback when no real count exists.
+  const effectiveTokens = reportedTokens !== undefined ? (m.lastFromNative ? reportedTokens : Math.max(m.estimatedTokens, reportedTokens)) : m.estimatedTokens;
+  return { topTools, reportedTokens, effectiveTokens };
+}
+
 export function estimateRequest(event: any, modelLimits: Map<string, ModelLimitEntry>, options: any, native?: NativeTokenInfo): PressureEstimate {
   const model=resolveModelLimit(event,modelLimits,options);
   const calibratedCpt=typeof native?.charsPerToken==='number' && Number.isFinite(native.charsPerToken) && native.charsPerToken>=1.5 && native.charsPerToken<=6.0
     ? native.charsPerToken
     : undefined;
-  let estimatedTokens=0;
-  let estimatedChars=0; // visible text chars counted by the same walk as estimatedTokens
-  let overheadTokens=0;
-  let systemChars=0;
-  let chatChars=0;
-  let toolChars=0;
-  let mediaPresent=false;
-  let lastReportedBase;
-  let lastFromNative=false;
-  let trailingAfterReported=0;
-  let prunedCharsSoFar=0;
-  const isToolPart=(p: any): boolean => {
-    const t=typeof p?.type==='string'?p.type.toLowerCase():'';
-    return t==='tool'||t==='tool-call'||t==='tool_use'||t==='tool-result'||t==='tool_result'||t==='tool-invocation'||t==='dynamic-tool';
-  };
-  for(const part of event?.system??[]) {
-    const text=typeof part==='string'
-      ? part.slice(0,600_000)
-      : obj(part)&&typeof part.text==='string'
-        ? part.text.slice(0,600_000)
-        : limitedStringify(part);
-    estimatedChars+=text.length;
-    systemChars+=text.length;
-    const tok=estimateTokens(text,calibratedCpt);
-    estimatedTokens+=tok;
-    overheadTokens+=tok;
-  }
-  const toolCharsByName=new Map<string, number>();
-  const SAFE_TOOL_NAME=/^[a-z0-9_.:-]{1,32}$/i;
-  const addToolChars=(rawName: unknown, chars: number): void => {
-    if(chars<=0)return;
-    const raw=typeof rawName==='string'?rawName.trim().toLowerCase():'';
-    const key=raw&&SAFE_TOOL_NAME.test(raw)?raw:'tool';
-    toolCharsByName.set(key,(toolCharsByName.get(key)??0)+chars);
-  };
-  for(const msg of event?.messages??[]) {
-    prunedCharsSoFar+=getPrunedMsgChars(msg);
-    let msgTokens=12;
-    const role=String(msg?.role??msg?.type??'').toLowerCase();
-    const isToolMsg=role==='tool'||role==='shell';
-    const isSysMsg=role==='system'||role==='skill';
-    if(typeof msg?.reasoning_content==='string') {
-      const rtext=msg.reasoning_content.slice(0,600_000);
-      estimatedChars+=rtext.length;
-      chatChars+=rtext.length;
-      msgTokens+=estimateTokens(rtext,calibratedCpt);
-    }
-    const content=msg?.content;
-    if(typeof content==='string') {
-      const text=content.slice(0,600_000);
-      estimatedChars+=text.length;
-      if(isToolMsg){ toolChars+=text.length; addToolChars(msg?.tool??msg?.name??role,text.length); }
-      else if(isSysMsg) systemChars+=text.length;
-      else chatChars+=text.length;
-      msgTokens+=estimateTokens(text,calibratedCpt);
-    } else if(Array.isArray(content)) {
-      for(const part of content) {
-        if(!obj(part)) continue;
-        const measured=measurePart(part,600_000,calibratedCpt);
-        if(measured.media) mediaPresent=true;
-        estimatedChars+=measured.chars;
-        if(isToolMsg||isToolPart(part)){ toolChars+=measured.chars; addToolChars(part.toolName??part.name??part.tool??msg?.toolName??msg?.tool??role,measured.chars); }
-        else if(isSysMsg) systemChars+=measured.chars;
-        else chatChars+=measured.chars;
-        msgTokens+=measured.tokens;
-      }
-    }
-    estimatedTokens+=msgTokens;
-    let reported=extractMsgReportedTokens(msg);
-    let fromNative=false;
-    if(reported===undefined&&native?.tokens&&typeof msg?.id==='string'){
-      const v=native.tokens.get(msg.id);
-      if(typeof v==='number'&&Number.isFinite(v)&&v>0){reported=v;fromNative=true;}
-    }
-    if(reported!==undefined){
-      // Real counts already include drops applied in the request they measured; only newer drops are subtracted.
-      const newlyPruned=fromNative?Math.max(0,prunedCharsSoFar-(native?.baselineChars??0)):prunedCharsSoFar;
-      const reclaimedTokens=Math.floor(newlyPruned/(calibratedCpt??3));
-      lastReportedBase=Math.max(0,reported-reclaimedTokens);
-      lastFromNative=fromNative;
-      trailingAfterReported=0;
-    }else if(lastReportedBase!==undefined){
-      trailingAfterReported+=msgTokens;
-    }
-  }
-  let toolSchemaChars=0;
-  let toolCount=0;
-  for(const [name,tool] of Object.entries(event?.tools??{})) {
-    toolCount++;
-    const text=limitedStringify(tool);
-    const len=name.length+text.length;
-    toolSchemaChars+=len;
-    estimatedChars+=len;
-    systemChars+=len;
-    const tok=estimateTokens(name,calibratedCpt)+estimateTokens(text,calibratedCpt);
-    estimatedTokens+=tok;
-    overheadTokens+=tok;
-  }
-  const topTools: ToolBloatEntry[]=[...toolCharsByName.entries()]
-    .sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]))
-    .slice(0,3)
-    .map(([name,chars])=>({name,chars}));
-  const overheadDelta=lastFromNative && typeof native?.baselineOverheadTokens==='number' && Number.isFinite(native.baselineOverheadTokens)
-    ? Math.max(0,overheadTokens-native.baselineOverheadTokens) : 0;
-  const reportedTokens=lastReportedBase!==undefined ? lastReportedBase+trailingAfterReported+overheadDelta : undefined;
-  // Real counts for the latest assistant step are authoritative (they match the OpenCode screen); the byte estimate
-  // is only a floor for provider counts embedded in messages and the fallback when no real count exists.
-  const effectiveTokens=reportedTokens!==undefined ? (lastFromNative ? reportedTokens : Math.max(estimatedTokens,reportedTokens)) : estimatedTokens;
-  const context=model.context;
-  const cappedModelOutput=context&&model.output ? Math.min(model.output,Math.floor(context*0.25)) : (model.output??0);
-  const rawReserve=Math.max(options.outputReserveTokens,cappedModelOutput);
-  const uncappedHeadroom=model.capped&&context&&model.uncappedContext&&model.uncappedContext>context ? model.uncappedContext-context : 0;
-  const reserve=Math.max(0,rawReserve-uncappedHeadroom);
-  const usable=context && context>reserve ? context-reserve:undefined;
-  const ratio=usable ? effectiveTokens/usable:undefined;
-  const econ=resolveModelCacheEconomics(event,modelLimits,effectiveTokens);
-  const out: PressureEstimate = {estimatedTokens,estimatedChars,modelContext:context,
+  const measured = measurePromptParts(event, calibratedCpt, native);
+  const { topTools, reportedTokens, effectiveTokens } = computePressureBands(measured, native);
+  const budget = resolveWindowBudget(model, options, effectiveTokens);
+  const econ = resolveModelCacheEconomics(event, modelLimits, effectiveTokens);
+  const out: PressureEstimate = { estimatedTokens: measured.estimatedTokens, estimatedChars: measured.estimatedChars, modelContext: budget.context,
     ...(model.uncappedContext!==undefined?{uncappedModelContext:model.uncappedContext}:{}),
-    modelSource:model.source,usableTokens:usable,
-    ratio,estimated:true,mediaPresent,effectiveTokens,overheadTokens,
+    modelSource:model.source,usableTokens:budget.usable,
+    ratio:budget.ratio,estimated:true,mediaPresent:measured.mediaPresent,effectiveTokens,overheadTokens:measured.overheadTokens,
     ...(econ.source!=='default'?{cacheWriteOverheadRatio:econ.writeOverheadRatio}:{}),
-    breakdown:{systemChars,chatChars,toolChars},
-    diagnostics:{toolSchemaChars,toolCount,topTools}};
+    breakdown:{systemChars:measured.systemChars,chatChars:measured.chatChars,toolChars:measured.toolChars},
+    diagnostics:{toolSchemaChars:measured.toolSchemaChars,toolCount:measured.toolCount,topTools}};
   if(reportedTokens!==undefined) out.reportedTokens=reportedTokens;
   return out;
 }

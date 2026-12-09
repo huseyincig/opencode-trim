@@ -1,4 +1,4 @@
-import { compactRows, familyLimits, foldMatching, isNoiseMeter, splitLines } from "./util.js";
+import { compactRowsCapped, familyLimits, foldMatching, isNoiseMeter, splitLines } from "./util.js";
 export const id = "gh";
 export const priority = 84;
 const POLL_NOISE = /^(?:Refreshing run status|Press Ctrl\+C|To see logs|Waiting for|Queued|In progress|\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏*]\s)/i;
@@ -14,5 +14,5 @@ export function match(ctx) {
 export function compress(text, ctx) {
     const { maxLines } = familyLimits(ctx);
     const { text: folded } = foldMatching(splitLines(text), (l) => POLL_NOISE.test(l.trim()) || isNoiseMeter(l), "status polling lines omitted");
-    return compactRows(folded.split("\n"), Math.min(maxLines, 140));
+    return compactRowsCapped(folded.split("\n"), maxLines, 140);
 }

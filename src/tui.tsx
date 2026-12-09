@@ -55,6 +55,8 @@ const REFRESH_EVENTS = [
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
+  "session.moved",
+  "session.revert.committed",
 ]
 const RELOAD_EVENTS = ["plugin.updated", "model.updated", "provider.updated"]
 
@@ -215,6 +217,80 @@ export default Plugin.define({
       : name === "accent" ? theme?.text?.accent?.base ?? theme?.text?.accent ?? okColor()
       : base()
 
+    function SidebarCollapsedRow(p: { model: () => any; header: () => any; segments: () => BarSegments }) {
+      return (
+        <box width="100%" flexDirection="row" justifyContent="space-between" alignItems="center" flexShrink={0} onMouseUp={toggle}>
+          <box flexDirection="row" alignItems="center" flexShrink={0}>
+            <text fg={muted()} wrapMode="none">{"▶ "}</text>
+            <box backgroundColor={badgeColor()} paddingLeft={1} paddingRight={1}>
+              <text fg={bgColor()} wrapMode="none">trim</text>
+            </box>
+          </box>
+          <box flexGrow={1} flexDirection="row" justifyContent="center" alignItems="center" marginLeft={1} marginRight={1}>
+            <SegmentedBar segments={p.segments()} sysColor={sysColor()} chatColor={chatColor()} toolsColor={okColor()} emptyColor={faint()} />
+          </box>
+          <box flexDirection="row" alignItems="center" flexShrink={0}>
+            <text fg={tone(p.model().health.tone)} wrapMode="none"><b>{p.model().context.percentText}</b></text>
+            <Show when={p.header().marker}>
+              <text fg={tone("warning")} wrapMode="none">{" " + p.header().marker}</text>
+            </Show>
+          </box>
+        </box>
+      )
+    }
+
+    function SidebarExpandedView(p: { model: () => any; header: () => any; segments: () => BarSegments; stale: () => boolean; failed: () => boolean }) {
+      return (
+        <>
+          <box width="100%" flexDirection="row" alignItems="center" flexShrink={0} onMouseUp={toggle}>
+            <text fg={muted()} wrapMode="none">{"▼ "}</text>
+            <box backgroundColor={badgeColor()} paddingLeft={1} paddingRight={1}>
+              <text fg={bgColor()} wrapMode="none">trim</text>
+            </box>
+            <text fg={muted()} wrapMode="none">{" v" + TRIM_VERSION}</text>
+            <text fg={tone(p.model().health.tone)} flexShrink={1} wrapMode="none">{" · ● " + p.model().health.label}</text>
+            <Show when={p.header().marker}>
+              <text fg={tone("warning")} flexShrink={0} wrapMode="none">{" " + p.header().marker}</text>
+            </Show>
+          </box>
+          <box width="100%" flexDirection="column" paddingLeft={0} paddingRight={0} gap={0}>
+            <box width="100%" flexDirection="row" justifyContent="flex-start" alignItems="center" flexShrink={0} overflow="hidden" marginTop={1}>
+              <SegmentedBar segments={p.segments()} sysColor={sysColor()} chatColor={chatColor()} toolsColor={okColor()} emptyColor={faint()} />
+            </box>
+            <box width="100%" flexDirection="row" justifyContent="space-between" alignItems="center" flexShrink={0}>
+              <box flexDirection="row" alignItems="center" flexShrink={0}>
+                <text fg={sysColor()} wrapMode="none">sys </text>
+                <text fg={base()} wrapMode="none"><b>{p.model().composition.sysText}</b></text>
+              </box>
+              <box flexDirection="row" alignItems="center" flexShrink={0}>
+                <text fg={chatColor()} wrapMode="none">chat </text>
+                <text fg={base()} wrapMode="none"><b>{p.model().composition.chatText}</b></text>
+              </box>
+              <box flexDirection="row" alignItems="center" flexShrink={0}>
+                <text fg={okColor()} wrapMode="none">tools </text>
+                <text fg={base()} wrapMode="none"><b>{p.model().composition.toolsText}</b></text>
+              </box>
+            </box>
+            <Show when={viewMode() === "default"}>
+              <For each={p.model().normalRows}>
+                {(row) => <StatRow label={row.label} value={row.parts.join(" · ")} labelColor={muted()} valueColor={tone(row.tone)} />}
+              </For>
+            </Show>
+            <Show when={viewMode() === "expanded"}>
+              <For each={p.model().detailRows}>
+                {(row) => <StatRow label={row.label} value={row.parts.join(" · ")} labelColor={muted()} valueColor={tone(row.tone)} />}
+              </For>
+            </Show>
+            <Show when={p.stale()}>
+              <text fg={theme?.text?.faint ?? muted()} flexShrink={1} wrapMode="none">
+                {p.failed() ? "stats unavailable" : "stats stale"}
+              </text>
+            </Show>
+          </box>
+        </>
+      )
+    }
+
     function TrimSidebar(props: { sessionID?: string }) {
       // Hidden until the first successful stats RPC snapshot (the server's tui.enabled is the opt-in).
       // Kept across session switches so the sidebar never unmounts/flickers when changing sessions.
@@ -230,29 +306,33 @@ export default Plugin.define({
       const [now, setNow] = createSignal(Date.now())
       const running = () => !!props.sessionID && context.data?.session?.status?.(props.sessionID) === "running"
 
+      const resetSessionState = () => {
+        latestState = {
+          snapshot: null,
+          nativeTokens: null,
+          nativeLimit: null,
+          sessionCreatedAt: null,
+          history: null,
+          compDetails: null,
+          msgBreakdown: null,
+        }
+        setSnapshot(null)
+        setFailed(false)
+        setNativeTokens(null)
+        setNativeLimit(null)
+        setSessionCreatedAt(null)
+        setHistory(null)
+        setCompDetails(null)
+        setMsgBreakdown(null)
+      }
+
       createEffect(
         on(
           () => props.sessionID,
           (sessionID) => {
             activeSessionID = sessionID
             sessionGen += 1
-            latestState = {
-              snapshot: null,
-              nativeTokens: null,
-              nativeLimit: null,
-              sessionCreatedAt: null,
-              history: null,
-              compDetails: null,
-              msgBreakdown: null,
-            }
-            setSnapshot(null)
-            setFailed(false)
-            setNativeTokens(null)
-            setNativeLimit(null)
-            setSessionCreatedAt(null)
-            setHistory(null)
-            setCompDetails(null)
-            setMsgBreakdown(null)
+            resetSessionState()
             if (!sessionID) return
             let seq = 0
             let disposed = false
@@ -290,6 +370,39 @@ export default Plugin.define({
               return { limit, createdAt }
             }
 
+            const applySnapshot = (next: any, mine: number): boolean => {
+              if (disposed || mine !== seq) return false
+              const validSnap = next && typeof next.sessionID === "string" && next.sessionID !== sessionID ? null : next
+              setSnapshot(validSnap ?? null)
+              latestState.snapshot = validSnap ?? null
+              setFailed(validSnap == null)
+              if (validSnap != null) {
+                setVisible(true)
+                hiddenRetries = 0
+                hiddenStopped = false
+              } else if (!visible()) {
+                hiddenRetries += 1
+                if (hiddenRetries >= MAX_HIDDEN_RETRIES) hiddenStopped = true
+                return false
+              }
+              lastNowTick = Date.now()
+              setNow(lastNowTick)
+              return true
+            }
+
+            const reportSnapshotFailure = (err: unknown, mine: number): boolean => {
+              if (disposed || mine !== seq) return false
+              setFailed(true)
+              lastNowTick = Date.now()
+              setNow(lastNowTick)
+              if (!visible()) {
+                hiddenRetries += 1
+                if (isRpcUnavailable(err) || hiddenRetries >= MAX_HIDDEN_RETRIES) hiddenStopped = true
+                return false
+              }
+              return true
+            }
+
             const fetchNow = async () => {
               if (disposed) return
               if (inFlight) {
@@ -301,116 +414,95 @@ export default Plugin.define({
                 const mine = ++seq
                 // Probe RPC first: when server tui.enabled is false, avoid unnecessary message/model sync calls.
                 let next: any
+                let proceed = false
                 try {
                   next = await withTimeout(
                     Promise.resolve(rpc.snapshot({ sessionID }, context.location ? { location: context.location } : undefined)),
                   )
-                  if (disposed || mine !== seq) return
-                  if (next && typeof next.sessionID === "string" && next.sessionID !== sessionID) {
-                    next = null
-                  }
-                  setSnapshot(next ?? null)
-                  latestState.snapshot = next ?? null
-                  setFailed(next == null)
-                  if (next != null) {
-                    setVisible(true)
-                    hiddenRetries = 0
-                    hiddenStopped = false
-                  } else if (!visible()) {
-                    hiddenRetries += 1
-                    if (hiddenRetries >= MAX_HIDDEN_RETRIES) hiddenStopped = true
-                    return
-                  }
-                  lastNowTick = Date.now()
-                  setNow(lastNowTick)
+                  proceed = applySnapshot(next, mine)
                 } catch (err) {
-                  if (disposed || mine !== seq) return
-                  setFailed(true)
-                  lastNowTick = Date.now()
-                  setNow(lastNowTick)
-                  if (!visible()) {
-                    hiddenRetries += 1
-                    if (isRpcUnavailable(err) || hiddenRetries >= MAX_HIDDEN_RETRIES) hiddenStopped = true
-                    return
-                  }
+                  proceed = reportSnapshotFailure(err, mine)
                 }
-
-                if (!visible()) return
-
-                const hasServerBreakdown = Boolean(next?.context?.breakdown)
-                try {
-                  const messages = context.data?.session?.message
-                  if (messages && typeof messages.list === "function") {
-                    let list = await withTimeout(Promise.resolve(messages.list(sessionID)))
-                    let msgKey = messageListKey(list)
-                    const unchanged = msgKey === lastMsgKey && (hasServerBreakdown || !lastHadServerBreakdown)
-                    if (!unchanged) {
-                      let tokens = nativeContextTokens(list)
-                      if (tokens === null && !messagesSynced && typeof messages.sync === "function") {
-                        // The TUI message cache is empty until synced; sync at most once per session mount.
-                        messagesSynced = true
-                        try { await withTimeout(Promise.resolve(messages.sync(sessionID))) } catch {}
-                        list = await withTimeout(Promise.resolve(messages.list(sessionID)))
-                        msgKey = messageListKey(list)
-                        tokens = nativeContextTokens(list)
-                      }
-                      if (!disposed && mine === seq) {
-                        const hist = compactionHistory(list)
-                        const details = compactionBreakdown(list)
-                        const breakdown = hasServerBreakdown ? null : messageBreakdown(list)
-                        lastMsgKey = msgKey
-                        lastHadServerBreakdown = hasServerBreakdown
-                        setNativeTokens(tokens)
-                        setHistory(hist)
-                        setCompDetails(details)
-                        setMsgBreakdown(breakdown)
-                        latestState.nativeTokens = tokens
-                        latestState.history = hist
-                        latestState.compDetails = details
-                        latestState.msgBreakdown = breakdown
-                      }
-                    } else if (hasServerBreakdown && !lastHadServerBreakdown && !disposed && mine === seq) {
-                      lastHadServerBreakdown = true
-                      setMsgBreakdown(null)
-                      latestState.msgBreakdown = null
-                    }
-                  }
-                } catch {
-                  if (!disposed && mine === seq) {
-                    lastMsgKey = ""
-                    lastHadServerBreakdown = false
-                    setNativeTokens(null)
-                    setHistory(null)
-                    setCompDetails(null)
-                    setMsgBreakdown(null)
-                    latestState.nativeTokens = null
-                    latestState.history = null
-                    latestState.compDetails = null
-                    latestState.msgBreakdown = null
-                  }
-                }
-
-                try {
-                  const meta = await withTimeout(resolveSessionMeta(sessionID))
-                  if (!disposed && mine === seq) {
-                    setNativeLimit(meta.limit)
-                    setSessionCreatedAt(meta.createdAt)
-                    latestState.nativeLimit = meta.limit
-                    latestState.sessionCreatedAt = meta.createdAt
-                  }
-                } catch {
-                  if (!disposed && mine === seq) {
-                    setNativeLimit(null)
-                    setSessionCreatedAt(null)
-                    latestState.nativeLimit = null
-                    latestState.sessionCreatedAt = null
-                  }
-                }
+                if (!proceed || !visible()) return
+                await syncMessages(mine, sessionID, Boolean(next?.context?.breakdown))
+                await syncSessionMeta(mine, sessionID)
               } finally {
                 inFlight = false
                 if (rerunPending && !disposed) {
                   rerunPending = false
                   schedule()
+                }
+              }
+            }
+
+            async function syncMessages(mine: number, sessionID: string, hasServerBreakdown: boolean): Promise<void> {
+              try {
+                const messages = context.data?.session?.message
+                if (!messages || typeof messages.list !== "function") return
+                let list = await withTimeout(Promise.resolve(messages.list(sessionID)))
+                let msgKey = messageListKey(list)
+                const unchanged = msgKey === lastMsgKey && (hasServerBreakdown || !lastHadServerBreakdown)
+                if (!unchanged) {
+                  let tokens = nativeContextTokens(list)
+                  if (tokens === null && !messagesSynced && typeof messages.sync === "function") {
+                    // The TUI message cache is empty until synced; sync at most once per session mount.
+                    messagesSynced = true
+                    try { await withTimeout(Promise.resolve(messages.sync(sessionID))) } catch {}
+                    list = await withTimeout(Promise.resolve(messages.list(sessionID)))
+                    msgKey = messageListKey(list)
+                    tokens = nativeContextTokens(list)
+                  }
+                  if (!disposed && mine === seq) {
+                    const hist = compactionHistory(list)
+                    const details = compactionBreakdown(list)
+                    const breakdown = hasServerBreakdown ? null : messageBreakdown(list)
+                    lastMsgKey = msgKey
+                    lastHadServerBreakdown = hasServerBreakdown
+                    setNativeTokens(tokens)
+                    setHistory(hist)
+                    setCompDetails(details)
+                    setMsgBreakdown(breakdown)
+                    latestState.nativeTokens = tokens
+                    latestState.history = hist
+                    latestState.compDetails = details
+                    latestState.msgBreakdown = breakdown
+                  }
+                } else if (hasServerBreakdown && !lastHadServerBreakdown && !disposed && mine === seq) {
+                  lastHadServerBreakdown = true
+                  setMsgBreakdown(null)
+                  latestState.msgBreakdown = null
+                }
+              } catch {
+                if (!disposed && mine === seq) {
+                  lastMsgKey = ""
+                  lastHadServerBreakdown = false
+                  setNativeTokens(null)
+                  setHistory(null)
+                  setCompDetails(null)
+                  setMsgBreakdown(null)
+                  latestState.nativeTokens = null
+                  latestState.history = null
+                  latestState.compDetails = null
+                  latestState.msgBreakdown = null
+                }
+              }
+            }
+
+            async function syncSessionMeta(mine: number, sessionID: string): Promise<void> {
+              try {
+                const meta = await withTimeout(resolveSessionMeta(sessionID))
+                if (!disposed && mine === seq) {
+                  setNativeLimit(meta.limit)
+                  setSessionCreatedAt(meta.createdAt)
+                  latestState.nativeLimit = meta.limit
+                  latestState.sessionCreatedAt = meta.createdAt
+                }
+              } catch {
+                if (!disposed && mine === seq) {
+                  setNativeLimit(null)
+                  setSessionCreatedAt(null)
+                  latestState.nativeLimit = null
+                  latestState.sessionCreatedAt = null
                 }
               }
             }
@@ -515,112 +607,9 @@ export default Plugin.define({
           <box flexDirection="column" flexShrink={0} width="100%" gap={0}>
             <Show
               when={viewMode() !== "collapsed"}
-              fallback={
-                <box
-                  width="100%"
-                  flexDirection="row"
-                  justifyContent="space-between"
-                  alignItems="center"
-                  flexShrink={0}
-                  onMouseUp={toggle}
-                >
-                  <box flexDirection="row" alignItems="center" flexShrink={0}>
-                    <text fg={muted()} wrapMode="none">{"▶ "}</text>
-                    <box backgroundColor={badgeColor()} paddingLeft={1} paddingRight={1}>
-                      <text fg={bgColor()} wrapMode="none">trim</text>
-                    </box>
-                  </box>
-                  <box flexGrow={1} flexDirection="row" justifyContent="center" alignItems="center" marginLeft={1} marginRight={1}>
-                    <SegmentedBar
-                      segments={collapsedSegments()}
-                      sysColor={sysColor()}
-                      chatColor={chatColor()}
-                      toolsColor={okColor()}
-                      emptyColor={faint()}
-                    />
-                  </box>
-                  <box flexDirection="row" alignItems="center" flexShrink={0}>
-                    <text fg={tone(model().health.tone)} wrapMode="none"><b>{model().context.percentText}</b></text>
-                    <Show when={header().marker}>
-                      <text fg={tone("warning")} wrapMode="none">{" " + header().marker}</text>
-                    </Show>
-                  </box>
-                </box>
-              }
+              fallback={<SidebarCollapsedRow model={model} header={header} segments={collapsedSegments} />}
             >
-              <box
-                width="100%"
-                flexDirection="row"
-                alignItems="center"
-                flexShrink={0}
-                onMouseUp={toggle}
-              >
-                <text fg={muted()} wrapMode="none">{"▼ "}</text>
-                <box backgroundColor={badgeColor()} paddingLeft={1} paddingRight={1}>
-                  <text fg={bgColor()} wrapMode="none">trim</text>
-                </box>
-                <text fg={muted()} wrapMode="none">{" v" + TRIM_VERSION}</text>
-                <text fg={tone(model().health.tone)} flexShrink={1} wrapMode="none">
-                  {" · ● " + model().health.label}
-                </text>
-                <Show when={header().marker}>
-                  <text fg={tone("warning")} flexShrink={0} wrapMode="none">{" " + header().marker}</text>
-                </Show>
-              </box>
-              <box width="100%" flexDirection="column" paddingLeft={0} paddingRight={0} gap={0}>
-                <box width="100%" flexDirection="row" justifyContent="flex-start" alignItems="center" flexShrink={0} overflow="hidden" marginTop={1}>
-                  <SegmentedBar
-                    segments={expandedSegments()}
-                    sysColor={sysColor()}
-                    chatColor={chatColor()}
-                    toolsColor={okColor()}
-                    emptyColor={faint()}
-                  />
-                </box>
-                <box width="100%" flexDirection="row" justifyContent="space-between" alignItems="center" flexShrink={0}>
-                  <box flexDirection="row" alignItems="center" flexShrink={0}>
-                    <text fg={sysColor()} wrapMode="none">sys </text>
-                    <text fg={base()} wrapMode="none"><b>{model().composition.sysText}</b></text>
-                  </box>
-                  <box flexDirection="row" alignItems="center" flexShrink={0}>
-                    <text fg={chatColor()} wrapMode="none">chat </text>
-                    <text fg={base()} wrapMode="none"><b>{model().composition.chatText}</b></text>
-                  </box>
-                  <box flexDirection="row" alignItems="center" flexShrink={0}>
-                    <text fg={okColor()} wrapMode="none">tools </text>
-                    <text fg={base()} wrapMode="none"><b>{model().composition.toolsText}</b></text>
-                  </box>
-                </box>
-                <Show when={viewMode() === "default"}>
-                  <For each={model().normalRows}>
-                    {(row) => (
-                      <StatRow
-                        label={row.label}
-                        value={row.parts.join(" · ")}
-                        labelColor={muted()}
-                        valueColor={tone(row.tone)}
-                      />
-                    )}
-                  </For>
-                </Show>
-                <Show when={viewMode() === "expanded"}>
-                  <For each={model().detailRows}>
-                    {(row) => (
-                      <StatRow
-                        label={row.label}
-                        value={row.parts.join(" · ")}
-                        labelColor={muted()}
-                        valueColor={tone(row.tone)}
-                      />
-                    )}
-                  </For>
-                </Show>
-                <Show when={stale()}>
-                  <text fg={theme?.text?.faint ?? muted()} flexShrink={1} wrapMode="none">
-                    {failed() ? "stats unavailable" : "stats stale"}
-                  </text>
-                </Show>
-              </box>
+              <SidebarExpandedView model={model} header={header} segments={expandedSegments} stale={stale} failed={failed} />
             </Show>
           </box>
         </Show>
@@ -706,7 +695,10 @@ export default Plugin.define({
     }
     try {
       if (typeof context.keymap?.layer === "function") {
-        disposeKeymap = context.keymap.layer(() => ({
+        // V2 contract: keymap.layer() returns void and the host owns layer lifecycle,
+        // disposing it on plugin deactivation. Keep a guarded runtime check so a
+        // future host that returns a callable/disposable is still cleaned up here.
+        const layer = context.keymap.layer(() => ({
           mode: "global",
           priority: 10,
           commands: [
@@ -722,6 +714,9 @@ export default Plugin.define({
           ],
           bindings: [],
         }))
+        if (typeof layer === "function" || (layer && typeof layer.dispose === "function")) {
+          disposeKeymap = layer
+        }
       }
     } catch {
       disposeKeymap = undefined

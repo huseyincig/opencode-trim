@@ -17,6 +17,71 @@ const COMPACTION_EVENTS = Object.freeze(['session.compaction.started', 'session.
 function obj(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 function valid(reg) { if (!reg || typeof reg.dispose !== 'function')
     throw new Error('opencode-trim: V2 registration missing dispose()'); return reg; }
+function optionalTrimmed(value) {
+    return value !== undefined && value !== null ? String(value).trim() : undefined;
+}
+function boundedOptionalText(value, max, message) {
+    const text = optionalTrimmed(value);
+    if (text && text.length > max)
+        throw new Error(message);
+    return text;
+}
+function parseReduceScope(input) {
+    const scope = input?.scope;
+    if (scope === 'older_tools' || scope === 'target' || scope === 'span')
+        return scope;
+    throw new Error('scope must be "older_tools", "target", or "span"');
+}
+function parseIndexBound(value, name) {
+    if (value === undefined || value === null)
+        return undefined;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 10000) {
+        throw new Error(`${name} must be an integer between 0 and 10000`);
+    }
+    return value;
+}
+function parseKeepRecent(value) {
+    const keepRecent = value !== undefined && value !== null ? value : 4;
+    if (typeof keepRecent !== 'number' || !Number.isInteger(keepRecent) || keepRecent < 1 || keepRecent > 20) {
+        throw new Error('keepRecent must be an integer between 1 and 20');
+    }
+    return keepRecent;
+}
+function reduceSessionIdOf(context) {
+    if (typeof context?.sessionID === 'string' && context.sessionID)
+        return context.sessionID;
+    if (typeof context?.sessionId === 'string' && context.sessionId)
+        return context.sessionId;
+    if (typeof context?.session?.id === 'string' && context.session.id)
+        return context.session.id;
+    return '';
+}
+function normalizeReduceDirective(input) {
+    const scope = parseReduceScope(input);
+    const target = boundedOptionalText(input?.target, 256, 'target must be up to 256 chars');
+    const tool = boundedOptionalText(input?.tool, 64, 'tool must be up to 64 chars');
+    const summary = boundedOptionalText(input?.summary, 1200, 'summary must be up to 1200 chars');
+    if (scope === 'target' && !target && !tool)
+        throw new Error('scope "target" requires target or tool');
+    const startIndex = parseIndexBound(input?.startIndex, 'startIndex');
+    const endIndex = parseIndexBound(input?.endIndex, 'endIndex');
+    if (startIndex !== undefined && endIndex !== undefined && endIndex < startIndex)
+        throw new Error('endIndex must be >= startIndex');
+    const keepRecent = parseKeepRecent(input?.keepRecent);
+    const applyNow = input?.applyNow === true;
+    const mode = applyNow ? 'next-turn' : 'cache-safe';
+    const directive = {
+        scope,
+        ...(target ? { target } : {}),
+        ...(tool ? { tool } : {}),
+        ...(startIndex !== undefined ? { startIndex } : {}),
+        ...(endIndex !== undefined ? { endIndex } : {}),
+        ...(summary ? { summary } : {}),
+        keepRecent,
+        applyNow,
+    };
+    return { directive, mode };
+}
 /**
  * This plugin never calls a model, writes a database, spawns a process,
  * creates a tool, adds a prompt, or edits the user's OpenCode configuration.
@@ -29,19 +94,23 @@ export async function setupTrim(ctx) {
         throw new Error('opencode-trim requires OpenCode V2 session/tool hook APIs');
     // Optional TUI stats: created only when tui.enabled. Everything below that touches `stats` is observer-only.
     let rpcReg = null;
-    let stats = null;
-    if (opts.tui.enabled) {
+    const createStats = () => {
+        if (!opts.tui.enabled)
+            return null;
         try {
-            stats = createTrimStats({ options: opts, emit: (sessionID, revision) => rpcReg?.events?.emit?.('changed', { sessionID, revision }) });
+            return createTrimStats({ options: opts, emit: (sessionID, revision) => rpcReg?.events?.emit?.('changed', { sessionID, revision }) });
         }
         catch {
-            stats = null;
+            return null;
         }
-    }
+    };
+    let stats = createStats();
     let disposed = false;
     let catalogRefreshGen = 0;
     const modelLimits = new Map();
-    if (opts.pruning || stats) {
+    const prewarmCatalog = () => {
+        if (!(opts.pruning || stats))
+            return;
         // Non-blocking catalog prewarm (v2.4.0+ startup): never stall plugin boot on ctx.model.list();
         // ensureModelLimit() fills any missing model lazily on the first session.context turn.
         const prewarmGen = catalogRefreshGen;
@@ -52,14 +121,18 @@ export async function setupTrim(ctx) {
                 if (!modelLimits.has(k))
                     modelLimits.set(k, v);
         }).catch(() => { });
-    }
+    };
+    prewarmCatalog();
     const modelLookups = new Set();
     const cache = new ContextCache();
     const dedupeRing = new ToolDedupeRing(opts.dedupeWindow, opts.minOutputChars);
     const workingState = new SessionWorkingState();
     const shellObserver = createShellObserver();
-    if (stats && opts.shell && opts.shellObserver)
-        stats.setShellObserverProvider((sid) => shellObserver.snapshot(sid));
+    const wireShellObserver = () => {
+        if (stats && opts.shell && opts.shellObserver)
+            stats.setShellObserverProvider((sid) => shellObserver.snapshot(sid));
+    };
+    wireShellObserver();
     const sessionPressure = new Map();
     const autoCompactState = new Map();
     const sessionIsChild = new Map();
@@ -217,6 +290,156 @@ export async function setupTrim(ctx) {
             ...(cpt !== undefined ? { charsPerToken: cpt } : {}),
         });
     });
+    const setSessionPressure = (sid, ratio) => {
+        if (!sid || typeof ratio !== 'number')
+            return;
+        sessionPressure.delete(sid);
+        if (sessionPressure.size >= 128)
+            sessionPressure.delete(sessionPressure.keys().next().value);
+        sessionPressure.set(sid, ratio);
+    };
+    // One-shot native-token seed: a plugin started inside a long session has no step.ended yet.
+    const seedNativeState = async (sid, curModelKey) => {
+        if (!sid || nativeBySession.has(sid) || nativeSeeded.has(sid) || typeof ctx?.session?.context !== 'function')
+            return;
+        nativeSeeded.add(sid);
+        if (nativeSeeded.size > 256)
+            nativeSeeded.delete(nativeSeeded.values().next().value);
+        try {
+            const list = await ctx.session.context({ sessionID: sid });
+            if (disposed)
+                return;
+            if (Array.isArray(list)) {
+                for (let i = list.length - 1; i >= 0; i--) {
+                    const m = list[i];
+                    if (obj(m) && m.type === 'assistant' && nativeTokensOf(m.tokens) !== undefined) {
+                        rememberNative(sid, m.id, m.tokens, curModelKey || undefined, true);
+                        break;
+                    }
+                }
+            }
+        }
+        catch { /* best effort */ }
+    };
+    const recordPressureIdentity = (sid, kind, curModelKey, pressure) => {
+        if (sid && kind === 'context') {
+            if (curModelKey) {
+                lastModelBySession.delete(sid);
+                if (lastModelBySession.size >= 128)
+                    lastModelBySession.delete(lastModelBySession.keys().next().value);
+                lastModelBySession.set(sid, curModelKey);
+            }
+            if (typeof pressure.overheadTokens === 'number' && Number.isFinite(pressure.overheadTokens)) {
+                lastOverheadBySession.delete(sid);
+                if (lastOverheadBySession.size >= 128)
+                    lastOverheadBySession.delete(lastOverheadBySession.keys().next().value);
+                lastOverheadBySession.set(sid, pressure.overheadTokens);
+            }
+        }
+        setSessionPressure(sid, pressure.ratio);
+    };
+    const resolveSubagentPolicy = async (event, kind, sid, pressure) => {
+        if (!sid || kind !== 'context' || opts.pruneSubagents === 'always')
+            return { skip: false, replayOnly: false };
+        const child = await isChildSession(sid, event, true);
+        if (disposed)
+            return { skip: true, replayOnly: false };
+        if (!child)
+            return { skip: false, replayOnly: false };
+        const ratio = typeof pressure.ratio === 'number' && Number.isFinite(pressure.ratio) ? pressure.ratio : 0;
+        const allowEmergency = opts.pruneSubagents === 'emergency' && ratio >= opts.pressureCriticalRatio;
+        if (allowEmergency)
+            return { skip: false, replayOnly: false };
+        if (cache.hasPlannedDrops(sid, kind))
+            return { skip: false, replayOnly: true };
+        observe((s) => {
+            contextStats(event, pressure);
+            s.recordPrune({ sessionID: sid, pruned: 0, removedChars: 0, reason: 'subagent-protected', allowNewDrops: false });
+        });
+        return { skip: true, replayOnly: false };
+    };
+    const applyPruneTurn = (event, kind, sid, subagentReplayOnly, nat, nativeInfo, pressure) => {
+        const gate = cache.begin(event, opts, pressure, kind);
+        const pendingDirectives = sid && kind === 'context' ? reduceQueue.get(sid) : undefined;
+        const forceApplyNow = !subagentReplayOnly && !!pendingDirectives?.some((d) => d.applyNow === true);
+        const effectiveGate = subagentReplayOnly ? { ...gate, allowNewDrops: false } : (forceApplyNow ? { ...gate, allowNewDrops: true } : gate);
+        const result = pruneContext(event, opts, { pressure, ...effectiveGate, directory: localDir, ...(sid ? { workingState: workingState.snapshot(sid) } : {}), ...(pendingDirectives?.length ? { reduceDirectives: pendingDirectives } : {}), ...(activeVault ? { vault: activeVault } : {}) });
+        if (sid && result.consumedDirectives)
+            reduceQueue.delete(sid);
+        if (sid && result.pruned > 0)
+            dedupeRing.reset(sid);
+        gate.finish(result.plannedIds, { deferred: result.warmCacheDeferred === true, removedChars: result.removedChars, removedResultChars: result.removedResultChars });
+        const postNativeInfo = nat && nat.seeded && typeof result.replayedChars === 'number' && result.replayedChars > 0
+            ? { ...nativeInfo, baselineChars: result.replayedChars }
+            : nativeInfo;
+        const postPressure = (kind === 'context' && result.pruned > 0) ? estimateRequest(event, modelLimits, opts, postNativeInfo) : pressure;
+        const postAppliedChars = kind === 'context' ? sumPrunedMsgChars(event?.messages) : 0;
+        let hasNewDrops = false;
+        if (sid && kind === 'context') {
+            const prevBaseline = nat?.baselineChars ?? 0;
+            hasNewDrops = postAppliedChars > prevBaseline && (nat ? true : result.pruned > 0);
+            updateSessionCpt(sid, postPressure, !hasNewDrops);
+            pendingAppliedChars.delete(sid);
+            if (pendingAppliedChars.size >= 128)
+                pendingAppliedChars.delete(pendingAppliedChars.keys().next().value);
+            pendingAppliedChars.set(sid, postAppliedChars);
+        }
+        setSessionPressure(sid, postPressure.ratio);
+        return { gate, result, postPressure, hasNewDrops };
+    };
+    const scheduleAutoCompact = async (sid, event, msgCount, now) => {
+        const child = await isChildSession(sid, event);
+        if (child || disposed)
+            return;
+        autoCompactState.delete(sid);
+        if (autoCompactState.size >= 128)
+            autoCompactState.delete(autoCompactState.keys().next().value);
+        autoCompactState.set(sid, { inFlight: true, triggeredAt: now, turnsSince: 0, lastMsgCount: msgCount });
+        Promise.resolve().then(() => ctx.session.compact({ sessionID: sid, delivery: 'queue' })).catch(() => {
+            const cur = autoCompactState.get(sid);
+            if (cur)
+                cur.inFlight = false;
+        });
+    };
+    const maybeAutoCompact = async (event, kind, sid, postPressure) => {
+        if (opts.autoCompact === false || kind !== 'context')
+            return;
+        if (event?.kind === 'compaction' || event?.kind === 'title' || event?.kind === 'generate')
+            return;
+        if (!sid || typeof ctx?.session?.compact !== 'function')
+            return;
+        const msgCount = Array.isArray(event?.messages) ? event.messages.length : 0;
+        const prev = autoCompactState.get(sid);
+        if (prev) {
+            prev.turnsSince += 1;
+            if (msgCount < prev.lastMsgCount || (typeof postPressure.ratio === 'number' && Number.isFinite(postPressure.ratio) && postPressure.ratio < 1.0)) {
+                prev.inFlight = false;
+                prev.lastMsgCount = msgCount;
+            }
+        }
+        const hasConfirmedTokens = !postPressure.mediaPresent || typeof postPressure.reportedTokens === 'number';
+        if (hasConfirmedTokens &&
+            typeof postPressure.ratio === 'number' &&
+            Number.isFinite(postPressure.ratio) &&
+            postPressure.ratio >= 1.0 &&
+            msgCount > opts.protectRecentMessages) {
+            const now = Date.now();
+            const canTrigger = !prev || ((!prev.inFlight || now - prev.triggeredAt > 120_000) &&
+                prev.turnsSince >= 3);
+            if (canTrigger)
+                await scheduleAutoCompact(sid, event, msgCount, now);
+        }
+    };
+    const recordPruneStats = (event, kind, result, gate, postPressure, hasNewDrops) => {
+        observe((s) => {
+            // A native compaction request is not the live model context; only record live context metrics on primary context turns.
+            if (kind === 'context') {
+                contextStats(event, postPressure, !hasNewDrops);
+                s.recordPrune({ sessionID: sessionOf(event), pruned: result.pruned, removedChars: result.removedChars,
+                    reason: result.reason, allowNewDrops: gate.allowNewDrops });
+            }
+        });
+    };
     const runPruning = async (event, kind) => {
         if (disposed || !opts.pruning || foreignEvent(event))
             return;
@@ -228,27 +451,7 @@ export async function setupTrim(ctx) {
                 return;
             const sid = sessionOf(event);
             const curModelKey = modelKeyOf(event?.model);
-            if (sid && !nativeBySession.has(sid) && !nativeSeeded.has(sid) && typeof ctx?.session?.context === 'function') {
-                // No step.ended seen yet (e.g. plugin started inside a long session): read real tokens once.
-                nativeSeeded.add(sid);
-                if (nativeSeeded.size > 256)
-                    nativeSeeded.delete(nativeSeeded.values().next().value);
-                try {
-                    const list = await ctx.session.context({ sessionID: sid });
-                    if (disposed)
-                        return;
-                    if (Array.isArray(list)) {
-                        for (let i = list.length - 1; i >= 0; i--) {
-                            const m = list[i];
-                            if (obj(m) && m.type === 'assistant' && nativeTokensOf(m.tokens) !== undefined) {
-                                rememberNative(sid, m.id, m.tokens, curModelKey || undefined, true);
-                                break;
-                            }
-                        }
-                    }
-                }
-                catch { /* best effort */ }
-            }
+            await seedNativeState(sid, curModelKey);
             if (disposed)
                 return;
             const rawNat = sid ? nativeBySession.get(sid) : undefined;
@@ -258,128 +461,14 @@ export async function setupTrim(ctx) {
                 ? { tokens: new Map([[nat.id, nat.tokens]]), baselineChars: nat.baselineChars, ...(nat.overheadTokens !== undefined ? { baselineOverheadTokens: nat.overheadTokens } : {}), ...(sessionCpt !== undefined ? { charsPerToken: sessionCpt } : {}) }
                 : (sessionCpt !== undefined ? { charsPerToken: sessionCpt } : undefined);
             const pressure = estimateRequest(event, modelLimits, opts, nativeInfo);
-            if (sid && kind === 'context') {
-                if (curModelKey) {
-                    lastModelBySession.delete(sid);
-                    if (lastModelBySession.size >= 128)
-                        lastModelBySession.delete(lastModelBySession.keys().next().value);
-                    lastModelBySession.set(sid, curModelKey);
-                }
-                if (typeof pressure.overheadTokens === 'number' && Number.isFinite(pressure.overheadTokens)) {
-                    lastOverheadBySession.delete(sid);
-                    if (lastOverheadBySession.size >= 128)
-                        lastOverheadBySession.delete(lastOverheadBySession.keys().next().value);
-                    lastOverheadBySession.set(sid, pressure.overheadTokens);
-                }
-            }
-            if (sid && typeof pressure.ratio === 'number') {
-                sessionPressure.delete(sid);
-                if (sessionPressure.size >= 128)
-                    sessionPressure.delete(sessionPressure.keys().next().value);
-                sessionPressure.set(sid, pressure.ratio);
-            }
-            let subagentReplayOnly = false;
-            if (sid && kind === 'context' && opts.pruneSubagents !== 'always') {
-                const child = await isChildSession(sid, event, true);
-                if (disposed)
-                    return;
-                if (child) {
-                    const ratio = typeof pressure.ratio === 'number' && Number.isFinite(pressure.ratio) ? pressure.ratio : 0;
-                    const allowEmergency = opts.pruneSubagents === 'emergency' && ratio >= opts.pressureCriticalRatio;
-                    if (!allowEmergency) {
-                        if (cache.hasPlannedDrops(sid, kind)) {
-                            subagentReplayOnly = true;
-                        }
-                        else {
-                            observe((s) => {
-                                contextStats(event, pressure);
-                                s.recordPrune({ sessionID: sid, pruned: 0, removedChars: 0, reason: 'subagent-protected', allowNewDrops: false });
-                            });
-                            return;
-                        }
-                    }
-                }
-            }
-            const gate = cache.begin(event, opts, pressure, kind);
-            const pendingDirectives = sid && kind === 'context' ? reduceQueue.get(sid) : undefined;
-            const forceApplyNow = !subagentReplayOnly && !!pendingDirectives?.some((d) => d.applyNow === true);
-            const effectiveGate = subagentReplayOnly ? { ...gate, allowNewDrops: false } : (forceApplyNow ? { ...gate, allowNewDrops: true } : gate);
-            const result = pruneContext(event, opts, { pressure, ...effectiveGate, directory: localDir, ...(sid ? { workingState: workingState.snapshot(sid) } : {}), ...(pendingDirectives?.length ? { reduceDirectives: pendingDirectives } : {}), ...(activeVault ? { vault: activeVault } : {}) });
-            if (sid && result.consumedDirectives)
-                reduceQueue.delete(sid);
-            if (sid && result.pruned > 0)
-                dedupeRing.reset(sid);
-            gate.finish(result.plannedIds, { deferred: result.warmCacheDeferred === true, removedChars: result.removedChars, removedResultChars: result.removedResultChars });
-            const postNativeInfo = nat && nat.seeded && typeof result.replayedChars === 'number' && result.replayedChars > 0
-                ? { ...nativeInfo, baselineChars: result.replayedChars }
-                : nativeInfo;
-            const postPressure = (kind === 'context' && result.pruned > 0) ? estimateRequest(event, modelLimits, opts, postNativeInfo) : pressure;
-            const postAppliedChars = kind === 'context' ? sumPrunedMsgChars(event?.messages) : 0;
-            let hasNewDrops = false;
-            if (sid && kind === 'context') {
-                const prevBaseline = nat?.baselineChars ?? 0;
-                hasNewDrops = postAppliedChars > prevBaseline && (nat ? true : result.pruned > 0);
-                updateSessionCpt(sid, postPressure, !hasNewDrops);
-                pendingAppliedChars.delete(sid);
-                if (pendingAppliedChars.size >= 128)
-                    pendingAppliedChars.delete(pendingAppliedChars.keys().next().value);
-                pendingAppliedChars.set(sid, postAppliedChars);
-            }
-            if (sid && typeof postPressure.ratio === 'number') {
-                sessionPressure.delete(sid);
-                if (sessionPressure.size >= 128)
-                    sessionPressure.delete(sessionPressure.keys().next().value);
-                sessionPressure.set(sid, postPressure.ratio);
-            }
-            if (opts.autoCompact !== false &&
-                kind === 'context' &&
-                event?.kind !== 'compaction' &&
-                event?.kind !== 'title' &&
-                event?.kind !== 'generate' &&
-                sid &&
-                typeof ctx?.session?.compact === 'function') {
-                const msgCount = Array.isArray(event?.messages) ? event.messages.length : 0;
-                const prev = autoCompactState.get(sid);
-                if (prev) {
-                    prev.turnsSince += 1;
-                    if (msgCount < prev.lastMsgCount || (typeof postPressure.ratio === 'number' && Number.isFinite(postPressure.ratio) && postPressure.ratio < 1.0)) {
-                        prev.inFlight = false;
-                        prev.lastMsgCount = msgCount;
-                    }
-                }
-                const hasConfirmedTokens = !postPressure.mediaPresent || typeof postPressure.reportedTokens === 'number';
-                if (hasConfirmedTokens &&
-                    typeof postPressure.ratio === 'number' &&
-                    Number.isFinite(postPressure.ratio) &&
-                    postPressure.ratio >= 1.0 &&
-                    msgCount > opts.protectRecentMessages) {
-                    const now = Date.now();
-                    const canTrigger = !prev || ((!prev.inFlight || now - prev.triggeredAt > 120_000) &&
-                        prev.turnsSince >= 3);
-                    if (canTrigger) {
-                        const child = await isChildSession(sid, event);
-                        if (!child && !disposed) {
-                            autoCompactState.delete(sid);
-                            if (autoCompactState.size >= 128)
-                                autoCompactState.delete(autoCompactState.keys().next().value);
-                            autoCompactState.set(sid, { inFlight: true, triggeredAt: now, turnsSince: 0, lastMsgCount: msgCount });
-                            Promise.resolve().then(() => ctx.session.compact({ sessionID: sid, delivery: 'queue' })).catch(() => {
-                                const cur = autoCompactState.get(sid);
-                                if (cur)
-                                    cur.inFlight = false;
-                            });
-                        }
-                    }
-                }
-            }
-            observe((s) => {
-                // A native compaction request is not the live model context; only record live context metrics on primary context turns.
-                if (kind === 'context') {
-                    contextStats(event, postPressure, !hasNewDrops);
-                    s.recordPrune({ sessionID: sessionOf(event), pruned: result.pruned, removedChars: result.removedChars,
-                        reason: result.reason, allowNewDrops: gate.allowNewDrops });
-                }
-            });
+            recordPressureIdentity(sid, kind, curModelKey, pressure);
+            const policy = await resolveSubagentPolicy(event, kind, sid, pressure);
+            if (policy.skip || disposed)
+                return;
+            const subagentReplayOnly = policy.replayOnly;
+            const { gate, result, postPressure, hasNewDrops } = applyPruneTurn(event, kind, sid, subagentReplayOnly, nat, nativeInfo, pressure);
+            await maybeAutoCompact(event, kind, sid, postPressure);
+            recordPruneStats(event, kind, result, gate, postPressure, hasNewDrops);
         }
         catch { /* No optimization is safer than breaking a model request. */ }
     };
@@ -427,6 +516,23 @@ export async function setupTrim(ctx) {
         }
         catch { /* ignore */ }
     };
+    // Compaction ends a native request cycle: drop the cached baseline so the next
+    // turn re-reads real tokens. Both state maps must clear so runPruning's one-shot
+    // reseed guard (`!nativeBySession.has && !nativeSeeded.has`) can fire again.
+    const resetCompactionState = (sid) => {
+        cache.resetSession(sid);
+        dedupeRing.reset(sid);
+        workingState.reset(sid);
+        sessionPressure.delete(sid);
+        reduceQueue.delete(sid);
+        nativeBySession.delete(sid);
+        lastOverheadBySession.delete(sid);
+        pendingAppliedChars.delete(sid);
+        nativeSeeded.delete(sid);
+        const cur = autoCompactState.get(sid);
+        if (cur)
+            cur.inFlight = false;
+    };
     registrations.push({
         dispose: registerMeshPeer({
             id: 'opencode-trim',
@@ -464,174 +570,147 @@ export async function setupTrim(ctx) {
         }
         registrations.length = 0;
     };
-    try {
-        if (opts.shell && opts.shellObserver) {
-            registrations.push(valid(await ctx.tool.hook('execute.before', (event) => {
-                try {
-                    if (disposed || foreignEvent(event) || !SHELL_TOOLS.has(event?.tool))
-                        return;
-                    const sessionID = toolSessionOf(event);
-                    const cmd = typeof event?.input?.command === 'string' ? event.input.command : '';
-                    shellObserver.observeStart({
-                        location: localDir,
-                        sessionID,
-                        messageID: event?.messageID ?? event?.messageId,
-                        callID: event?.id ?? event?.callID ?? event?.callId,
-                        tool: event?.tool,
-                        command: cmd,
-                    });
-                }
-                catch { /* Read-only observer: never block or mutate execution. */ }
-            })));
-        }
-        if (opts.shell || opts.toolFiltering) {
-            registrations.push(valid(await ctx.tool.hook('execute.after', (event) => {
-                try {
-                    if (disposed || foreignEvent(event))
-                        return;
-                    const sessionID = toolSessionOf(event);
-                    if (opts.shell && opts.shellObserver && SHELL_TOOLS.has(event?.tool)) {
-                        const errMsg = event?.status === 'error' ? (event?.error?.message ?? String(event?.error ?? '')) : undefined;
-                        shellObserver.observeEnd({
+    const registerRuntimeHooks = async () => {
+        try {
+            if (opts.shell && opts.shellObserver) {
+                registrations.push(valid(await ctx.tool.hook('execute.before', (event) => {
+                    try {
+                        if (disposed || foreignEvent(event) || !SHELL_TOOLS.has(event?.tool))
+                            return;
+                        const sessionID = toolSessionOf(event);
+                        const cmd = typeof event?.input?.command === 'string' ? event.input.command : '';
+                        shellObserver.observeStart({
                             location: localDir,
                             sessionID,
                             messageID: event?.messageID ?? event?.messageId,
                             callID: event?.id ?? event?.callID ?? event?.callId,
-                            status: event?.status,
-                            exitCode: exitCode(event),
-                            errorMessage: errMsg,
+                            tool: event?.tool,
+                            command: cmd,
                         });
                     }
-                    const effOpts = sessionID ? effectiveToolOptions(opts, sessionPressure.get(sessionID)) : opts;
-                    const rt = { directory: localDir, dedupeRing, workingState, sessionID, vault: activeVault };
-                    if (!stats)
-                        processToolEvent(event, effOpts, undefined, rt);
-                    else {
-                        processToolEvent(event, effOpts, (info) => stats.recordTool({ sessionID, ...info }), rt);
-                    }
-                }
-                catch { /* Preserve host result. */ }
-            })));
-        }
-        if (opts.pruning) {
-            registrations.push(valid(await ctx.session.hook('context', (event) => runPruning(event, 'context'))));
-            if (opts.compactionInputPruning) {
-                // This ONLY prunes a native compaction request's old tool results.
-                // It neither asks for a summary nor sets event.result.
-                registrations.push(valid(await ctx.session.hook('compaction', (event) => runPruning(event, 'compaction'))));
-            }
-            // V2.3.0+ fork hook: keep forked sessions clean so they never inherit stale cooldowns or token baselines.
-            try {
-                const forkReg = await ctx.session.hook('fork', (event) => {
-                    try {
-                        if (foreignEvent(event))
-                            return;
-                        const childSid = sessionOf(event) ?? (typeof event?.data?.sessionID === 'string' ? event.data.sessionID : undefined);
-                        if (childSid)
-                            resetSessionState(childSid);
-                    }
-                    catch { /* never break fork */ }
-                });
-                if (forkReg && typeof forkReg.dispose === 'function')
-                    registrations.push(forkReg);
-            }
-            catch { /* host without fork hook support */ }
-            if (opts.reduceTool && typeof ctx?.tool?.transform === 'function') {
-                registrations.push(valid(await ctx.tool.transform((editor) => {
-                    editor.add({
-                        name: 'trim_reduce',
-                        description: 'Queue older, targeted, or span-collapsed read-only tool outputs in the current session for cache-safe pruning. Pruned items are archived to the project vault when memory is enabled and can be restored with trim_expand. Recent turns, errors, writes, and protected files are never pruned.',
-                        input: {
-                            type: 'object',
-                            properties: {
-                                scope: { type: 'string', enum: ['older_tools', 'target', 'span'], description: '"older_tools" queues eligible older tool outputs; "target" filters by target substring and/or tool name; "span" atomically collapses completed read-only tool-call/result pairs within startIndex..endIndex.' },
-                                target: { type: 'string', maxLength: 256, description: 'Optional case-insensitive path or command substring filter (used when scope is "target").' },
-                                tool: { type: 'string', maxLength: 64, description: 'Optional tool name filter (e.g. "read", "grep", "shell").' },
-                                keepRecent: { type: 'integer', minimum: 1, maximum: 20, description: 'Minimum recent tool results to keep untouched (default 4; protectRecentMessages still applies).' },
-                                startIndex: { type: 'integer', minimum: 0, maximum: 10000, description: 'Optional inclusive start message index for scope "span".' },
-                                endIndex: { type: 'integer', minimum: 0, maximum: 10000, description: 'Optional inclusive end message index for scope "span".' },
-                                summary: { type: 'string', maxLength: 1200, description: 'Optional concise technical summary for scope "span" (redacted & tagged as untrusted historical note).' },
-                                applyNow: { type: 'boolean', description: 'If false (default), applies at the next cache-safe window; if true, applies on the very next turn.' },
-                            },
-                            required: ['scope'],
-                            additionalProperties: false,
-                        },
-                        output: {
-                            type: 'object',
-                            properties: {
-                                queued: { type: 'boolean' },
-                                mode: { type: 'string' },
-                                pendingDirectives: { type: 'integer' },
-                                text: { type: 'string' },
-                            },
-                            required: ['queued', 'mode', 'pendingDirectives', 'text'],
-                        },
-                        options: { codemode: false },
-                        execute: async (input, context) => {
-                            if (context?.signal?.aborted)
-                                throw new Error('Cancelled');
-                            const sid = typeof context?.sessionID === 'string' && context.sessionID ? context.sessionID
-                                : typeof context?.sessionId === 'string' && context.sessionId ? context.sessionId
-                                    : typeof context?.session?.id === 'string' && context.session.id ? context.session.id : '';
-                            if (!sid)
-                                throw new Error('trim_reduce requires an active sessionID');
-                            const scope = input?.scope;
-                            if (scope !== 'older_tools' && scope !== 'target' && scope !== 'span')
-                                throw new Error('scope must be "older_tools", "target", or "span"');
-                            const target = input?.target !== undefined && input?.target !== null ? String(input.target).trim() : undefined;
-                            const tool = input?.tool !== undefined && input?.tool !== null ? String(input.tool).trim() : undefined;
-                            const summary = input?.summary !== undefined && input?.summary !== null ? String(input.summary).trim() : undefined;
-                            if (target && target.length > 256)
-                                throw new Error('target must be up to 256 chars');
-                            if (tool && tool.length > 64)
-                                throw new Error('tool must be up to 64 chars');
-                            if (summary && summary.length > 1200)
-                                throw new Error('summary must be up to 1200 chars');
-                            if (scope === 'target' && !target && !tool)
-                                throw new Error('scope "target" requires target or tool');
-                            const startIndex = input?.startIndex !== undefined && input?.startIndex !== null ? input.startIndex : undefined;
-                            const endIndex = input?.endIndex !== undefined && input?.endIndex !== null ? input.endIndex : undefined;
-                            if (startIndex !== undefined && (typeof startIndex !== 'number' || !Number.isInteger(startIndex) || startIndex < 0 || startIndex > 10000)) {
-                                throw new Error('startIndex must be an integer between 0 and 10000');
-                            }
-                            if (endIndex !== undefined && (typeof endIndex !== 'number' || !Number.isInteger(endIndex) || endIndex < 0 || endIndex > 10000)) {
-                                throw new Error('endIndex must be an integer between 0 and 10000');
-                            }
-                            if (startIndex !== undefined && endIndex !== undefined && endIndex < startIndex) {
-                                throw new Error('endIndex must be >= startIndex');
-                            }
-                            const keepRecent = input?.keepRecent !== undefined && input?.keepRecent !== null ? input.keepRecent : 4;
-                            if (typeof keepRecent !== 'number' || !Number.isInteger(keepRecent) || keepRecent < 1 || keepRecent > 20) {
-                                throw new Error('keepRecent must be an integer between 1 and 20');
-                            }
-                            const applyNow = input?.applyNow === true;
-                            const list = reduceQueue.get(sid) ?? [];
-                            if (list.length >= 8)
-                                list.shift();
-                            list.push({ scope, ...(target ? { target } : {}), ...(tool ? { tool } : {}), ...(startIndex !== undefined ? { startIndex } : {}), ...(endIndex !== undefined ? { endIndex } : {}), ...(summary ? { summary } : {}), keepRecent, applyNow });
-                            reduceQueue.delete(sid);
-                            if (reduceQueue.size >= 128)
-                                reduceQueue.delete(reduceQueue.keys().next().value);
-                            reduceQueue.set(sid, list);
-                            const mode = applyNow ? 'next-turn' : 'cache-safe';
-                            const text = `[opencode-trim: queued ${scope} reduction (${mode}; ${list.length} pending directive${list.length === 1 ? '' : 's'}). Protected files, recent messages, and errors remain untouched.]`;
-                            return { content: text, output: { queued: true, mode, pendingDirectives: list.length, text } };
-                        },
-                    });
+                    catch { /* Read-only observer: never block or mutate execution. */ }
                 })));
             }
+            if (opts.shell || opts.toolFiltering) {
+                registrations.push(valid(await ctx.tool.hook('execute.after', (event) => {
+                    try {
+                        if (disposed || foreignEvent(event))
+                            return;
+                        const sessionID = toolSessionOf(event);
+                        if (opts.shell && opts.shellObserver && SHELL_TOOLS.has(event?.tool)) {
+                            const errMsg = event?.status === 'error' ? (event?.error?.message ?? String(event?.error ?? '')) : undefined;
+                            shellObserver.observeEnd({
+                                location: localDir,
+                                sessionID,
+                                messageID: event?.messageID ?? event?.messageId,
+                                callID: event?.id ?? event?.callID ?? event?.callId,
+                                status: event?.status,
+                                exitCode: exitCode(event),
+                                errorMessage: errMsg,
+                            });
+                        }
+                        const effOpts = sessionID ? effectiveToolOptions(opts, sessionPressure.get(sessionID)) : opts;
+                        const rt = { directory: localDir, dedupeRing, workingState, sessionID, vault: activeVault };
+                        if (!stats)
+                            processToolEvent(event, effOpts, undefined, rt);
+                        else {
+                            processToolEvent(event, effOpts, (info) => stats.recordTool({ sessionID, ...info }), rt);
+                        }
+                    }
+                    catch { /* Preserve host result. */ }
+                })));
+            }
+            if (opts.pruning) {
+                registrations.push(valid(await ctx.session.hook('context', (event) => runPruning(event, 'context'))));
+                if (opts.compactionInputPruning) {
+                    // This ONLY prunes a native compaction request's old tool results.
+                    // It neither asks for a summary nor sets event.result.
+                    registrations.push(valid(await ctx.session.hook('compaction', (event) => runPruning(event, 'compaction'))));
+                }
+                // V2.3.0+ fork hook: keep forked sessions clean so they never inherit stale cooldowns or token baselines.
+                try {
+                    const forkReg = await ctx.session.hook('fork', (event) => {
+                        try {
+                            if (foreignEvent(event))
+                                return;
+                            const childSid = sessionOf(event) ?? (typeof event?.data?.sessionID === 'string' ? event.data.sessionID : undefined);
+                            if (childSid)
+                                resetSessionState(childSid);
+                        }
+                        catch { /* never break fork */ }
+                    });
+                    if (forkReg && typeof forkReg.dispose === 'function')
+                        registrations.push(forkReg);
+                }
+                catch { /* host without fork hook support */ }
+                if (opts.reduceTool && typeof ctx?.tool?.transform === 'function') {
+                    registrations.push(valid(await ctx.tool.transform((editor) => {
+                        editor.add({
+                            name: 'trim_reduce',
+                            description: 'Queue older, targeted, or span-collapsed read-only tool outputs in the current session for cache-safe pruning. Pruned items are archived to the project vault when memory is enabled and can be restored with trim_expand. Recent turns, errors, writes, and protected files are never pruned.',
+                            input: {
+                                type: 'object',
+                                properties: {
+                                    scope: { type: 'string', enum: ['older_tools', 'target', 'span'], description: '"older_tools" queues eligible older tool outputs; "target" filters by target substring and/or tool name; "span" atomically collapses completed read-only tool-call/result pairs within startIndex..endIndex.' },
+                                    target: { type: 'string', maxLength: 256, description: 'Optional case-insensitive path or command substring filter (used when scope is "target").' },
+                                    tool: { type: 'string', maxLength: 64, description: 'Optional tool name filter (e.g. "read", "grep", "shell").' },
+                                    keepRecent: { type: 'integer', minimum: 1, maximum: 20, description: 'Minimum recent tool results to keep untouched (default 4; protectRecentMessages still applies).' },
+                                    startIndex: { type: 'integer', minimum: 0, maximum: 10000, description: 'Optional inclusive start message index for scope "span".' },
+                                    endIndex: { type: 'integer', minimum: 0, maximum: 10000, description: 'Optional inclusive end message index for scope "span".' },
+                                    summary: { type: 'string', maxLength: 1200, description: 'Optional concise technical summary for scope "span" (redacted & tagged as untrusted historical note).' },
+                                    applyNow: { type: 'boolean', description: 'If false (default), applies at the next cache-safe window; if true, applies on the very next turn.' },
+                                },
+                                required: ['scope'],
+                                additionalProperties: false,
+                            },
+                            output: {
+                                type: 'object',
+                                properties: {
+                                    queued: { type: 'boolean' },
+                                    mode: { type: 'string' },
+                                    pendingDirectives: { type: 'integer' },
+                                    text: { type: 'string' },
+                                },
+                                required: ['queued', 'mode', 'pendingDirectives', 'text'],
+                            },
+                            options: { codemode: false },
+                            execute: async (input, context) => {
+                                if (context?.signal?.aborted)
+                                    throw new Error('Cancelled');
+                                const sid = reduceSessionIdOf(context);
+                                if (!sid)
+                                    throw new Error('trim_reduce requires an active sessionID');
+                                const { directive, mode } = normalizeReduceDirective(input);
+                                const list = reduceQueue.get(sid) ?? [];
+                                if (list.length >= 8)
+                                    list.shift();
+                                list.push(directive);
+                                reduceQueue.delete(sid);
+                                if (reduceQueue.size >= 128)
+                                    reduceQueue.delete(reduceQueue.keys().next().value);
+                                reduceQueue.set(sid, list);
+                                const text = `[opencode-trim: queued ${directive.scope} reduction (${mode}; ${list.length} pending directive${list.length === 1 ? '' : 's'}). Protected files, recent messages, and errors remain untouched.]`;
+                                return { content: text, output: { queued: true, mode, pendingDirectives: list.length, text } };
+                            },
+                        });
+                    })));
+                }
+            }
+            else if (stats) {
+                registrations.push(valid(await ctx.session.hook('context', statsOnlyContext)));
+            }
         }
-        else if (stats) {
-            registrations.push(valid(await ctx.session.hook('context', statsOnlyContext)));
+        catch (error) {
+            await dispose();
+            await disposeRegistrationsReverse();
+            cache.clear();
+            throw error;
         }
-    }
-    catch (error) {
-        await dispose();
-        await disposeRegistrationsReverse();
-        cache.clear();
-        throw error;
-    }
-    if (stats) {
+    };
+    await registerRuntimeHooks();
+    const installStatsRpc = async () => {
+        if (!stats)
+            return;
         // No host `compaction.auto` exists: count observed compaction events by their reason instead.
         try {
             if (typeof ctx?.rpc?.register === 'function') {
@@ -651,8 +730,11 @@ export async function setupTrim(ctx) {
         catch {
             rpcReg = null;
         }
-    }
-    if (stats || opts.pruning || opts.shell || opts.toolFiltering) {
+    };
+    await installStatsRpc();
+    const startCoreEventPump = async () => {
+        if (!(stats || opts.pruning || opts.shell || opts.toolFiltering))
+            return;
         // N02 + N06: Bounded reconnecting event pump covering compaction, step.ended, delete, move, revert, and catalog updates.
         if (typeof ctx?.event?.subscribe === 'function') {
             subscriptionAbort = new AbortController();
@@ -675,6 +757,63 @@ export async function setupTrim(ctx) {
                 lastOverheadBySession.clear();
                 pendingAppliedChars.clear();
             };
+            const handleSessionMoved = (e, p, sid) => {
+                if (typeof sid !== 'string' || !sid)
+                    return;
+                const srcDir = canonDir(e?.location?.directory);
+                const dstDir = canonDir(p?.location?.directory);
+                if (localDir) {
+                    if (srcDir === localDir && dstDir === localDir)
+                        return; // Same-location no-op move.
+                    if ((srcDir === localDir && dstDir && dstDir !== localDir) || (dstDir === localDir && srcDir && srcDir !== localDir)) {
+                        invalidateSessionEphemeralState(sid);
+                    }
+                }
+                else if (srcDir && dstDir && srcDir !== dstDir) {
+                    invalidateSessionEphemeralState(sid);
+                }
+            };
+            const refreshModelCatalog = () => {
+                resetModelLookupAttempts(modelLookups);
+                const gen = ++catalogRefreshGen;
+                void discoverModelLimits(ctx).then((fresh) => {
+                    if (disposed || gen !== catalogRefreshGen)
+                        return;
+                    if (fresh.size > 0) {
+                        modelLimits.clear();
+                        for (const [k, v] of fresh)
+                            modelLimits.set(k, v);
+                    }
+                }).catch(() => { });
+            };
+            const handleStepEnded = (p, sid) => {
+                if (typeof sid !== 'string' || !sid)
+                    return;
+                rememberNative(sid, p.assistantMessageID, p.tokens);
+                if (obj(p.tokens)) {
+                    observe((s) => s.recordCacheUsage({
+                        sessionID: sid,
+                        input: p.tokens.input,
+                        cacheRead: p.tokens.cache?.read,
+                        cacheWrite: p.tokens.cache?.write,
+                    }));
+                }
+            };
+            const handleCompactionEvent = (e, p, sid) => {
+                if (e?.type === 'session.compaction.failed' && typeof sid === 'string' && sid) {
+                    const cur = autoCompactState.get(sid);
+                    if (cur)
+                        cur.inFlight = false;
+                }
+                if (e?.type === 'session.compaction.ended' && typeof sid === 'string' && sid) {
+                    resetCompactionState(sid);
+                }
+                observe((s) => {
+                    const type = COMPACTION_EVENTS.includes(e?.type) ? e.type.slice('session.compaction.'.length) : null;
+                    if (type)
+                        s.recordCompactionEvent({ sessionID: sid, type, reason: p.reason });
+                });
+            };
             const handleCoreEvent = (e) => {
                 if (signal.aborted || disposed)
                     return;
@@ -682,50 +821,17 @@ export async function setupTrim(ctx) {
                 const sid = p.sessionID ?? p.sessionId ?? e?.sessionID;
                 // N06: Handle cross-location session.moved BEFORE foreignEvent() since source and destination locations differ.
                 if (e?.type === 'session.moved') {
-                    if (typeof sid === 'string' && sid) {
-                        const srcDir = canonDir(e?.location?.directory);
-                        const dstDir = canonDir(p?.location?.directory);
-                        if (localDir) {
-                            if (srcDir === localDir && dstDir === localDir)
-                                return; // Same-location no-op move.
-                            if ((srcDir === localDir && dstDir && dstDir !== localDir) || (dstDir === localDir && srcDir && srcDir !== localDir)) {
-                                invalidateSessionEphemeralState(sid);
-                            }
-                        }
-                        else if (srcDir && dstDir && srcDir !== dstDir) {
-                            invalidateSessionEphemeralState(sid);
-                        }
-                    }
+                    handleSessionMoved(e, p, sid);
                     return;
                 }
                 if (foreignEvent(e))
                     return;
                 if (e?.type === 'model.updated' || e?.type === 'provider.updated') {
-                    resetModelLookupAttempts(modelLookups);
-                    const gen = ++catalogRefreshGen;
-                    void discoverModelLimits(ctx).then((fresh) => {
-                        if (disposed || gen !== catalogRefreshGen)
-                            return;
-                        if (fresh.size > 0) {
-                            modelLimits.clear();
-                            for (const [k, v] of fresh)
-                                modelLimits.set(k, v);
-                        }
-                    }).catch(() => { });
+                    refreshModelCatalog();
                     return;
                 }
                 if (e?.type === 'session.step.ended') {
-                    if (typeof sid === 'string' && sid) {
-                        rememberNative(sid, p.assistantMessageID, p.tokens);
-                        if (obj(p.tokens)) {
-                            observe((s) => s.recordCacheUsage({
-                                sessionID: sid,
-                                input: p.tokens.input,
-                                cacheRead: p.tokens.cache?.read,
-                                cacheWrite: p.tokens.cache?.write,
-                            }));
-                        }
-                    }
+                    handleStepEnded(p, sid);
                     return;
                 }
                 if (e?.type === 'session.revert.committed') {
@@ -740,29 +846,7 @@ export async function setupTrim(ctx) {
                     }
                     return;
                 }
-                if (e?.type === 'session.compaction.failed' && typeof sid === 'string' && sid) {
-                    const cur = autoCompactState.get(sid);
-                    if (cur)
-                        cur.inFlight = false;
-                }
-                if (e?.type === 'session.compaction.ended' && typeof sid === 'string' && sid) {
-                    cache.resetSession(sid);
-                    dedupeRing.reset(sid);
-                    workingState.reset(sid);
-                    sessionPressure.delete(sid);
-                    reduceQueue.delete(sid);
-                    nativeBySession.delete(sid);
-                    lastOverheadBySession.delete(sid);
-                    pendingAppliedChars.delete(sid);
-                    const cur = autoCompactState.get(sid);
-                    if (cur)
-                        cur.inFlight = false;
-                }
-                observe((s) => {
-                    const type = COMPACTION_EVENTS.includes(e?.type) ? e.type.slice('session.compaction.'.length) : null;
-                    if (type)
-                        s.recordCompactionEvent({ sessionID: sid, type, reason: p.reason });
-                });
+                handleCompactionEvent(e, p, sid);
             };
             let initialSub = null;
             try {
@@ -775,25 +859,26 @@ export async function setupTrim(ctx) {
             void (async () => {
                 let currentSub = initialSub;
                 let attempts = 0;
-                while (!signal.aborted && !disposed) {
-                    if (!currentSub) {
-                        attempts += 1;
-                        if (attempts > MAX_CORE_RECONNECT_ATTEMPTS)
-                            break;
-                        invalidateUnverifiedBaselines();
-                        await waitReconnect(Math.min(15_000, 100 * (2 ** Math.min(7, attempts - 1))));
-                        if (signal.aborted || disposed)
-                            break;
-                        try {
-                            currentSub = await ctx.event.subscribe({ signal, types: coreTypes });
-                        }
-                        catch {
-                            currentSub = null;
-                            continue;
-                        }
-                    }
+                const reconnect = async () => {
+                    attempts += 1;
+                    if (attempts > MAX_CORE_RECONNECT_ATTEMPTS)
+                        return 'stop';
+                    invalidateUnverifiedBaselines();
+                    await waitReconnect(Math.min(15_000, 100 * (2 ** Math.min(7, attempts - 1))));
+                    if (signal.aborted || disposed)
+                        return 'stop';
                     try {
-                        for await (const e of currentSub) {
+                        currentSub = await ctx.event.subscribe({ signal, types: coreTypes });
+                    }
+                    catch {
+                        currentSub = null;
+                        return 'retry';
+                    }
+                    return 'ready';
+                };
+                const consume = async (sub) => {
+                    try {
+                        for await (const e of sub) {
                             if (signal.aborted || disposed)
                                 break;
                             attempts = 0;
@@ -801,6 +886,16 @@ export async function setupTrim(ctx) {
                         }
                     }
                     catch { /* stream ended or aborted */ }
+                };
+                while (!signal.aborted && !disposed) {
+                    if (!currentSub) {
+                        const outcome = await reconnect();
+                        if (outcome === 'stop')
+                            break;
+                        if (outcome === 'retry')
+                            continue;
+                    }
+                    await consume(currentSub);
                     currentSub = null;
                     if (signal.aborted || disposed)
                         break;
@@ -808,12 +903,14 @@ export async function setupTrim(ctx) {
                 }
             })();
         }
-    }
-    let memoryStop = null;
-    if (opts.memory.enabled) {
+    };
+    await startCoreEventPump();
+    const installMemoryBootstrap = async () => {
+        if (!opts.memory.enabled)
+            return null;
         // Memory is optional; a failure must not disable Trim itself.
         try {
-            memoryStop = await setupMemory(ctx, opts, {
+            return await setupMemory(ctx, opts, {
                 onReady: ({ project, store, dbPath, vault, pruneDecisions, sessionStats, forgetSession, getTameStats }) => {
                     activeVault = vault ?? null;
                     forgetMemorySession = typeof forgetSession === 'function' ? forgetSession : null;
@@ -844,17 +941,7 @@ export async function setupTrim(ctx) {
                     }
                 },
                 onCompactionEnded: (sid) => {
-                    cache.resetSession(sid);
-                    dedupeRing.reset(sid);
-                    workingState.reset(sid);
-                    sessionPressure.delete(sid);
-                    reduceQueue.delete(sid);
-                    nativeBySession.delete(sid);
-                    lastOverheadBySession.delete(sid);
-                    pendingAppliedChars.delete(sid);
-                    const cur = autoCompactState.get(sid);
-                    if (cur)
-                        cur.inFlight = false;
+                    resetCompactionState(sid);
                 },
                 onCompactionFailed: (sid) => {
                     const cur = autoCompactState.get(sid);
@@ -864,11 +951,12 @@ export async function setupTrim(ctx) {
             });
         }
         catch {
-            memoryStop = null;
             activeVault = null;
             observe((s) => { s.setMemoryProvider(null); s.setMemoryState({ active: false, error: 'setup-failed' }); });
+            return null;
         }
-    }
+    };
+    const memoryStop = await installMemoryBootstrap();
     return async () => {
         if (disposed)
             return;

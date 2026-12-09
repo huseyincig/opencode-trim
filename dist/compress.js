@@ -2,7 +2,7 @@ import { applyCustomRules, applyLineFilters, isProtectedCommand, programOf } fro
 import { compressPassingTests } from "./runners.js";
 import { FAMILIES } from "./families/index.js";
 import { gitSubcommands, hasTopLevelChain, shellWords, skipPrefixWords, splitSegments } from "./git.js";
-import { FAILURE as D_FAILURE, WARNING as D_WARNING, STACK, SUCCESS_ROW, extractDiagnosticManifest, manifestPreserved, hasFailureText, isDiagnosticLine, isExitNotice } from "./diagnostics.js";
+import { FAILURE as D_FAILURE, WARNING as D_WARNING, STACK, SUCCESS_ROW, extractDiagnosticManifest, manifestPreserved, hasFailureText, isDiagnosticLine, isExitNotice, hasNonZeroExitCode } from "./diagnostics.js";
 import { SUMMARY, importantLine as important, normalizeTerminalText, resolveProgram, stripAnsi, tokenizeCommand } from "./terminal.js";
 import { applyStructuralCleaners, collapseRepetitionLoops, collapseStackTraces, collapseTablePadding, deduplicateConsecutive, filterDebugLogs, foldTemplateRuns, scrubBlobs, } from "./cleaners.js";
 import { looksStructured } from "./structured.js";
@@ -30,6 +30,34 @@ function lruKey(command, exitCode, externalFailureNotice, options, text) {
     if (!options || text.length > MAX_CACHEABLE_INPUT || options.filterRules?.length)
         return null;
     return `${command}\u001f${exitCode ?? ""}\u001f${externalFailureNotice ? 1 : 0}\u001f${options.minOutputChars}:${options.maxOutputLines}:${options.maxOutputChars}:${options.minSavingsRatio}\u001f${text}`;
+}
+function lruGet(key) {
+    if (key === null)
+        return undefined;
+    const cached = compressionLru.get(key);
+    if (cached !== undefined) {
+        compressionLru.delete(key);
+        compressionLru.set(key, cached);
+        lruHits++;
+        return cached;
+    }
+    lruMisses++;
+    return undefined;
+}
+function lruStore(key, res) {
+    if (key === null || !res || typeof res.text !== "string")
+        return;
+    const cost = key.length + res.text.length;
+    if (cost > MAX_LRU_CHARS)
+        return;
+    while ((lruChars + cost > MAX_LRU_CHARS || compressionLru.size >= MAX_LRU_ENTRIES) && compressionLru.size > 0) {
+        const oldest = compressionLru.keys().next().value;
+        const oldVal = compressionLru.get(oldest);
+        lruChars -= oldest.length + (oldVal?.text?.length ?? 0);
+        compressionLru.delete(oldest);
+    }
+    compressionLru.set(key, { ...res });
+    lruChars += cost;
 }
 const GIT_KIND = new Set(["status", "diff", "log", "show", "fetch", "pull", "push", "branch"]);
 function kind(command, output) {
@@ -127,10 +155,45 @@ function cutToChars(text, maxChars) {
         tail--;
     return `${text.slice(0, head)}\n[${text.length - head - tail} characters omitted]\n${tail ? text.slice(text.length - tail) : ""}`;
 }
-function failedExit(exitCode, output) {
+export function failedExit(exitCode, output) {
     if (typeof exitCode === "number")
         return exitCode !== 0;
-    return /(?:^|\n)(?:Process exited with code [1-9]\d*|exit code: [1-9]\d*|command failed|ELIFECYCLE|npm error)/im.test(output);
+    // Delegate exit-notice parsing to the canonical diagnostics implementation so
+    // bracketed, colonless, "status", negative, and compound non-zero codes are all recognized.
+    if (hasNonZeroExitCode(output))
+        return true;
+    return /\b(?:command failed|ELIFECYCLE|npm error)\b/i.test(output);
+}
+/** Generic signal selection and output-cap enforcement for non-family output. */
+function selectOutput(lines, compacted, normalized, failed, allowSelection, cmdKind, options) {
+    let candidate = compacted;
+    if (allowSelection && (lines.length > options.maxOutputLines || compacted.length > options.maxOutputChars)) {
+        const indices = diagnosticIndices(lines, cmdKind, failed, options.maxOutputLines);
+        if (!indices.length)
+            return { reason: "no-signals" };
+        candidate = renderSelection(lines, indices);
+        if (candidate.split("\n").length > options.maxOutputLines) {
+            const markerCount = Math.max(0, candidate.split("\n").length - indices.length);
+            const tighterBudget = Math.max(1, options.maxOutputLines - markerCount);
+            const tighterIndices = diagnosticIndices(lines, cmdKind, failed, tighterBudget);
+            const tighterCandidate = tighterIndices.length ? renderSelection(lines, tighterIndices) : candidate;
+            if (tighterCandidate.split("\n").length <= options.maxOutputLines)
+                candidate = tighterCandidate;
+            else
+                return { reason: "cap-exceeded" };
+        }
+        if (candidate.length > options.maxOutputChars) {
+            // For failure, never discard diagnostics by arbitrary character truncation.
+            if (failed || FAILURE.test(normalized))
+                return { reason: "diagnostic-protected" };
+            candidate = cutToChars(candidate, options.maxOutputChars);
+        }
+    }
+    // Without line selection nothing may bring the result above the output caps.
+    if (!allowSelection && (candidate.split("\n").length > options.maxOutputLines || candidate.length > options.maxOutputChars)) {
+        return { reason: "cap-exceeded" };
+    }
+    return { candidate };
 }
 /** Every failure, warning, stack frame, exit code and summary line from the original must survive. */
 function preservesImportant(original, candidate, limit = 400, failClosed = false) {
@@ -203,71 +266,25 @@ export function compressionStatusOf(res) {
         return "bypassed";
     return "unchanged";
 }
-export function compressOutput({ command = "", text, exitCode, options, externalFailureNotice = false }) {
+function rejectEarlyCompress(command, text, options) {
     if (typeof text !== "string")
-        return { text, changed: false, reason: "non-text" };
+        return "non-text";
     const beforeChars = text.length;
     if (beforeChars < options.minOutputChars)
-        return { text, changed: false, reason: "short" };
-    // Avoid pathological CPU/memory use on multi-megabyte stdout floods.
+        return "short";
     if (beforeChars > options.maxInputScanChars)
-        return { text, changed: false, reason: "scan-limit" };
+        return "scan-limit";
     if (isProtectedCommand(command))
-        return { text, changed: false, reason: "protected-command" };
+        return "protected-command";
     const ansiStripped = (text.includes("\x1b") || text.includes("\x08") || text.includes("\r")) ? normalizeTerminalText(text) : text;
     if (looksStructured(ansiStripped) || ansiStripped.includes("\u0000") || /[\x01-\x07\x0b\x0c\x0e-\x1f\x7f]/.test(ansiStripped))
-        return { text, changed: false, reason: "structured" };
-    const cacheKey = lruKey(command, exitCode, externalFailureNotice, options, text);
-    if (cacheKey !== null) {
-        const cached = compressionLru.get(cacheKey);
-        if (cached !== undefined) {
-            compressionLru.delete(cacheKey);
-            compressionLru.set(cacheKey, cached);
-            lruHits++;
-            return { ...cached };
-        }
-        lruMisses++;
-    }
-    const memo = (res) => {
-        if (cacheKey !== null && res && typeof res.text === "string") {
-            const cost = cacheKey.length + res.text.length;
-            if (cost <= MAX_LRU_CHARS) {
-                while ((lruChars + cost > MAX_LRU_CHARS || compressionLru.size >= MAX_LRU_ENTRIES) && compressionLru.size > 0) {
-                    const oldest = compressionLru.keys().next().value;
-                    const oldVal = compressionLru.get(oldest);
-                    lruChars -= oldest.length + (oldVal?.text?.length ?? 0);
-                    compressionLru.delete(oldest);
-                }
-                compressionLru.set(cacheKey, { ...res });
-                lruChars += cost;
-            }
-        }
-        return res;
-    };
-    const failed = failedExit(exitCode, text);
-    const tokens = tokenizeCommand(command);
-    // A top-level pipe/chain/list means the output is not one program's report
-    // (e.g. `npm test | tail`, `a && b`): never trust a single family; use generic handling.
-    const chained = hasTopLevelChain(command);
-    const ctx = Object.freeze({
-        command, tokens, program: chained ? "" : resolveProgram(tokens), failed,
-        exitCode: typeof exitCode === "number" ? exitCode : undefined,
-        externalFailureNotice: externalFailureNotice === true,
-        head: text.slice(0, 4096), options,
-    });
-    // User filterRules apply before family dispatch, so families (and the
-    // preservation checks) work on the already-filtered text. Chained commands
-    // get their rules in the generic path below.
-    let work = text, customDropped = 0;
-    if (!chained && options.filterRules?.length) {
-        const custom = applyCustomRules([ctx.program, programOf(command)], stripAnsi(text), options);
-        if (custom.dropped) {
-            work = custom.text;
-            customDropped = custom.dropped;
-        }
-    }
-    // Tier 1-3: command-specific and output-shape compressors, highest priority first.
-    for (const family of chained ? [] : FAMILIES) {
+        return "structured";
+    return null;
+}
+function tryFamilyCompression(work, originalText, customDropped, chained, ctx, options) {
+    if (chained)
+        return null;
+    for (const family of FAMILIES) {
         let matched = false;
         try {
             matched = family.match(ctx) === true;
@@ -285,69 +302,78 @@ export function compressOutput({ command = "", text, exitCode, options, external
             candidate = null;
         }
         const accepted = acceptCandidate(work, candidate, ctx, options, `family:${family.id}`);
-        if (accepted && (!customDropped || accepted.text.length < text.length * (1 - options.minSavingsRatio)))
-            return memo(accepted);
-    }
-    const normalized = deduplicateConsecutive(applyStructuralCleaners(normalizeTerminalText(work)));
-    // Filter noise before the expensive signal selection. Never strip error
-    // markers, summaries, trace frames or file:line references.
-    const filtered = applyLineFilters(command, normalized, options);
-    const retained = filtered.text;
-    const passes = compressPassingTests(command, retained);
-    const compacted = passes.text;
-    const lines = compacted.split("\n");
-    const cmdKind = kind(command, normalized);
-    let candidate = compacted;
-    // Generic text, git status and listings may contain unique records that are
-    // not identifiable as "noise". Never discard middle lines from them.
-    const allowSelection = cmdKind === "test" || cmdKind === "pytest" || cmdKind === "build";
-    if (allowSelection && (lines.length > options.maxOutputLines || compacted.length > options.maxOutputChars)) {
-        const indices = diagnosticIndices(lines, cmdKind, failed, options.maxOutputLines);
-        if (!indices.length)
-            return memo({ text, changed: false, reason: "no-signals" });
-        candidate = renderSelection(lines, indices);
-        if (candidate.split("\n").length > options.maxOutputLines) {
-            const markerCount = Math.max(0, candidate.split("\n").length - indices.length);
-            const tighterBudget = Math.max(1, options.maxOutputLines - markerCount);
-            const tighterIndices = diagnosticIndices(lines, cmdKind, failed, tighterBudget);
-            const tighterCandidate = tighterIndices.length ? renderSelection(lines, tighterIndices) : candidate;
-            if (tighterCandidate.split("\n").length <= options.maxOutputLines)
-                candidate = tighterCandidate;
-            else
-                return memo({ text, changed: false, reason: "cap-exceeded" });
-        }
-        if (candidate.length > options.maxOutputChars) {
-            // For failure, never discard diagnostics by arbitrary character truncation.
-            if (failed || FAILURE.test(normalized))
-                return memo({ text, changed: false, reason: "diagnostic-protected" });
-            candidate = cutToChars(candidate, options.maxOutputChars);
+        if (accepted && (!customDropped || accepted.text.length < originalText.length * (1 - options.minSavingsRatio))) {
+            return accepted;
         }
     }
-    // Without line selection nothing may bring the result above the output caps.
-    if (!allowSelection && (candidate.split("\n").length > options.maxOutputLines || candidate.length > options.maxOutputChars)) {
-        return memo({ text, changed: false, reason: "cap-exceeded" });
-    }
-    // Every distinct important diagnostic, stack frame and summary must remain,
-    // not merely one matching indicator. If capacity is too low, preserve raw.
+    return null;
+}
+function rejectGenericCandidate(lines, normalized, candidate, originalText, failed, externalFailureNotice, options) {
     const importantLines = lines.filter(important);
     if (importantLines.some((line) => !candidate.includes(line)))
-        return memo({ text, changed: false, reason: "diagnostic-protected" });
-    // Never compress away the only failure/error indicator or the final summary.
+        return "diagnostic-protected";
     if (FAILURE.test(normalized) && !FAILURE.test(candidate))
-        return memo({ text, changed: false, reason: "failure-protected" });
+        return "failure-protected";
     if (failed && !externalFailureNotice && !hasSignal(candidate) && !/(?:exit|failed)/i.test(candidate))
-        return memo({ text, changed: false, reason: "exit-protected" });
-    // If there are too many distinct diagnostic lines to keep, preserve raw
-    // rather than showing a deceptively complete-looking error report.
+        return "exit-protected";
     const allDiagnostics = lines.filter((line) => FAILURE.test(line) || STACK.test(line) || (!SUCCESS_ROW.test(line) && isDiagnosticLine(line)));
     if (allDiagnostics.length > options.maxOutputLines && allDiagnostics.some((line) => !candidate.includes(line))) {
-        return memo({ text, changed: false, reason: "diagnostic-overflow" });
+        return "diagnostic-overflow";
     }
     const originalSummary = lines.filter((line) => SUMMARY.test(line));
     if (originalSummary.length && !originalSummary.some((line) => candidate.includes(line)))
-        return memo({ text, changed: false, reason: "summary-protected" });
-    if (candidate.length >= text.length * (1 - options.minSavingsRatio))
-        return memo({ text, changed: false, reason: "insufficient-savings" });
+        return "summary-protected";
+    if (candidate.length >= originalText.length * (1 - options.minSavingsRatio))
+        return "insufficient-savings";
+    return null;
+}
+export function compressOutput({ command = "", text, exitCode, options, externalFailureNotice = false }) {
+    const earlyReason = rejectEarlyCompress(command, text, options);
+    if (earlyReason)
+        return { text, changed: false, reason: earlyReason };
+    const beforeChars = text.length;
+    const cacheKey = lruKey(command, exitCode, externalFailureNotice, options, text);
+    const cached = lruGet(cacheKey);
+    if (cached !== undefined)
+        return { ...cached };
+    const memo = (res) => {
+        lruStore(cacheKey, res);
+        return res;
+    };
+    const failed = failedExit(exitCode, text);
+    const tokens = tokenizeCommand(command);
+    const chained = hasTopLevelChain(command);
+    const ctx = Object.freeze({
+        command, tokens, program: chained ? "" : resolveProgram(tokens), failed,
+        exitCode: typeof exitCode === "number" ? exitCode : undefined,
+        externalFailureNotice: externalFailureNotice === true,
+        head: text.slice(0, 4096), options,
+    });
+    let work = text, customDropped = 0;
+    if (!chained && options.filterRules?.length) {
+        const custom = applyCustomRules([ctx.program, programOf(command)], stripAnsi(text), options);
+        if (custom.dropped) {
+            work = custom.text;
+            customDropped = custom.dropped;
+        }
+    }
+    const familyResult = tryFamilyCompression(work, text, customDropped, chained, ctx, options);
+    if (familyResult)
+        return memo(familyResult);
+    const normalized = deduplicateConsecutive(applyStructuralCleaners(normalizeTerminalText(work)));
+    const filtered = applyLineFilters(command, normalized, options);
+    const passes = compressPassingTests(command, filtered.text);
+    const compacted = passes.text;
+    const lines = compacted.split("\n");
+    const cmdKind = kind(command, normalized);
+    const allowSelection = cmdKind === "test" || cmdKind === "pytest" || cmdKind === "build";
+    const selection = selectOutput(lines, compacted, normalized, failed, allowSelection, cmdKind, options);
+    if ("reason" in selection)
+        return memo({ text, changed: false, reason: selection.reason });
+    const candidate = selection.candidate;
+    const rejectReason = rejectGenericCandidate(lines, normalized, candidate, text, failed, externalFailureNotice, options);
+    if (rejectReason)
+        return memo({ text, changed: false, reason: rejectReason });
     return memo({
         text: candidate,
         changed: true,
@@ -372,6 +398,70 @@ export function dedupToolOutput(text, options) {
         return { text, changed: false };
     return { text: result, changed: true };
 }
+const LIST_GREP_LINE = /^([^\s:]*[\\/][^\s:]{1,240}):(\d+(?::\d+)?):(.*)$/;
+const LIST_PATH_LINE = /^([^\s:][^:\n]{1,260})\/([^/\s:\n][^/\n]{0,120})$/;
+function stripCommonRootPrefix(rawLines, directory) {
+    if (typeof directory !== 'string' || directory.length < 2)
+        return { lines: rawLines, rootHeader: null };
+    const norm = directory.replace(/[\\/]+$/, '');
+    if (norm.length < 2)
+        return { lines: rawLines, rootHeader: null };
+    const posixPrefix = `${norm}/`;
+    const winPrefix = `${norm}\\`;
+    let hits = 0;
+    for (const l of rawLines) {
+        if (l.startsWith(posixPrefix) || l.startsWith(winPrefix))
+            hits++;
+    }
+    if (hits < 3)
+        return { lines: rawLines, rootHeader: null };
+    const lines = rawLines.map((l) => l.startsWith(posixPrefix) ? l.slice(posixPrefix.length)
+        : l.startsWith(winPrefix) ? l.slice(winPrefix.length)
+            : l);
+    return { lines, rootHeader: `[root: ${norm}]` };
+}
+function tryGroupGrepRun(lines, start, out) {
+    const gm = LIST_GREP_LINE.exec(lines[start]);
+    if (!gm)
+        return -1;
+    const file = gm[1];
+    let j = start + 1;
+    const run = [[gm[2], gm[3]]];
+    while (j < lines.length) {
+        const next = LIST_GREP_LINE.exec(lines[j]);
+        if (!next || next[1] !== file)
+            break;
+        run.push([next[2], next[3]]);
+        j++;
+    }
+    if (run.length < 3)
+        return -1;
+    out.push(`${file}:`);
+    for (const [ln, rest] of run)
+        out.push(`  ${ln}:${rest}`);
+    return j;
+}
+function tryGroupPathRun(lines, start, out) {
+    const pm = LIST_PATH_LINE.exec(lines[start]);
+    if (!pm || LIST_GREP_LINE.test(lines[start]))
+        return -1;
+    const dir = pm[1];
+    let j = start + 1;
+    const run = [pm[2]];
+    while (j < lines.length) {
+        const next = LIST_PATH_LINE.exec(lines[j]);
+        if (!next || next[1] !== dir || LIST_GREP_LINE.test(lines[j]))
+            break;
+        run.push(next[2]);
+        j++;
+    }
+    if (run.length < 3)
+        return -1;
+    out.push(`${dir}/:`);
+    for (const base of run)
+        out.push(`  ${base}`);
+    return j;
+}
 /**
  * Losslessly compact repeated project root prefixes and group consecutive
  * file/directory entries in grep/glob/find/ls outputs without dropping matches.
@@ -388,75 +478,19 @@ export function compactListPaths(text, directory, options) {
     const rawLines = clean.split('\n');
     if (rawLines.length < 4)
         return { text, changed: false };
-    let lines = rawLines;
-    let rootHeader = null;
-    if (typeof directory === 'string' && directory.length >= 2) {
-        const norm = directory.replace(/[\\/]+$/, '');
-        if (norm.length >= 2) {
-            const posixPrefix = `${norm}/`;
-            const winPrefix = `${norm}\\`;
-            let hits = 0;
-            for (const l of lines) {
-                if (l.startsWith(posixPrefix) || l.startsWith(winPrefix))
-                    hits++;
-            }
-            if (hits >= 3) {
-                rootHeader = `[root: ${norm}]`;
-                lines = lines.map((l) => l.startsWith(posixPrefix) ? l.slice(posixPrefix.length)
-                    : l.startsWith(winPrefix) ? l.slice(winPrefix.length)
-                        : l);
-            }
-        }
-    }
-    // Group consecutive grep matches (`dir/file:line:...`) sharing the same path (>=3 in a run),
-    // or consecutive plain path lines (`dir/file`) sharing the same parent dir (>=3 in a run).
-    // Require a path separator so bare single-filename lines (e.g. `file.ts:1:hit`) stay untouched.
-    const GREP_LINE = /^([^\s:]*[\\/][^\s:]{1,240}):(\d+(?::\d+)?):(.*)$/;
-    const PATH_LINE = /^([^\s:][^:\n]{1,260})\/([^/\s:\n][^/\n]{0,120})$/;
-    const out = [];
-    if (rootHeader)
-        out.push(rootHeader);
+    const { lines, rootHeader } = stripCommonRootPrefix(rawLines, directory);
+    const out = rootHeader ? [rootHeader] : [];
     let i = 0;
     while (i < lines.length) {
-        const gm = GREP_LINE.exec(lines[i]);
-        if (gm) {
-            const file = gm[1];
-            let j = i + 1;
-            const run = [[gm[2], gm[3]]];
-            while (j < lines.length) {
-                const next = GREP_LINE.exec(lines[j]);
-                if (!next || next[1] !== file)
-                    break;
-                run.push([next[2], next[3]]);
-                j++;
-            }
-            if (run.length >= 3) {
-                out.push(`${file}:`);
-                for (const [ln, rest] of run)
-                    out.push(`  ${ln}:${rest}`);
-                i = j;
-                continue;
-            }
+        const nextGrep = tryGroupGrepRun(lines, i, out);
+        if (nextGrep > i) {
+            i = nextGrep;
+            continue;
         }
-        const pm = PATH_LINE.exec(lines[i]);
-        if (pm && !GREP_LINE.test(lines[i])) {
-            const dir = pm[1];
-            let j = i + 1;
-            const run = [pm[2]];
-            while (j < lines.length) {
-                const next = PATH_LINE.exec(lines[j]);
-                if (!next || next[1] !== dir || GREP_LINE.test(lines[j]))
-                    break;
-                run.push(next[2]);
-                j++;
-            }
-            if (run.length >= 3) {
-                out.push(`${dir}/:`);
-                for (const base of run)
-                    out.push(`  ${base}`);
-                i = j;
-                continue;
-            }
+        const nextPath = tryGroupPathRun(lines, i, out);
+        if (nextPath > i) {
+            i = nextPath;
+            continue;
         }
         out.push(lines[i]);
         i++;

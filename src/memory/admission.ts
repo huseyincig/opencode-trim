@@ -153,24 +153,7 @@ export function scoreDeterministically(candidate: ExtractedCandidate, ctx: Scori
   return { type, evidence, utility, novelty, durability, specificity, penalty, total };
 }
 
-export function decideAdmission(
-  candidate: ExtractedCandidate,
-  facts: AdmissionFacts,
-  policy: Pick<TameOptions, 'acceptThreshold' | 'holdThreshold'>,
-): AdmissionDecision {
-  const gate = validateCandidateGate(candidate, {
-    expectedNamespace: facts.expectedNamespace,
-    maxRecordBytes: facts.maxRecordBytes,
-  });
-  if (!gate.ok) {
-    return {
-      action: 'REJECT',
-      score: 0,
-      reasonCodes: gate.reasonCodes,
-      policyVersion: TAME_POLICY_VERSION,
-    };
-  }
-
+function resolveEarlyRelation(facts: AdmissionFacts): AdmissionDecision | undefined {
   if (facts.exactMatchID) {
     return {
       action: 'LINK_DUPLICATE',
@@ -201,12 +184,39 @@ export function decideAdmission(
     };
   }
 
-  const breakdown = scoreDeterministically(candidate, {
-    isExactDuplicate: false,
-    isTypedChange: facts.relationKind === 'authorized-typed-replacement' || Boolean(candidate.key),
-    isNearLexicalMatch: facts.relationKind === 'near-duplicate',
-  });
+  return undefined;
+}
 
+function canRaiseConflict(candidate: ExtractedCandidate): boolean {
+  // Proposals, untrusted tool outputs, unknown sources, and fake approval claims
+  // must NEVER poison verified ACTIVE records with MARK_CONFLICT.
+  return (
+    !candidate.isProposal &&
+    candidate.authority !== 'UNTRUSTED_EXTERNAL' &&
+    candidate.evidenceLevel !== 'UNKNOWN' &&
+    !candidate.parserReasons.includes('ASSISTANT_UNVERIFIED_APPROVAL_CLAIM')
+  );
+}
+
+function effectiveAcceptThreshold(
+  candidate: ExtractedCandidate,
+  policy: Pick<TameOptions, 'acceptThreshold' | 'holdThreshold'>,
+): number {
+  // Verified tool snapshots (VERIFICATION/FAILURE with DIRECT VERIFIED_ARTIFACT evidence)
+  // use a dedicated kind acceptance threshold (68) so low snapshot durability does not hide test proofs.
+  const verifiedSnapshot =
+    (candidate.kind === 'VERIFICATION' || candidate.kind === 'FAILURE') &&
+    candidate.authority === 'VERIFIED_ARTIFACT' &&
+    candidate.evidenceLevel === 'DIRECT';
+  return verifiedSnapshot ? Math.min(policy.acceptThreshold, 68) : policy.acceptThreshold;
+}
+
+function resolveScoredDecision(
+  candidate: ExtractedCandidate,
+  facts: AdmissionFacts,
+  policy: Pick<TameOptions, 'acceptThreshold' | 'holdThreshold'>,
+  breakdown: ScoreBreakdown,
+): AdmissionDecision {
   if (candidate.isShortApproval) {
     return {
       action: 'HOLD_CANDIDATE',
@@ -217,15 +227,7 @@ export function decideAdmission(
     };
   }
 
-  // Proposals, untrusted tool outputs, unknown sources, and fake approval claims
-  // must NEVER poison verified ACTIVE records with MARK_CONFLICT.
-  const canRaiseConflict =
-    !candidate.isProposal &&
-    candidate.authority !== 'UNTRUSTED_EXTERNAL' &&
-    candidate.evidenceLevel !== 'UNKNOWN' &&
-    !candidate.parserReasons.includes('ASSISTANT_UNVERIFIED_APPROVAL_CLAIM');
-
-  if (facts.relationKind === 'contradiction-unproven' && canRaiseConflict) {
+  if (facts.relationKind === 'contradiction-unproven' && canRaiseConflict(candidate)) {
     return {
       action: 'MARK_CONFLICT',
       score: breakdown.total,
@@ -270,14 +272,8 @@ export function decideAdmission(
       policyVersion: TAME_POLICY_VERSION,
     };
   }
-  // Verified tool snapshots (VERIFICATION/FAILURE with DIRECT VERIFIED_ARTIFACT evidence)
-  // use a dedicated kind acceptance threshold (68) so low snapshot durability does not hide test proofs.
-  const effectiveAcceptThreshold =
-    (candidate.kind === 'VERIFICATION' || candidate.kind === 'FAILURE') &&
-    candidate.authority === 'VERIFIED_ARTIFACT' &&
-    candidate.evidenceLevel === 'DIRECT'
-      ? Math.min(policy.acceptThreshold, 68)
-      : policy.acceptThreshold;
+
+  const acceptThreshold = effectiveAcceptThreshold(candidate, policy);
 
   if (!protectedConstraint && breakdown.total < policy.holdThreshold) {
     return {
@@ -289,7 +285,7 @@ export function decideAdmission(
     };
   }
 
-  if (!protectedConstraint && breakdown.total < effectiveAcceptThreshold) {
+  if (!protectedConstraint && breakdown.total < acceptThreshold) {
     return {
       action: 'HOLD_CANDIDATE',
       score: breakdown.total,
@@ -333,4 +329,34 @@ export function decideAdmission(
     policyVersion: TAME_POLICY_VERSION,
     ...(protectedConstraint ? { protectedConstraint: true } : {}),
   };
+}
+
+export function decideAdmission(
+  candidate: ExtractedCandidate,
+  facts: AdmissionFacts,
+  policy: Pick<TameOptions, 'acceptThreshold' | 'holdThreshold'>,
+): AdmissionDecision {
+  const gate = validateCandidateGate(candidate, {
+    expectedNamespace: facts.expectedNamespace,
+    maxRecordBytes: facts.maxRecordBytes,
+  });
+  if (!gate.ok) {
+    return {
+      action: 'REJECT',
+      score: 0,
+      reasonCodes: gate.reasonCodes,
+      policyVersion: TAME_POLICY_VERSION,
+    };
+  }
+
+  const early = resolveEarlyRelation(facts);
+  if (early) return early;
+
+  const breakdown = scoreDeterministically(candidate, {
+    isExactDuplicate: false,
+    isTypedChange: facts.relationKind === 'authorized-typed-replacement' || Boolean(candidate.key),
+    isNearLexicalMatch: facts.relationKind === 'near-duplicate',
+  });
+
+  return resolveScoredDecision(candidate, facts, policy, breakdown);
 }

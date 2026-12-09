@@ -19,6 +19,11 @@ export const SUMMARY = /^\s{0,20}(?:Tests?:\s{1,12}\d|Test Suites?:\s{1,12}\d|Te
 
 export const SUCCESS_ROW = /^\s{0,20}(?:[✓✔√]|ok\b|PASS\b)/;
 
+// Broader progress-style summary matcher shared by terminal/filter/family heuristics.
+// Canonical SUMMARY above stays strict for manifest classification; this one also
+// accepts reducer-style rows ("finished", "done", "N passed") used by CLI tools.
+export const SUMMARY_LOOSE = /(?:^\s*(?:Test Files|Test Suites:|Tests|Ran|BUILD\s+(?:SUCCESSFUL|FAILED)|Found\s+\d+\s+errors?|Checked\s+\d+\s+files?|Code style|Successfully installed|Installed\s+\d+\s+packages?|=+\s*\d+\s+(?:passed|failed)|exit\s*(?:code|status)|finished|completed|success|done)\b|\b\d+\s+(?:passed|failed|skipped|errors?|warnings?)\b)/im;
+
 const EXIT = /^\s{0,20}(?:\[?Process exited with code (-?\d{1,5})\]?|exit code:?\s{0,3}(-?\d{1,5})|exited with (?:code|status) (-?\d{1,5}))\b/im;
 const EXIT_LINE = /^\s{0,20}\[?(?:Process exited with code|exit code:?|exited with (?:code|status))\s{0,3}(-?\d{1,5})\b/i;
 
@@ -207,4 +212,14 @@ export function parseExitCode(text: unknown): number | null {
     if (m) return Number(m[1] ?? m[2] ?? m[3]);
   }
   return null;
+}
+
+export function hasNonZeroExitCode(text: unknown): boolean {
+  const s = String(text ?? '');
+  const tail = s.length > 20000 ? s.slice(-20000) : s;
+  for (const line of tail.split('\n')) {
+    const m = EXIT.exec(cut(line));
+    if (m && Number(m[1] ?? m[2] ?? m[3]) !== 0) return true;
+  }
+  return false;
 }

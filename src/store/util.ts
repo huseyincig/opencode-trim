@@ -51,6 +51,65 @@ const MAX_JSON_CHARS = 65536;
 const MAX_JSON_DEPTH = 8;
 const MAX_JSON_NODES = 5000;
 
+interface JsonWalkState {
+  nodes: number;
+  chars: number;
+  seen: Set<unknown>;
+  bad: symbol;
+}
+
+function walkJsonValue(v: any, depth: number, st: JsonWalkState): any {
+  if (++st.nodes > MAX_JSON_NODES) return st.bad;
+  if (v === null) return null;
+  const t = typeof v;
+  if (t === 'string') { st.chars += v.length; return st.chars > MAX_JSON_CHARS ? st.bad : v; }
+  if (t === 'number') { st.chars += 8; return Number.isFinite(v) ? v : null; }
+  if (t === 'boolean') { st.chars += 5; return v; }
+  if (t !== 'object') return st.bad;
+  return walkJsonContainer(v, depth, st);
+}
+
+function walkJsonContainer(v: any, depth: number, st: JsonWalkState): any {
+  if (depth >= MAX_JSON_DEPTH || st.seen.has(v)) return st.bad;
+  const isArr = Array.isArray(v);
+  if (!isArr) {
+    const proto = Object.getPrototypeOf(v);
+    if (proto !== Object.prototype && proto !== null) return st.bad;
+  }
+  st.seen.add(v);
+  const out = isArr ? walkJsonArray(v, depth, st) : walkJsonObject(v, depth, st);
+  st.seen.delete(v);
+  return out;
+}
+
+function walkJsonArray(v: any[], depth: number, st: JsonWalkState): any {
+  if (v.length > MAX_JSON_NODES) return st.bad;
+  const out: any[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    if (d && !('value' in d)) return st.bad;
+    const x: any = d ? walkJsonValue(d.value, depth + 1, st) : null;
+    if (x === st.bad) return st.bad;
+    out.push(x);
+  }
+  return out;
+}
+
+function walkJsonObject(v: any, depth: number, st: JsonWalkState): any {
+  const out = Object.create(null);
+  for (const k of Object.keys(v)) {
+    st.chars += k.length;
+    if (st.chars > MAX_JSON_CHARS) return st.bad;
+    const d = Object.getOwnPropertyDescriptor(v, k);
+    if (!d || !('value' in d)) return st.bad;
+    if (d.value === undefined) continue;
+    const x: any = walkJsonValue(d.value, depth + 1, st);
+    if (x === st.bad) return st.bad;
+    out[k] = x;
+  }
+  return out;
+}
+
 /**
  * Own-data walk of a host-provided value into a plain clone, then JSON. Returns null when the value is
  * too large/deep/complex, cyclic, or contains getters, functions, symbols or bigints. Never throws and
@@ -58,50 +117,9 @@ const MAX_JSON_NODES = 5000;
  */
 export function boundedJson(value: unknown): string | null {
   try {
-    let nodes = 0;
-    let chars = 0;
-    const seen = new Set();
-    const bad = Symbol('bad');
-    const walk = (v: any, depth: number): any => {
-      if (++nodes > MAX_JSON_NODES) return bad;
-      if (v === null) return null;
-      const t = typeof v;
-      if (t === 'string') { chars += v.length; return chars > MAX_JSON_CHARS ? bad : v; }
-      if (t === 'number') { chars += 8; return Number.isFinite(v) ? v : null; }
-      if (t === 'boolean') { chars += 5; return v; }
-      if (t !== 'object' || depth >= MAX_JSON_DEPTH || seen.has(v)) return bad;
-      const isArr = Array.isArray(v);
-      if (!isArr) { const proto = Object.getPrototypeOf(v); if (proto !== Object.prototype && proto !== null) return bad; }
-      seen.add(v);
-      let out;
-      if (isArr) {
-        if (v.length > MAX_JSON_NODES) return bad;
-        out = [];
-        for (let i = 0; i < v.length; i++) {
-          const d = Object.getOwnPropertyDescriptor(v, i);
-          if (d && !('value' in d)) return bad;
-          const x: any = d ? walk(d.value, depth + 1) : null;
-          if (x === bad) return bad;
-          out.push(x);
-        }
-      } else {
-        out = Object.create(null);
-        for (const k of Object.keys(v)) {
-          chars += k.length;
-          if (chars > MAX_JSON_CHARS) return bad;
-          const d = Object.getOwnPropertyDescriptor(v, k);
-          if (!d || !('value' in d)) return bad;
-          if (d.value === undefined) continue;
-          const x: any = walk(d.value, depth + 1);
-          if (x === bad) return bad;
-          out[k] = x;
-        }
-      }
-      seen.delete(v);
-      return out;
-    };
-    const clone = walk(value, 0);
-    if (clone === bad) return null;
+    const st: JsonWalkState = { nodes: 0, chars: 0, seen: new Set(), bad: Symbol('bad') };
+    const clone = walkJsonValue(value, 0, st);
+    if (clone === st.bad) return null;
     const json = JSON.stringify(clone);
     return typeof json === 'string' ? json : null;
   } catch {

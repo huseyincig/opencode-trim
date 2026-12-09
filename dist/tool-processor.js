@@ -111,15 +111,9 @@ function hasDedupeDiagnostic(text) {
     }
     return false;
 }
-/**
- * Compress every text content part independently. Shell results carry the
- * command output in the first part and an exit/timeout notice in a later one;
- * the notice is left intact. When the structured output mirrors the first
- * part, it is updated too so stored and model-visible text stay consistent.
- */
-export function processToolEvent(event, options, sink, runtime, vaultOverride) {
+function prepareToolEvent(event, options, sink, runtime, vaultOverride) {
     if (event?.status !== 'completed')
-        return false;
+        return { proceed: false, ok: false };
     const shell = SHELL_TOOLS.has(event?.tool);
     const isRead = event?.tool === 'read';
     const isEdit = EDIT_TOOLS.has(event?.tool);
@@ -136,25 +130,24 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
         if (runtime?.dedupeRing && sid)
             runtime.dedupeRing.reset(sid);
         if (!options.toolFiltering || options.pruneUnrelatedDiagnostics === false || !obj(event.result))
-            return false;
+            return { proceed: false, ok: false };
         if (isEventMeshProtected(event, sid))
-            return false;
+            return { proceed: false, ok: false };
         const res = event.result;
         const pruned = pruneEditDiagnostics(event.tool, event.input, res.metadata, dir);
         if (!pruned.changed)
-            return false;
+            return { proceed: false, ok: false };
         const beforeLen = safeJsonLen(res.metadata?.diagnostics ?? {});
         const afterLen = safeJsonLen(pruned.metadata?.diagnostics ?? {});
         const savedDiag = Math.max(0, beforeLen - afterLen);
-        const patch = { metadata: pruned.metadata };
-        const applied = assignResult(event, patch);
+        const applied = assignResult(event, { metadata: pruned.metadata });
         if (typeof sink === 'function') {
             try {
                 sink({ kind: 'filtering', changed: applied, savedChars: applied ? savedDiag : 0 });
             }
             catch { /* observer only */ }
         }
-        return applied;
+        return { proceed: false, ok: applied };
     }
     const isWebFetch = event?.tool === 'webfetch';
     const virtThreshold = typeof options.virtualizeOutputChars === 'number' && Number.isSafeInteger(options.virtualizeOutputChars) ? options.virtualizeOutputChars : 0;
@@ -162,23 +155,23 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
     const virtVault = rawVault && typeof rawVault.store === 'function' && typeof rawVault.has === 'function' ? rawVault : null;
     if (isRead) {
         if (!options.toolFiltering || typeof dir !== 'string' || !dir)
-            return false;
+            return { proceed: false, ok: false };
     }
     else if (isWebFetch) {
         if (!options.toolFiltering || virtThreshold <= 0 || !virtVault)
-            return false;
+            return { proceed: false, ok: false };
     }
     else if (shell ? !options.shell : !options.toolFiltering || !LIST_TOOLS.has(event?.tool))
-        return false;
+        return { proceed: false, ok: false };
     const result = event.result;
     if (!obj(result))
-        return false;
+        return { proceed: false, ok: false };
     const rawContent = result.content;
     if (Array.isArray(rawContent) && rawContent.some((part) => !obj(part) || part.type !== 'text'))
-        return false;
+        return { proceed: false, ok: false };
     const command = typeof event.input?.command === 'string' ? event.input.command : '';
     if (shell && !command)
-        return false;
+        return { proceed: false, ok: false };
     const report = (didChange, savedChars) => {
         if (typeof sink !== 'function')
             return;
@@ -187,17 +180,23 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
         }
         catch { /* observer only */ }
     };
-    if (!isRead && (isEventMeshBounded(event, sid) || isEventMeshProtected(event, sid))) {
+    if (isEventMeshProtected(event, sid) || (!isRead && isEventMeshBounded(event, sid))) {
         report(false, 0);
-        return false;
+        return { proceed: false, ok: false };
     }
-    const content = result.content;
-    const ring = runtime?.dedupeRing;
-    let firstOriginal = null, firstNext = null, changed = false, saved = 0;
-    let nextContent = content;
-    let primaryRaw = null;
-    let primaryFinal = null;
-    let primaryNoticePresent = false;
+    return {
+        proceed: true,
+        ctx: {
+            event, options, shell, isRead, isWebFetch, dir, sid, code, command, result,
+            content: result.content, ring: runtime?.dedupeRing, virtThreshold, virtVault,
+            nextContent: result.content, firstOriginal: null, firstNext: null, changed: false, saved: 0,
+            primaryRaw: null, primaryFinal: null, primaryNoticePresent: false,
+            dedupeSafe: false, dedupeKey: '', usedDedupeStub: false, usedVirtStub: false, report,
+        },
+    };
+}
+function transformToolContent(ctx) {
+    const { shell, isRead, isWebFetch, dir, code, command, content } = ctx;
     const transformPart = (text, noticePresent) => {
         if (isRead) {
             const compacted = compactReadEnvelope(text, dir);
@@ -206,138 +205,149 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
         if (isWebFetch)
             return { text, changed: false };
         if (shell)
-            return compressOutput({ command, text, exitCode: code, options, externalFailureNotice: noticePresent });
-        const pathed = compactListPaths(text, dir, options);
+            return compressOutput({ command, text, exitCode: code, options: ctx.options, externalFailureNotice: noticePresent });
+        const pathed = compactListPaths(text, dir, ctx.options);
         const baseText = pathed.changed ? pathed.text : text;
-        const deduped = dedupToolOutput(baseText, options);
+        const deduped = dedupToolOutput(baseText, ctx.options);
         if (deduped.changed)
             return { text: deduped.text, changed: true };
         return pathed.changed ? { text: pathed.text, changed: true } : { text, changed: false };
     };
     if (typeof content === 'string') {
-        primaryRaw = content;
+        ctx.primaryRaw = content;
         const next = transformPart(content, false);
         if (next.changed && (!shell || keepsNotice(content, next.text))) {
-            firstOriginal = content;
-            firstNext = next.text;
-            nextContent = next.text;
-            primaryFinal = next.text;
-            changed = true;
-            saved += Math.max(0, content.length - next.text.length);
+            ctx.firstOriginal = content;
+            ctx.firstNext = next.text;
+            ctx.nextContent = next.text;
+            ctx.primaryFinal = next.text;
+            ctx.changed = true;
+            ctx.saved += Math.max(0, content.length - next.text.length);
         }
         else {
-            primaryFinal = content;
+            ctx.primaryFinal = content;
         }
+        return;
     }
-    else if (Array.isArray(content)) {
-        nextContent = content.slice();
-        let noticePresent = false;
-        for (let i = 0; i < content.length; i++) {
-            const part = content[i];
-            if (obj(part) && part.type === 'text' && typeof part.text === 'string' && i > 0 && EXIT_NOTICE.test(part.text))
-                noticePresent = true;
-        }
-        primaryNoticePresent = noticePresent;
-        for (let i = 0; i < content.length; i++) {
-            const part = content[i];
-            if (!obj(part) || part.type !== 'text' || typeof part.text !== 'string')
-                continue;
+    if (!Array.isArray(content))
+        return;
+    ctx.nextContent = content.slice();
+    let noticePresent = false;
+    for (let i = 0; i < content.length; i++) {
+        const part = content[i];
+        if (obj(part) && part.type === 'text' && typeof part.text === 'string' && i > 0 && EXIT_NOTICE.test(part.text))
+            noticePresent = true;
+    }
+    ctx.primaryNoticePresent = noticePresent;
+    for (let i = 0; i < content.length; i++) {
+        const part = content[i];
+        if (!obj(part) || part.type !== 'text' || typeof part.text !== 'string')
+            continue;
+        if (i === 0)
+            ctx.primaryRaw = part.text;
+        const next = transformPart(part.text, noticePresent);
+        if (!next.changed) {
             if (i === 0)
-                primaryRaw = part.text;
-            const next = transformPart(part.text, noticePresent);
-            if (!next.changed) {
-                if (i === 0)
-                    primaryFinal = part.text;
-                continue;
-            }
-            if (shell && !keepsNotice(part.text, next.text)) {
-                if (i === 0)
-                    primaryFinal = part.text;
-                continue;
-            }
-            if (i === 0) {
-                firstOriginal = part.text;
-                firstNext = next.text;
-                primaryFinal = next.text;
-            }
-            nextContent[i] = { ...part, text: next.text };
-            changed = true;
-            saved += Math.max(0, part.text.length - next.text.length);
+                ctx.primaryFinal = part.text;
+            continue;
         }
-    }
-    let dedupeSafe = false;
-    let dedupeKey = '';
-    let usedDedupeStub = false;
-    let usedVirtStub = false;
-    if (!isRead && ring && sid && event?.codemode !== true && (!shell || code === undefined || code === 0) && !primaryNoticePresent && primaryRaw !== null && primaryFinal !== null) {
-        const strippedRaw = primaryRaw.includes('\x1b') ? stripAnsi(primaryRaw) : primaryRaw;
-        const strippedFinal = primaryFinal === primaryRaw ? strippedRaw : (primaryFinal.includes('\x1b') ? stripAnsi(primaryFinal) : primaryFinal);
-        dedupeSafe = (!shell || !isProtectedCommand(command)) && !looksStructured(strippedRaw) && !looksStructured(strippedFinal) && !strippedRaw.includes('\u0000') && !strippedFinal.includes('\u0000') && !isExitNotice(primaryRaw) && !/\btimed out\b/i.test(primaryRaw) && !hasDedupeDiagnostic(strippedRaw) && !hasDedupeDiagnostic(strippedFinal);
-        if (dedupeSafe) {
-            dedupeKey = shell ? command : safeJsonLen(event.input) ? JSON.stringify(event.input) : '';
-            const stub = ring.lookup(sid, event.tool, dedupeKey, primaryFinal);
-            if (stub && stub.length < primaryFinal.length && (!shell || keepsNotice(primaryRaw, stub))) {
-                const extraSaved = Math.max(0, primaryFinal.length - stub.length);
-                if (typeof content === 'string') {
-                    nextContent = stub;
-                }
-                else if (Array.isArray(nextContent) && obj(nextContent[0])) {
-                    nextContent[0] = { ...nextContent[0], text: stub };
-                }
-                firstOriginal = primaryRaw;
-                firstNext = stub;
-                changed = true;
-                saved += extraSaved;
-                usedDedupeStub = true;
-            }
+        if (shell && !keepsNotice(part.text, next.text)) {
+            if (i === 0)
+                ctx.primaryFinal = part.text;
+            continue;
         }
+        if (i === 0) {
+            ctx.firstOriginal = part.text;
+            ctx.firstNext = next.text;
+            ctx.primaryFinal = next.text;
+        }
+        ctx.nextContent[i] = { ...part, text: next.text };
+        ctx.changed = true;
+        ctx.saved += Math.max(0, part.text.length - next.text.length);
     }
+}
+function applyDedupeStub(ctx) {
+    const { event, isRead, ring, sid, shell, code, command } = ctx;
+    if (isRead || !ring || !sid || event?.codemode === true || (shell && code !== undefined && code !== 0) || ctx.primaryNoticePresent || ctx.primaryRaw === null || ctx.primaryFinal === null)
+        return;
+    const primaryRaw = ctx.primaryRaw, primaryFinal = ctx.primaryFinal;
+    const strippedRaw = primaryRaw.includes('\x1b') ? stripAnsi(primaryRaw) : primaryRaw;
+    const strippedFinal = primaryFinal === primaryRaw ? strippedRaw : (primaryFinal.includes('\x1b') ? stripAnsi(primaryFinal) : primaryFinal);
+    ctx.dedupeSafe = (!shell || !isProtectedCommand(command)) && !looksStructured(strippedRaw) && !looksStructured(strippedFinal) && !strippedRaw.includes('\u0000') && !strippedFinal.includes('\u0000') && !isExitNotice(primaryRaw) && !/\btimed out\b/i.test(primaryRaw) && !hasDedupeDiagnostic(strippedRaw) && !hasDedupeDiagnostic(strippedFinal);
+    if (!ctx.dedupeSafe)
+        return;
+    ctx.dedupeKey = shell ? command : safeJsonLen(event.input) ? JSON.stringify(event.input) : '';
+    const stub = ring.lookup(sid, event.tool, ctx.dedupeKey, primaryFinal);
+    if (!stub || stub.length >= primaryFinal.length || (shell && !keepsNotice(primaryRaw, stub)))
+        return;
+    const extraSaved = Math.max(0, primaryFinal.length - stub.length);
+    if (typeof ctx.content === 'string') {
+        ctx.nextContent = stub;
+    }
+    else if (Array.isArray(ctx.nextContent) && obj(ctx.nextContent[0])) {
+        ctx.nextContent[0] = { ...ctx.nextContent[0], text: stub };
+    }
+    ctx.firstOriginal = primaryRaw;
+    ctx.firstNext = stub;
+    ctx.changed = true;
+    ctx.saved += extraSaved;
+    ctx.usedDedupeStub = true;
+}
+function applyVaultStub(ctx) {
+    const { event, isRead, shell, code, command, virtThreshold, virtVault } = ctx;
     const isOwnRecallTool = event?.tool === EXPAND_TOOL_NAME || event?.tool === TOOL_NAME;
-    if (!usedDedupeStub && !isRead && !isOwnRecallTool && virtThreshold > 0 && virtVault && event?.codemode !== true && (!shell || code === undefined || code === 0) && !primaryNoticePresent && primaryRaw !== null && primaryFinal !== null && primaryFinal.length >= virtThreshold && !isLiveDiskOutput(event.tool, event.input) && (!shell || !isProtectedCommand(command))) {
-        const strippedRaw = primaryRaw.includes('\x1b') ? stripAnsi(primaryRaw) : primaryRaw;
-        const strippedFinal = primaryFinal === primaryRaw ? strippedRaw : (primaryFinal.includes('\x1b') ? stripAnsi(primaryFinal) : primaryFinal);
-        const virtSafe = !looksStructured(strippedRaw) && !looksStructured(strippedFinal) && !strippedRaw.includes('\u0000') && !strippedFinal.includes('\u0000') && !isExitNotice(primaryRaw) && !/\btimed out\b/i.test(primaryRaw) && !hasDedupeDiagnostic(strippedRaw) && !hasDedupeDiagnostic(strippedFinal);
-        if (virtSafe) {
-            const archiveText = primaryRaw;
-            const refId = `trm_${createHash('sha256').update(`${sid ?? ''}\0virt\0${event.tool}\0${command}\0${archiveText}`).digest('hex').slice(0, 32)}`;
-            try {
-                virtVault.store(refId, { name: event.tool, input: event.input, original: archiveText, length: archiveText.length }, sid);
-            }
-            catch { /* best-effort vault store */ }
-            if (virtVault.has(refId)) {
-                const lines = archiveText.split('\n').length;
-                const estTok = Math.max(1, Math.ceil(archiveText.length / 3));
-                const notice = recoverableNotice(refId, event.tool, estTok, lines, { truncated: archiveText.length > 1_000_000 });
-                const stub = buildPreviewNotice(primaryFinal, notice, 4);
-                if (stub.length < primaryFinal.length && (!shell || keepsNotice(primaryRaw, stub))) {
-                    const extraSaved = Math.max(0, primaryFinal.length - stub.length);
-                    if (typeof content === 'string') {
-                        nextContent = stub;
-                    }
-                    else if (Array.isArray(nextContent) && obj(nextContent[0])) {
-                        nextContent[0] = { ...nextContent[0], text: stub };
-                    }
-                    firstOriginal = primaryRaw;
-                    firstNext = stub;
-                    changed = true;
-                    saved += extraSaved;
-                    usedVirtStub = true;
-                }
-            }
-        }
+    if (ctx.usedDedupeStub || isRead || isOwnRecallTool || virtThreshold <= 0 || !virtVault || event?.codemode === true
+        || (shell && code !== undefined && code !== 0) || ctx.primaryNoticePresent || ctx.primaryRaw === null || ctx.primaryFinal === null)
+        return;
+    if (ctx.primaryFinal.length < virtThreshold || isLiveDiskOutput(event.tool, event.input) || (shell && isProtectedCommand(command)))
+        return;
+    const primaryRaw = ctx.primaryRaw, primaryFinal = ctx.primaryFinal;
+    const strippedRaw = primaryRaw.includes('\x1b') ? stripAnsi(primaryRaw) : primaryRaw;
+    const strippedFinal = primaryFinal === primaryRaw ? strippedRaw : (primaryFinal.includes('\x1b') ? stripAnsi(primaryFinal) : primaryFinal);
+    const virtSafe = !looksStructured(strippedRaw) && !looksStructured(strippedFinal) && !strippedRaw.includes('\u0000') && !strippedFinal.includes('\u0000') && !isExitNotice(primaryRaw) && !/\btimed out\b/i.test(primaryRaw) && !hasDedupeDiagnostic(strippedRaw) && !hasDedupeDiagnostic(strippedFinal);
+    if (!virtSafe)
+        return;
+    const archiveText = primaryRaw;
+    const refId = `trm_${createHash('sha256').update(`${ctx.sid ?? ''}\0virt\0${event.tool}\0${command}\0${archiveText}`).digest('hex').slice(0, 32)}`;
+    try {
+        virtVault.store(refId, { name: event.tool, input: event.input, original: archiveText, length: archiveText.length }, ctx.sid);
     }
-    if (!changed) {
-        if (dedupeSafe && primaryFinal !== null) {
-            ring.record(sid, event.tool, dedupeKey, primaryFinal, false);
+    catch { /* best-effort vault store */ }
+    if (!virtVault.has(refId))
+        return;
+    const lines = archiveText.split('\n').length;
+    const estTok = Math.max(1, Math.ceil(archiveText.length / 3));
+    const notice = recoverableNotice(refId, event.tool, estTok, lines, { truncated: archiveText.length > 1_000_000 });
+    const stub = buildPreviewNotice(primaryFinal, notice, 4);
+    if (stub.length >= primaryFinal.length || (shell && !keepsNotice(primaryRaw, stub)))
+        return;
+    const extraSaved = Math.max(0, primaryFinal.length - stub.length);
+    if (typeof ctx.content === 'string') {
+        ctx.nextContent = stub;
+    }
+    else if (Array.isArray(ctx.nextContent) && obj(ctx.nextContent[0])) {
+        ctx.nextContent[0] = { ...ctx.nextContent[0], text: stub };
+    }
+    ctx.firstOriginal = primaryRaw;
+    ctx.firstNext = stub;
+    ctx.changed = true;
+    ctx.saved += extraSaved;
+    ctx.usedVirtStub = true;
+}
+function commitToolResult(ctx) {
+    const { event, isRead, result, ring, sid } = ctx;
+    if (!ctx.changed) {
+        if (ctx.dedupeSafe && ctx.primaryFinal !== null && ring) {
+            ring.record(sid, event.tool, ctx.dedupeKey, ctx.primaryFinal, false);
         }
-        report(false, 0);
+        ctx.report(false, 0);
         return false;
     }
     const output = result.output;
     const baseMeta = obj(result.metadata) ? result.metadata : {};
     const hasConcreteSid = typeof sid === 'string' && sid.length > 0 && sid !== 'global';
     const patch = {
-        content: nextContent,
+        content: ctx.nextContent,
         ...(isRead
             ? (obj(result.metadata) ? { metadata: baseMeta } : {})
             : hasConcreteSid
@@ -346,18 +356,34 @@ export function processToolEvent(event, options, sink, runtime, vaultOverride) {
                         owner: 'opencode-trim',
                         kind: 'tool-output',
                         boundedBy: 'opencode-trim',
-                        content: typeof nextContent === 'string' ? nextContent : { content: nextContent },
+                        content: typeof ctx.nextContent === 'string' ? ctx.nextContent : { content: ctx.nextContent },
                     }, baseMeta),
                 }
                 : (obj(result.metadata) ? { metadata: baseMeta } : {})),
     };
-    if (firstOriginal !== null && obj(output) && typeof output.output === 'string' && output.output === firstOriginal) {
-        patch.output = { ...output, output: firstNext };
+    if (ctx.firstOriginal !== null && obj(output) && typeof output.output === 'string' && output.output === ctx.firstOriginal) {
+        patch.output = { ...output, output: ctx.firstNext };
     }
     const applied = assignResult(event, patch);
-    if (applied && dedupeSafe && primaryFinal !== null) {
-        ring.record(sid, event.tool, dedupeKey, primaryFinal, usedDedupeStub || usedVirtStub);
+    if (applied && ctx.dedupeSafe && ctx.primaryFinal !== null && ring) {
+        ring.record(sid, event.tool, ctx.dedupeKey, ctx.primaryFinal, ctx.usedDedupeStub || ctx.usedVirtStub);
     }
-    report(applied, applied ? saved : 0);
+    ctx.report(applied, applied ? ctx.saved : 0);
     return applied;
+}
+/**
+ * Compress every text content part independently. Shell results carry the
+ * command output in the first part and an exit/timeout notice in a later one;
+ * the notice is left intact. When the structured output mirrors the first
+ * part, it is updated too so stored and model-visible text stay consistent.
+ */
+export function processToolEvent(event, options, sink, runtime, vaultOverride) {
+    const prepared = prepareToolEvent(event, options, sink, runtime, vaultOverride);
+    if (!prepared.proceed)
+        return prepared.ok;
+    const ctx = prepared.ctx;
+    transformToolContent(ctx);
+    applyDedupeStub(ctx);
+    applyVaultStub(ctx);
+    return commitToolResult(ctx);
 }

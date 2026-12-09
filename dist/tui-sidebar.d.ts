@@ -1,4 +1,4 @@
-import { type HealthState, type SidebarDetailLine, type SidebarStatRow } from "./tui-snapshot.ts";
+import { type CompositionShares, type HealthState, type SidebarDetailLine, type SidebarStatRow } from "./tui-snapshot.ts";
 export declare function buildSidebarModel(raw: any, now?: number, options?: any): {
     hasData: boolean;
     context: {
@@ -8,14 +8,14 @@ export declare function buildSidebarModel(raw: any, now?: number, options?: any)
         usedText: string;
         limitText: string;
         pairText: string;
-        ratio: any;
+        ratio: number | null;
         over: number;
         isCapped: boolean;
         modelLimitText: string | null;
         parts: string[];
         detailParts: string[];
     };
-    composition: import("./tui-snapshot.ts").CompositionShares;
+    composition: CompositionShares;
     health: {
         state: HealthState;
         label: HealthState;

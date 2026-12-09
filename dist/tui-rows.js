@@ -3,27 +3,20 @@ import { fmtAge, fmtChars, fmtCount, fmtPercent } from "./tui-format.js";
 import { TRIM_VERSION, deriveCachePolicy, normalizeSnapshot } from "./tui-snapshot.js";
 import { contextMetrics, historyOf, nativeLimitOf, nativeOf, totalSaved } from "./tui-metrics.js";
 export const SECTION_TITLES = { context: "Context", optimization: "Optimization", compaction: "Compaction", memory: "Memory" };
-export function buildRows(raw, now = Date.now(), options = {}) {
-    const native = nativeOf(options);
-    const nativeLimit = nativeLimitOf(options);
-    const snap = normalizeSnapshot(raw);
-    const rows = [];
-    const row = (section, key, label, value, tone = "base", extra = {}) => rows.push({ section, key, kind: "stat", label, value, text: value, tone, line: extra.line ?? (label + " " + value).trim() });
-    if (!snap) {
-        row("context", "ctx", "--", "--", "muted", { line: "-- --" });
-        return rows;
-    }
+function contextRows(row, snap, native, nativeLimit) {
     const c = snap.context;
     const cm = contextMetrics(snap, native, nativeLimit);
-    if (c.known || native !== null) {
-        const est = native !== null ? fmtCount(native) : c.estimatedTokens !== null ? "~" + fmtCount(c.estimatedTokens) : "--";
-        const limV = native !== null ? (nativeLimit ?? c.limitTokens) : c.limitTokens;
-        const lim = limV !== null && limV > 0 ? fmtCount(limV) : "--";
-        const pct = cm ? cm.percent + "%" : "--";
-        row("context", "ctx", pct, est === "--" ? "--" : `${est}/${lim}`, !cm ? "muted" : cm.over ? "warning" : "base");
-        if (cm && cm.over)
-            row("context", "over", "over", (native !== null ? "" : "~") + fmtCount(cm.over), "warning");
-    }
+    if (!(c.known || native !== null))
+        return;
+    const est = native !== null ? fmtCount(native) : c.estimatedTokens !== null ? "~" + fmtCount(c.estimatedTokens) : "--";
+    const limV = native !== null ? (nativeLimit ?? c.limitTokens) : c.limitTokens;
+    const lim = limV !== null && limV > 0 ? fmtCount(limV) : "--";
+    const pct = cm ? cm.percent + "%" : "--";
+    row("context", "ctx", pct, est === "--" ? "--" : `${est}/${lim}`, !cm ? "muted" : cm.over ? "warning" : "base");
+    if (cm && cm.over)
+        row("context", "over", "over", (native !== null ? "" : "~") + fmtCount(cm.over), "warning");
+}
+function optimizationRows(row, snap) {
     const act = (k, runs, unit, sav) => {
         if (!k || !runs)
             return null;
@@ -43,6 +36,8 @@ export function buildRows(raw, now = Date.now(), options = {}) {
         row("optimization", "cache", "cache", policy);
     else if (snap.pruning.known && snap.pruning.calls)
         row("optimization", "cache", "cache", "--", "muted");
+}
+function compactionRows(row, snap, options) {
     const k = snap.compaction;
     const ck = k.known;
     if (k.running === true)
@@ -75,6 +70,8 @@ export function buildRows(raw, now = Date.now(), options = {}) {
             row("compaction", "last", "last", `${fmtAge(Math.max(0, ref - hist.lastAt))} ago${hist.lastReason ? " " + hist.lastReason : ""}`);
         }
     }
+}
+function memoryRows(row, snap) {
     const m = snap.memory;
     if (m.error)
         row("memory", "mem", "memory", "error " + m.error, "error");
@@ -92,6 +89,21 @@ export function buildRows(raw, now = Date.now(), options = {}) {
         row("memory", "mem", "memory", "idle", "muted");
     else
         row("memory", "mem", "memory", "--", "muted");
+}
+export function buildRows(raw, now = Date.now(), options = {}) {
+    const native = nativeOf(options);
+    const nativeLimit = nativeLimitOf(options);
+    const snap = normalizeSnapshot(raw);
+    const rows = [];
+    const row = (section, key, label, value, tone = "base", extra = {}) => rows.push({ section, key, kind: "stat", label, value, text: value, tone, line: extra.line ?? (label + " " + value).trim() });
+    if (!snap) {
+        row("context", "ctx", "--", "--", "muted", { line: "-- --" });
+        return rows;
+    }
+    contextRows(row, snap, native, nativeLimit);
+    optimizationRows(row, snap);
+    compactionRows(row, snap, options);
+    memoryRows(row, snap);
     return rows;
 }
 export function buildSections(raw, now = Date.now(), options = {}) {

@@ -34,6 +34,34 @@ const SUBCMD_PROGRAMS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'git', 'cargo', '
 const RUN_SUBCMDS = new Set(['run', 'run-script', 'exec', 'dlx', 'x', 'compose', 'pr', 'issue', 'workflow']);
 const FLAG_WITH_VALUE = new Set(['-C', '-c', '-f', '-p', '-w', '--prefix', '--dir', '--directory', '--filter', '--project', '--config', '--file', '--namespace', '-n']);
 
+const COMMAND_TOKEN = /(?:"[^"]*"|'[^']*'|[^\s]+)/g;
+
+function commandWords(command: string): string[] {
+  const raw = command.slice(0, 512).match(COMMAND_TOKEN) ?? [];
+  return raw.slice(0, 32).map((t) => t.replace(/^["']|["']$/g, '')).filter(Boolean);
+}
+
+function skipEnvAssignments(words: string[], start: number): number {
+  let i = start;
+  // Skip any leading VAR=VALUE env assignments or shell wrappers
+  while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) i++;
+  return i;
+}
+
+function baseCommandName(word: string): string {
+  const clean = word.replace(/\\/g, '/').split('/').at(-1) ?? '';
+  return clean.replace(/\.(?:exe|cmd|bat|sh|py|js|ts)$/i, '').replace(/[^a-zA-Z0-9._-]/g, '');
+}
+
+function isSubcommandStop(tok: string | undefined): boolean {
+  return !tok || tok === '--' || tok === '&&' || tok === '||' || tok === '|' || tok === ';';
+}
+
+/** Paths, URLs, and key=value pairs must never reach a sanitized label. */
+function isUnsafeSubToken(tok: string): boolean {
+  return tok.includes('/') || tok.includes('\\') || tok.includes('://') || tok.includes('=');
+}
+
 /**
  * Extracts a short, sanitized printable ASCII program/subcommand label (e.g. "npm run test", "git status", "curl").
  * Strips environment assignments, secrets, flags, URLs, and filesystem paths.
@@ -42,19 +70,11 @@ export function sanitizeCommandLabel(command: unknown): string {
   if (typeof command !== 'string') return 'shell';
   const trimmed = command.trim();
   if (!trimmed) return 'shell';
-  const raw = trimmed.slice(0, 512).match(/(?:"[^"]*"|'[^']*'|[^\s]+)/g) ?? [];
-  const words = raw.slice(0, 32).map((t) => t.replace(/^["']|["']$/g, '')).filter(Boolean);
-  let i = skipPrefixWords(words);
-  // Skip any leading VAR=VALUE env assignments or shell wrappers
-  while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) i++;
+  const words = commandWords(trimmed);
+  const i = skipEnvAssignments(words, skipPrefixWords(words));
   if (i >= words.length) return 'shell';
 
-  const baseOf = (w: string): string => {
-    const clean = w.replace(/\\/g, '/').split('/').at(-1) ?? '';
-    return clean.replace(/\.(?:exe|cmd|bat|sh|py|js|ts)$/i, '').replace(/[^a-zA-Z0-9._-]/g, '');
-  };
-
-  const prog = baseOf(words[i]);
+  const prog = baseCommandName(words[i]);
   if (!prog) return 'shell';
   const parts: string[] = [prog.toLowerCase()];
 
@@ -62,7 +82,7 @@ export function sanitizeCommandLabel(command: unknown): string {
     let j = i + 1;
     while (j < words.length && parts.length < 3) {
       const tok = words[j];
-      if (!tok || tok === '--' || tok === '&&' || tok === '||' || tok === '|' || tok === ';') break;
+      if (isSubcommandStop(tok)) break;
       if (tok.startsWith('-')) {
         if (FLAG_WITH_VALUE.has(tok)) { j += 2; continue; }
         if (tok.includes('=')) { j += 1; continue; }
@@ -70,7 +90,7 @@ export function sanitizeCommandLabel(command: unknown): string {
         break;
       }
       // Never include paths, URLs, or key=value pairs in sanitized label
-      if (tok.includes('/') || tok.includes('\\') || tok.includes('://') || tok.includes('=')) break;
+      if (isUnsafeSubToken(tok)) break;
       if (!SAFE_TOKEN.test(tok) || tok.length > 20) break;
       const sub = tok.toLowerCase();
       parts.push(sub);

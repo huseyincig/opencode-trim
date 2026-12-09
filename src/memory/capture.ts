@@ -470,6 +470,284 @@ export function createTameCapture(opts: TameCaptureOptions) {
     return true;
   };
 
+  const LIFECYCLE_EVENT_TYPES = new Set([
+    'session.deleted',
+    'session.forked',
+    'session.moved',
+    'session.revert.committed',
+    'session.execution.failed',
+    'session.execution.interrupted',
+    'session.agent.selected',
+    'session.permissions',
+  ]);
+
+  const handleLifecycleEvent = async (
+    type: string,
+    e: any,
+    p: Record<string, any>,
+    sid: string,
+    observedAt: number,
+    sourceTime: number | undefined,
+    eventID: string | undefined,
+  ): Promise<void> => {
+    if (eventID && !rememberEventId(eventID)) return;
+    const movedFromDirectory = typeof e.location?.directory === 'string' ? e.location.directory : undefined;
+    const movedToDirectory = typeof p.location?.directory === 'string' ? p.location.directory : undefined;
+    const isSameDirMove =
+      type === 'session.moved' &&
+      Boolean(movedFromDirectory && movedToDirectory && movedFromDirectory === movedToDirectory);
+    const seqVal =
+      typeof e?.durable?.seq === 'number' && Number.isSafeInteger(e.durable.seq) && e.durable.seq >= 0
+        ? String(e.durable.seq)
+        : undefined;
+    if (type === 'session.deleted' || (type === 'session.moved' && !isSameDirMove)) {
+      purgeSessionState(sid);
+      if (drainPromise) await drainPromise;
+    } else if (type === 'session.execution.failed' || type === 'session.execution.interrupted') {
+      // K03: Discard uncompleted assistant claims from aborted execution, while flushing genuinely completed tool evidence!
+      activeExecution.delete(sid);
+      clearSessionStagedSteps(sid, 'flush-tools-only');
+    }
+    if (opts.onLifecycle) {
+      await opts.onLifecycle({
+        type: type as TameLifecycleEvent['type'],
+        sessionID: sid,
+        ...(typeof p.parentID === 'string' ? { parentID: p.parentID } : {}),
+        ...(typeof p.to === 'string' ? { revertTo: p.to } : {}),
+        ...(movedFromDirectory ? { movedFromDirectory } : {}),
+        ...(movedToDirectory ? { movedToDirectory } : {}),
+        ...(typeof p.agent === 'string' ? { agent: p.agent } : {}),
+        ...(sourceTime !== undefined ? { sourceTime } : {}),
+        ...(seqVal !== undefined ? { sequence: seqVal } : {}),
+        observedAt,
+      });
+    }
+  };
+
+  const handleExecutionEvent = (type: string, sid: string, observedAt: number): boolean => {
+    if (type === 'session.execution.started') {
+      // Flush any orphaned prior-execution tool evidence before tracking the new bounded execution.
+      clearSessionStagedSteps(sid, 'flush-tools-only');
+      trackActiveExecution(sid, observedAt);
+      return true;
+    }
+    if (type === 'session.execution.succeeded') {
+      activeExecution.delete(sid);
+      clearSessionStagedSteps(sid, 'flush-all');
+      return true;
+    }
+    return false;
+  };
+
+  // K02: Reject late pre-move events for sessions that have left this namespace.
+  const isFencedLateEvent = (sid: string, e: any, sourceTime: number | undefined): boolean => {
+    const fence = movedOutFence.get(sid);
+    if (!fence) return false;
+    const evSeq =
+      typeof e?.durable?.seq === 'number' && Number.isSafeInteger(e.durable.seq) && e.durable.seq >= 0
+        ? BigInt(e.durable.seq)
+        : undefined;
+    const isOlderBySeq = fence.movedSeq !== undefined && evSeq !== undefined && evSeq <= fence.movedSeq;
+    const isOlderByTime = sourceTime !== undefined && sourceTime <= fence.movedAt;
+    return isOlderBySeq || isOlderByTime || (evSeq === undefined && sourceTime === undefined);
+  };
+
+  const handleStepEvent = (p: Record<string, any>, sid: string, observedAt: number): void => {
+    const stepMsgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : '';
+    const snap = typeof p.snapshot === 'string' && p.snapshot ? p.snapshot : undefined;
+    if (!stepMsgID) return;
+    const revKey = `${sid}:${stepMsgID}`;
+    if (snap) {
+      revisionByMessage.delete(revKey);
+      if (revisionByMessage.size >= 256) revisionByMessage.delete(revisionByMessage.keys().next().value as string);
+      revisionByMessage.set(revKey, snap);
+    }
+    // K03: Correlate any staged envelopes from this exact (sessionID, assistantMessageID) with this step's snapshot.
+    const pending = pendingStepEnvelopes.get(revKey);
+    if (!pending) return;
+    pendingStepEnvelopes.delete(revKey);
+    pendingStageBytes = Math.max(0, pendingStageBytes - pending.bytes);
+    for (const env of pending.envelopes) {
+      const correlated = attachSnapshot(env, snap);
+      if (correlated.kind === 'tool-evidence') {
+        enqueue(correlated, 1);
+      } else if (activeExecution.has(sid)) {
+        stageExecAssistant(sid, correlated, observedAt);
+      } else {
+        enqueue(correlated, 2);
+      }
+    }
+  };
+
+  const handleToolCalledEvent = (p: Record<string, any>, sid: string, observedAt: number): void => {
+    const callID = typeof p.id === 'string' ? p.id : '';
+    const toolName = typeof p.name === 'string' ? p.name : '';
+    const command = obj(p.input) && typeof p.input.command === 'string' ? p.input.command.slice(0, 512) : undefined;
+    if (!callID || !toolName) return;
+    const key = `${sid}:${callID}`;
+    const prev = stagedTools.get(key);
+    stagedTools.delete(key);
+    if (stagedTools.size >= MAX_STAGED_TOOLS) {
+      stagedTools.delete(stagedTools.keys().next().value as string);
+    }
+    // Preserve exitCode/command if synchronous tool.execute.after arrived before the async event stream.
+    stagedTools.set(key, {
+      toolName,
+      command: command ?? prev?.command,
+      exitCode: prev?.exitCode,
+      stagedAt: observedAt,
+    });
+  };
+
+  const handlePromptEvent = async (
+    p: Record<string, any>,
+    sid: string,
+    observedAt: number,
+    sequence: string | undefined,
+    eventID: string | undefined,
+    sourceTime: number | undefined,
+  ): Promise<void> => {
+    const inboxID = typeof p.inboxID === 'string' ? p.inboxID : '';
+    if (!inboxID) return;
+    const key = `${sid}:${inboxID}`;
+    let staged = stagedPrompts.get(key);
+    stagedPrompts.delete(key);
+    if (!staged && typeof opts.resolveMessageFallback === 'function') {
+      try {
+        const fb = await opts.resolveMessageFallback(sid, inboxID);
+        if (fb && typeof fb.text === 'string' && fb.text.trim()) {
+          staged = {
+            text: fb.text.slice(0, MAX_ENVELOPE_TEXT),
+            synthetic: fb.synthetic === true,
+            truncated: fb.text.length > MAX_ENVELOPE_TEXT,
+            stagedAt: observedAt,
+          };
+        }
+      } catch {
+        // Bounded best-effort fallback.
+      }
+    }
+    if (!staged) return;
+    enqueue(
+      {
+        namespace: opts.namespace,
+        projectID: opts.projectID,
+        sessionID: sid,
+        eventID,
+        sequence,
+        messageID: inboxID,
+        kind: 'user-delivered',
+        role: 'user',
+        observedAt,
+        sourceTime,
+        content: staged.text,
+        truncated: staged.truncated,
+        isSynthetic: staged.synthetic,
+        evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: inboxID, eventID }],
+      },
+      3,
+    );
+  };
+
+  const handleAssistantEvent = (
+    p: Record<string, any>,
+    sid: string,
+    observedAt: number,
+    sequence: string | undefined,
+    eventID: string | undefined,
+    sourceTime: number | undefined,
+  ): void => {
+    if (typeof p.text !== 'string' || !p.text.trim()) return;
+    const msgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : undefined;
+    const ordinal = typeof p.ordinal === 'number' && Number.isInteger(p.ordinal) ? p.ordinal : 0;
+    const stepKey = msgID ? `${sid}:${msgID}` : undefined;
+    const msgRev = stepKey ? revisionByMessage.get(stepKey) : undefined;
+    const env: CaptureEnvelope = {
+      namespace: opts.namespace,
+      projectID: opts.projectID,
+      sessionID: sid,
+      eventID,
+      sequence,
+      messageID: msgID,
+      ordinal,
+      kind: 'assistant-text',
+      role: 'assistant',
+      observedAt,
+      sourceTime,
+      content: p.text.slice(0, MAX_ENVELOPE_TEXT),
+      truncated: p.text.length > MAX_ENVELOPE_TEXT,
+      sourceRevision: msgRev,
+      evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, partOrdinal: ordinal, eventID, ...(msgRev ? { sourceRevision: msgRev } : {}) }],
+    };
+    if (activeExecution.has(sid)) {
+      if (stepKey && !msgRev) stageStepEnvelope(stepKey, sid, env, observedAt);
+      else stageExecAssistant(sid, env, observedAt);
+    } else {
+      enqueue(env, 2);
+    }
+  };
+
+  const handleToolEvent = (
+    p: Record<string, any>,
+    type: string,
+    sid: string,
+    observedAt: number,
+    sequence: string | undefined,
+    eventID: string | undefined,
+    sourceTime: number | undefined,
+  ): void => {
+    const msgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : undefined;
+    const callID = typeof p.id === 'string' ? p.id : undefined;
+    const toolMeta = callID ? stagedTools.get(`${sid}:${callID}`) : undefined;
+    if (callID) stagedTools.delete(`${sid}:${callID}`);
+    const extractedTool = extractToolText(p.content, p.error);
+    if (!extractedTool.text) return;
+    const status: 'completed' | 'error' = type === 'session.tool.failed' ? 'error' : 'completed';
+    const exitCode = toolMeta?.exitCode ?? (typeof p.metadata?.exitCode === 'number' ? p.metadata.exitCode : typeof p.metadata?.exit === 'number' ? p.metadata.exit : undefined);
+    // OpenCode V2 `session.tool.success` sets `executed: false` for local host-executed tools
+    // (it means "not providerExecuted"), so treat completed durable tool.success events as executed
+    // unless explicitly marked dryRun/simulated; for tool.failed require provider-executed or real exitCode.
+    const isSimulated = p.dryRun === true || p.simulated === true;
+    const executed = isSimulated
+      ? false
+      : status === 'completed'
+        ? true
+        : p.executed === true || typeof exitCode === 'number';
+    const stepKey = msgID ? `${sid}:${msgID}` : undefined;
+    const msgRev = stepKey ? revisionByMessage.get(stepKey) : undefined;
+    const hostTruncated =
+      p.metadata?.truncated === true ||
+      (typeof p.metadata?.fullOutputPath === 'string' && p.metadata.fullOutputPath.length > 0) ||
+      (typeof p.metadata?.outputPath === 'string' && p.metadata.outputPath.length > 0);
+    const env: CaptureEnvelope = {
+      namespace: opts.namespace,
+      projectID: opts.projectID,
+      sessionID: sid,
+      eventID,
+      sequence,
+      messageID: msgID,
+      callID,
+      kind: 'tool-evidence',
+      role: 'tool',
+      toolName: toolMeta?.toolName,
+      command: toolMeta?.command,
+      exitCode,
+      executed,
+      outputTruncated: extractedTool.truncated || hostTruncated,
+      toolStatus: status,
+      observedAt,
+      sourceTime,
+      content: extractedTool.text,
+      sourceRevision: msgRev,
+      evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, callID, eventID, ...(msgRev ? { sourceRevision: msgRev } : {}) }],
+    };
+    if (activeExecution.has(sid) && stepKey && !msgRev) {
+      stageStepEnvelope(stepKey, sid, env, observedAt);
+    } else {
+      enqueue(env, 1);
+    }
+  };
+
   return {
     stagePrompt(input: { sessionID: string; messageID: string; text?: string; prompt?: unknown; synthetic?: boolean; metadata?: Record<string, unknown> }): void {
       if (disposed || !input.sessionID || !input.messageID) return;
@@ -528,73 +806,12 @@ export function createTameCapture(opts: TameCaptureOptions) {
       const sourceTime = typeof e.created === 'number' && Number.isFinite(e.created) ? e.created : undefined;
       const eventID = typeof e.id === 'string' && e.id ? e.id : undefined;
 
-      if (
-        type === 'session.deleted' ||
-        type === 'session.forked' ||
-        type === 'session.moved' ||
-        type === 'session.revert.committed' ||
-        type === 'session.execution.failed' ||
-        type === 'session.execution.interrupted' ||
-        type === 'session.agent.selected' ||
-        type === 'session.permissions'
-      ) {
-        if (eventID && !rememberEventId(eventID)) return;
-        const movedFromDirectory = typeof e.location?.directory === 'string' ? e.location.directory : undefined;
-        const movedToDirectory = typeof p.location?.directory === 'string' ? p.location.directory : undefined;
-        const isSameDirMove =
-          type === 'session.moved' &&
-          Boolean(movedFromDirectory && movedToDirectory && movedFromDirectory === movedToDirectory);
-        const seqVal = typeof e?.durable?.seq === 'number' && Number.isSafeInteger(e.durable.seq) && e.durable.seq >= 0
-          ? String(e.durable.seq)
-          : undefined;
-        if (type === 'session.deleted' || (type === 'session.moved' && !isSameDirMove)) {
-          purgeSessionState(sid);
-          if (drainPromise) await drainPromise;
-        } else if (type === 'session.execution.failed' || type === 'session.execution.interrupted') {
-          // K03: Discard uncompleted assistant claims from aborted execution, while flushing genuinely completed tool evidence!
-          activeExecution.delete(sid);
-          clearSessionStagedSteps(sid, 'flush-tools-only');
-        }
-        if (opts.onLifecycle) {
-          await opts.onLifecycle({
-            type,
-            sessionID: sid,
-            ...(typeof p.parentID === 'string' ? { parentID: p.parentID } : {}),
-            ...(typeof p.to === 'string' ? { revertTo: p.to } : {}),
-            ...(movedFromDirectory ? { movedFromDirectory } : {}),
-            ...(movedToDirectory ? { movedToDirectory } : {}),
-            ...(typeof p.agent === 'string' ? { agent: p.agent } : {}),
-            ...(sourceTime !== undefined ? { sourceTime } : {}),
-            ...(seqVal !== undefined ? { sequence: seqVal } : {}),
-            observedAt,
-          });
-        }
+      if (LIFECYCLE_EVENT_TYPES.has(type)) {
+        await handleLifecycleEvent(type, e, p, sid, observedAt, sourceTime, eventID);
         return;
       }
-      if (type === 'session.execution.started') {
-        // Flush any orphaned prior-execution tool evidence before tracking the new bounded execution.
-        clearSessionStagedSteps(sid, 'flush-tools-only');
-        trackActiveExecution(sid, observedAt);
-        return;
-      }
-      if (type === 'session.execution.succeeded') {
-        activeExecution.delete(sid);
-        clearSessionStagedSteps(sid, 'flush-all');
-        return;
-      }
-
-      // K02: Reject late pre-move events for sessions that have left this namespace.
-      const fence = movedOutFence.get(sid);
-      if (fence) {
-        const evSeq = typeof e?.durable?.seq === 'number' && Number.isSafeInteger(e.durable.seq) && e.durable.seq >= 0
-          ? BigInt(e.durable.seq)
-          : undefined;
-        const isOlderBySeq = fence.movedSeq !== undefined && evSeq !== undefined && evSeq <= fence.movedSeq;
-        const isOlderByTime = sourceTime !== undefined && sourceTime <= fence.movedAt;
-        if (isOlderBySeq || isOlderByTime || (evSeq === undefined && sourceTime === undefined)) {
-          return;
-        }
-      }
+      if (handleExecutionEvent(type, sid, observedAt)) return;
+      if (isFencedLateEvent(sid, e, sourceTime)) return;
 
       if (!(await isSessionAllowed(sid, e))) return;
 
@@ -604,184 +821,27 @@ export function createTameCapture(opts: TameCaptureOptions) {
       const sequence = trackSequence(sid, e);
 
       if (type === 'session.step.ended') {
-        const stepMsgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : '';
-        const snap = typeof p.snapshot === 'string' && p.snapshot ? p.snapshot : undefined;
-        if (stepMsgID) {
-          const revKey = `${sid}:${stepMsgID}`;
-          if (snap) {
-            revisionByMessage.delete(revKey);
-            if (revisionByMessage.size >= 256) revisionByMessage.delete(revisionByMessage.keys().next().value as string);
-            revisionByMessage.set(revKey, snap);
-          }
-          // K03: Correlate any staged envelopes from this exact (sessionID, assistantMessageID) with this step's snapshot.
-          const pending = pendingStepEnvelopes.get(revKey);
-          if (pending) {
-            pendingStepEnvelopes.delete(revKey);
-            pendingStageBytes = Math.max(0, pendingStageBytes - pending.bytes);
-            for (const env of pending.envelopes) {
-              const correlated = attachSnapshot(env, snap);
-              if (correlated.kind === 'tool-evidence') {
-                enqueue(correlated, 1);
-              } else if (activeExecution.has(sid)) {
-                stageExecAssistant(sid, correlated, observedAt);
-              } else {
-                enqueue(correlated, 2);
-              }
-            }
-          }
-        }
+        handleStepEvent(p, sid, observedAt);
         return;
       }
 
       if (type === 'session.tool.called') {
-        const callID = typeof p.id === 'string' ? p.id : '';
-        const toolName = typeof p.name === 'string' ? p.name : '';
-        const command = obj(p.input) && typeof p.input.command === 'string' ? p.input.command.slice(0, 512) : undefined;
-        if (callID && toolName) {
-          const key = `${sid}:${callID}`;
-          const prev = stagedTools.get(key);
-          stagedTools.delete(key);
-          if (stagedTools.size >= MAX_STAGED_TOOLS) {
-            stagedTools.delete(stagedTools.keys().next().value as string);
-          }
-          // Preserve exitCode/command if synchronous tool.execute.after arrived before the async event stream.
-          stagedTools.set(key, {
-            toolName,
-            command: command ?? prev?.command,
-            exitCode: prev?.exitCode,
-            stagedAt: observedAt,
-          });
-        }
+        handleToolCalledEvent(p, sid, observedAt);
         return;
       }
 
       if (type === 'session.inbox.delivered') {
-        const inboxID = typeof p.inboxID === 'string' ? p.inboxID : '';
-        if (!inboxID) return;
-        const key = `${sid}:${inboxID}`;
-        let staged = stagedPrompts.get(key);
-        stagedPrompts.delete(key);
-        if (!staged && typeof opts.resolveMessageFallback === 'function') {
-          try {
-            const fb = await opts.resolveMessageFallback(sid, inboxID);
-            if (fb && typeof fb.text === 'string' && fb.text.trim()) {
-              staged = {
-                text: fb.text.slice(0, MAX_ENVELOPE_TEXT),
-                synthetic: fb.synthetic === true,
-                truncated: fb.text.length > MAX_ENVELOPE_TEXT,
-                stagedAt: observedAt,
-              };
-            }
-          } catch {
-            // Bounded best-effort fallback.
-          }
-        }
-        if (!staged) return;
-        enqueue(
-          {
-            namespace: opts.namespace,
-            projectID: opts.projectID,
-            sessionID: sid,
-            eventID,
-            sequence,
-            messageID: inboxID,
-            kind: 'user-delivered',
-            role: 'user',
-            observedAt,
-            sourceTime,
-            content: staged.text,
-            truncated: staged.truncated,
-            isSynthetic: staged.synthetic,
-            evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: inboxID, eventID }],
-          },
-          3,
-        );
+        await handlePromptEvent(p, sid, observedAt, sequence, eventID, sourceTime);
         return;
       }
 
       if (type === 'session.text.ended') {
-        if (typeof p.text !== 'string' || !p.text.trim()) return;
-        const msgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : undefined;
-        const ordinal = typeof p.ordinal === 'number' && Number.isInteger(p.ordinal) ? p.ordinal : 0;
-        const stepKey = msgID ? `${sid}:${msgID}` : undefined;
-        const msgRev = stepKey ? revisionByMessage.get(stepKey) : undefined;
-        const env: CaptureEnvelope = {
-          namespace: opts.namespace,
-          projectID: opts.projectID,
-          sessionID: sid,
-          eventID,
-          sequence,
-          messageID: msgID,
-          ordinal,
-          kind: 'assistant-text',
-          role: 'assistant',
-          observedAt,
-          sourceTime,
-          content: p.text.slice(0, MAX_ENVELOPE_TEXT),
-          truncated: p.text.length > MAX_ENVELOPE_TEXT,
-          sourceRevision: msgRev,
-          evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, partOrdinal: ordinal, eventID, ...(msgRev ? { sourceRevision: msgRev } : {}) }],
-        };
-        if (activeExecution.has(sid)) {
-          if (stepKey && !msgRev) stageStepEnvelope(stepKey, sid, env, observedAt);
-          else stageExecAssistant(sid, env, observedAt);
-        } else {
-          enqueue(env, 2);
-        }
+        handleAssistantEvent(p, sid, observedAt, sequence, eventID, sourceTime);
         return;
       }
 
       if (type === 'session.tool.success' || type === 'session.tool.failed') {
-        const msgID = typeof p.assistantMessageID === 'string' ? p.assistantMessageID : undefined;
-        const callID = typeof p.id === 'string' ? p.id : undefined;
-        const toolMeta = callID ? stagedTools.get(`${sid}:${callID}`) : undefined;
-        if (callID) stagedTools.delete(`${sid}:${callID}`);
-        const extractedTool = extractToolText(p.content, p.error);
-        if (!extractedTool.text) return;
-        const status: 'completed' | 'error' = type === 'session.tool.failed' ? 'error' : 'completed';
-        const exitCode = toolMeta?.exitCode ?? (typeof p.metadata?.exitCode === 'number' ? p.metadata.exitCode : typeof p.metadata?.exit === 'number' ? p.metadata.exit : undefined);
-        // OpenCode V2 `session.tool.success` sets `executed: false` for local host-executed tools
-        // (it means "not providerExecuted"), so treat completed durable tool.success events as executed
-        // unless explicitly marked dryRun/simulated; for tool.failed require provider-executed or real exitCode.
-        const isSimulated = p.dryRun === true || p.simulated === true;
-        const executed = isSimulated
-          ? false
-          : status === 'completed'
-            ? true
-            : p.executed === true || typeof exitCode === 'number';
-        const stepKey = msgID ? `${sid}:${msgID}` : undefined;
-        const msgRev = stepKey ? revisionByMessage.get(stepKey) : undefined;
-        const hostTruncated =
-          p.metadata?.truncated === true ||
-          (typeof p.metadata?.fullOutputPath === 'string' && p.metadata.fullOutputPath.length > 0) ||
-          (typeof p.metadata?.outputPath === 'string' && p.metadata.outputPath.length > 0);
-        const env: CaptureEnvelope = {
-          namespace: opts.namespace,
-          projectID: opts.projectID,
-          sessionID: sid,
-          eventID,
-          sequence,
-          messageID: msgID,
-          callID,
-          kind: 'tool-evidence',
-          role: 'tool',
-          toolName: toolMeta?.toolName,
-          command: toolMeta?.command,
-          exitCode,
-          executed,
-          outputTruncated: extractedTool.truncated || hostTruncated,
-          toolStatus: status,
-          observedAt,
-          sourceTime,
-          content: extractedTool.text,
-          sourceRevision: msgRev,
-          evidenceRefs: [{ namespace: opts.namespace, sessionID: sid, messageID: msgID, callID, eventID, ...(msgRev ? { sourceRevision: msgRev } : {}) }],
-        };
-        if (activeExecution.has(sid) && stepKey && !msgRev) {
-          stageStepEnvelope(stepKey, sid, env, observedAt);
-        } else {
-          enqueue(env, 1);
-        }
+        handleToolEvent(p, type, sid, observedAt, sequence, eventID, sourceTime);
       }
     },
 

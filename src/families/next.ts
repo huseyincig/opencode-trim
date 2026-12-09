@@ -1,4 +1,4 @@
-import { compactRows, familyLimits, foldMatching, splitLines, type FamilyContext } from "./util.ts";
+import { compactRowsCapped, familyLimits, foldMatching, splitLines, type FamilyContext } from "./util.ts";
 
 export const id = "next";
 export const priority = 82;
@@ -11,5 +11,5 @@ export function match(ctx: FamilyContext): boolean {
 export function compress(text: string, ctx?: FamilyContext): string {
   const { maxLines } = familyLimits(ctx);
   const { text: folded } = foldMatching(splitLines(text), (l) => NOISE.test(l.trim()), "build progress lines omitted");
-  return compactRows(folded.split("\n"), Math.min(maxLines, 140));
+  return compactRowsCapped(folded.split("\n"), maxLines, 140);
 }

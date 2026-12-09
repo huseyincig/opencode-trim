@@ -1,4 +1,4 @@
-import { splitLines, isImportant, familyLimits } from "./util.ts";
+import { splitLines, isImportant, finishProgress } from "./util.ts";
 /** docker: strip pull/build layer progress; keep errors, failing steps, image ids/digests and final status. */
 export const id: string = "docker";
 export const priority: number = 60;
@@ -13,13 +13,6 @@ const NOISE = [
   /^[ \t]{0,32}\[?[=>.-]{6,64}\]?[ \t]{1,16}[\d.]{1,12}[ \t]?[kMG]?B\/[\d.]{1,12}[ \t]?[kMG]?B[ \t]*$/,
 ];
 export function match(ctx: any): boolean { return ctx.program === "docker" || ctx.program === "docker-compose" || ctx.program === "podman"; }
-function finish(text: string, kept: string[], dropped: number, tool: string, ctx: any): string {
-  const { maxLines, maxChars } = familyLimits(ctx);
-  if (dropped < 2) return text;
-  if (kept.length > maxLines - 2) return text;
-  const out = `[${dropped} ${tool} progress rows omitted]\n${kept.join("\n")}`;
-  return out.length > maxChars || out.split("\n").length > maxLines ? text : out;
-}
 export function compress(text: string, ctx?: any): string {
   if (typeof text !== "string" || !SUMMARY_ROW.test(text)) return text;
   const kept = []; let dropped = 0;
@@ -27,5 +20,5 @@ export function compress(text: string, ctx?: any): string {
     if (!isImportant(line) && NOISE.some((re) => re.test(line))) { dropped++; continue; }
     kept.push(line);
   }
-  return finish(text, kept, dropped, "docker", ctx);
+  return finishProgress(text, kept, dropped, "docker", ctx);
 }

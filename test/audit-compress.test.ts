@@ -21,6 +21,17 @@ test('package-manager subcommands resolve to the wrapper program', () => {
   ]) assert.equal(prog(cmd), want, cmd);
 });
 
+test('versioned Python interpreters resolve -m modules', () => {
+  for (const [cmd, want] of [
+    ['python3.11 -m mypy src', 'mypy'],
+    ['python3.12 -m pytest -q', 'pytest'],
+    ['python3 -m pytest', 'pytest'],
+    ['python -m mypy .', 'mypy'],
+    ['py -m pytest', 'pytest'],
+  ]) assert.equal(prog(cmd), want, cmd);
+  assert.equal(programOf('python3.12 -m pytest'), 'pytest');
+});
+
 test('npm/pnpm/bun/uv families fire for install-style commands', () => {
   const cases = [
     ['npm install', (i) => `npm notice step ${i}`, 'npm chatter lines omitted'],

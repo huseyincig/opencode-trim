@@ -306,6 +306,79 @@ test('RED 1.4: processToolEvent enforces provenance+content-verified wasMeshBoun
   assert.equal(wasMeshBounded(mutatedArr, 's-fresh-arr'), false, 'M02: tampered V2 array tool output must fail closed');
 });
 
+test('RED 1.5: mesh-protected read result skips compactReadEnvelope and is never mutated', () => {
+  resetMeshStateForTests();
+  const sid = 's-read-prot';
+  const protectedMeta = stampMeshMetadata(sid, {
+    owner: 'opencode-hi',
+    kind: 'task-contract',
+    protected: true,
+  });
+  const raw = 'Read file /opt/proj/src/big.ts, lines 1-500\n' + 'const x = 1;\n'.repeat(100);
+  const readEvt: any = {
+    status: 'completed',
+    sessionID: sid,
+    tool: 'read',
+    input: { filePath: '/opt/proj/src/big.ts' },
+    result: { content: raw, metadata: protectedMeta },
+  };
+  const changed = processToolEvent(readEvt, parseOptions(), undefined, { directory: '/opt/proj', sessionID: sid });
+  assert.equal(changed, false, 'mesh-protected read must not be transformed by processToolEvent');
+  assert.equal(readEvt.result.content, raw, 'mesh-protected read result must stay byte-identical');
+});
+
+test('RED 1.6: mesh-protected write/edit input is never overwritten with PRUNED_SUPERSEDED_WRITE', () => {
+  resetMeshStateForTests();
+  const sid = 's-write-prot';
+  const protectedMeta = stampMeshMetadata(sid, {
+    owner: 'opencode-hi',
+    kind: 'task-contract',
+    protected: true,
+  });
+  const bigContent = 'w'.repeat(1200);
+  const messages = [
+    {
+      id: 'w1',
+      role: 'assistant',
+      content: [
+        {
+          type: 'tool-call',
+          id: 'wc1',
+          name: 'write',
+          input: { filePath: '/opt/proj/src/a.ts', content: bigContent },
+          metadata: protectedMeta,
+        },
+      ],
+    },
+    {
+      id: 'w2',
+      role: 'tool',
+      content: [{ type: 'tool-result', id: 'wc1', name: 'write', result: { type: 'text', value: 'ok' } }],
+    },
+    {
+      id: 'r1',
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: 'rc1', name: 'read', input: { filePath: '/opt/proj/src/a.ts' } }],
+    },
+    {
+      id: 'r2',
+      role: 'tool',
+      content: [{ type: 'tool-result', id: 'rc1', name: 'read', result: { type: 'text', value: 'x'.repeat(1500) } }],
+    },
+    ...fillerTail(),
+  ];
+  const res = pruneContext({ sessionID: sid, messages }, opts, {
+    pressure: { ratio: 0.95, usableTokens: 15000 },
+    allowNewDrops: true,
+  });
+  assert.equal(
+    messages[0].content[0].input.content,
+    bigContent,
+    'mesh-protected write input must stay intact (not overwritten with PRUNED_SUPERSEDED_WRITE)'
+  );
+  assert.ok(res.pruned >= 0);
+});
+
 test('RED 2.1: ContextCache toolChars excludes mesh-protected tool results from absolute budget', () => {
   resetMeshStateForTests();
   const cache = new ContextCache();

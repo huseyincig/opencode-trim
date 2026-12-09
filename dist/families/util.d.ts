@@ -39,9 +39,14 @@ export declare function foldMatching(rows: readonly string[], predicate: (line: 
     dropped: number;
 };
 export declare function headTail(rows: readonly string[], max: number, label: string): string;
-export declare function unique(rows: readonly string[]): string[];
 export declare function collapseBlank(rows: readonly string[], max?: number): string[];
 export declare function compactRows(rows: readonly string[], max: number): string;
-export declare function summarizeCounts(text: string): string;
+/** Trim listing rows (important rows untouched), then cap to `maxLines` (never above `cap`). */
+export declare function compactListing(text: string, ctx: FamilyContext | undefined, cap?: number): string;
+/** Apply the shared line cap to already-folded rows. */
+export declare function compactRowsCapped(rows: readonly string[], maxLines: number, cap?: number): string;
+/** Shared disclosure footer for families that drop >=2 progress rows. */
+export declare function finishProgress(text: string, kept: readonly string[], dropped: number, tool: string, ctx: FamilyContext | undefined): string;
+/** Shared body for noise-dropping CLI families (curl/kubectl/gradle-style rows). */
+export declare function compressLineFamily(text: string, ctx: FamilyContext | undefined, noise: readonly RegExp[], tool: string): string;
 export declare function hasTestSummary(text: unknown): boolean;
-export declare function truncateLine(line: string, max?: number): string;

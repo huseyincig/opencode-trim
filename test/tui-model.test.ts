@@ -218,8 +218,8 @@ test("sections: ordered, only non-empty, label/value/tone/bar exposed", () => {
 })
 
 test("header: title with version, summary only collapsed, marker", () => {
-  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.14.6", summary: "68% | -106k | 12 | mem off", marker: "" })
-  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.14.6", summary: "", marker: "!" })
+  assert.deepEqual(buildHeader(snap(), { expanded: false }), { title: "+ trim v0.14.7", summary: "68% | -106k | 12 | mem off", marker: "" })
+  assert.deepEqual(buildHeader(snap(), { expanded: true, stale: true }), { title: "- trim v0.14.7", summary: "", marker: "!" })
   assert.equal(buildHeader(null).marker, "?")
   for (const h of [buildHeader(snap()), buildHeader(null, { expanded: true })]) assert.ok(isAscii(h.title + h.summary + h.marker))
 })
@@ -540,7 +540,7 @@ test("buildGainReport: produces pure ASCII savings and composition breakdown for
     memory: { enabled: true, active: true, summaries: 3, vaultRefs: 12, dbBytes: 4096 },
   }), T0, { nativeTokens: 106000, nativeLimitTokens: 1000000 })
   assert.ok(rep.split("\n").every((l) => isAscii(l)), rep)
-  assert.match(rep, /Trim v0\.14\.6 \(healthy\)/)
+  assert.match(rep, /Trim v0\.14\.7 \(healthy\)/)
   assert.match(rep, /Context: context 106k\/350k \| 30% \(1M\)/)
   assert.match(rep, /Composition \(est\): sys 10% \| chat 24% \| tools 66%/)
   assert.match(rep, /Savings: -106k chars/)
@@ -711,4 +711,36 @@ test("buildSidebarModel & buildGainReport use calibrated charsPerToken for Saved
   const rep = buildGainReport(s, T0, { nativeTokens: 156_000, nativeLimitTokens: 1_000_000 })
   assert.match(rep, /Savings: -200k chars \(~50k tokens, calibrated 4\.0 chars\/tok\)/)
   assert.match(rep, /Cache: deferred \(96% hit\)/)
+})
+
+test("DEBUG-RED-2: TAME health warning flags survive stats snapshot & normalizeSnapshot into buildGainReport", async () => {
+  const { createTrimStats } = await import("../src/stats.ts")
+  const { parseOptions } = await import("../src/config.ts")
+  const stats = createTrimStats({ options: parseOptions({ memory: { enabled: true } }) })
+  stats.setMemoryState({ active: true })
+  stats.setMemoryProvider(() => ({
+    summaries: 1,
+    tame: {
+      enabled: true,
+      mode: "active",
+      health: "degraded",
+      active: 4,
+      candidates: 1,
+      accepted: 4,
+      rejected: 0,
+      linked: 0,
+      conflicts: 0,
+      sourceUnavailable: 0,
+      queueDropped: 2,
+      gaps: 1,
+      logicalBytes: 1024,
+      gapUnknown: true,
+      budgetBlocked: true,
+      promptHookRegistered: false,
+      streamConnected: false,
+    },
+  }))
+  const raw = stats.snapshot("ses_flags")
+  const rep = buildGainReport(raw, raw.now)
+  assert.match(rep, /\[gap, budget, no-prompt-hook, stream-down\]/, `expected TAME warning flags in /trim report, got:\n${rep}`)
 })

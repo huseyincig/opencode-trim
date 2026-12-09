@@ -1,3 +1,8 @@
+/**
+ * Model-wire-only, non-LLM tool-result pruning with protected-tail and
+ * supersession reclaim. Never reads/writes the host database or replaces
+ * user, system, assistant prose, tools or inputs.
+ */
 import { MAX_PARTS_PER_MESSAGE, MAX_PARTS_TOTAL, READ_DEFAULT_LINES, data, isArr, stableMessageKey } from './prune/data.ts';
 import { PRUNED, PRUNED_DELEGATION_BRIEF, PRUNED_ERROR_INPUT, PRUNED_OLD_INPUT, PRUNED_REASONING, PRUNED_RESOLVED_ERROR, PRUNED_SUPERSEDED_WRITE, buildPreviewNotice, evaluateCacheBreakEven, expiredNotice, liveDiskNotice, recoverableNotice, type CacheBreakEvenInput, type PruneResult, type PruneVaultAdapter, type ReduceDirective } from './prune/notices.ts';
 import { effectiveToolCharBudget, extractActiveTerms, scorePruningCandidate, scorePruningRelevance } from './prune/scoring.ts';
