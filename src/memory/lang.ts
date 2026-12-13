@@ -295,7 +295,10 @@ export const SHORT_APPROVAL_RE = new RegExp(
 
 export const USER_CONSTRAINT_RE = wordRe([
   // tr
-  'bundan\\s+sonra', 'asla', 'yalnizca', 'yapilmayacak', 'yapilamaz', 'yapma', 'yapmayin', 'yasak', 'olmadan\\s+\\S+\\s+yok', 'dokunma', 'değiştirme', 'degistirme',
+  'bundan\\s+sonra', 'asla',
+  'yalnizca\\s+(?:açik\\s+|acik\\s+)?(?:onay(?:la|iyla|imla|imizla)?|izin(?:le|imle|imizle)?)',
+  'yalnizca\\s+[^.!?\r\n]{1,64}\\s+(?:kullan(?:in|malisin|mali)?|yap(?:in|malisin|mali)?|değiştir(?:in|melisin|meli)?|degistir(?:in|melisin|meli)?|dokun(?:un|malisin|mali)?|çaliştir(?:in|malisin|mali)?|calistir(?:in|malisin|mali)?|olmali|gerekir|gerekiyor|zorunlu|izin\\s+ver)',
+  'yapilmayacak', 'yapilamaz', 'yapma', 'yapmayin', 'yasak', 'olmadan\\s+\\S+\\s+yok', 'dokunma', 'değiştirme', 'degistirme',
   // en
   'from\\s+now\\s+on', 'never', 'must\\s+not', 'do\\s+not', 'don[\'’]t', 'only\\s+with', 'without\\s+(?:explicit\\s+)?approval', 'forbidden', 'prohibited', 'must\\s+always', 'always\\s+(?:keep|use|run|preserve|verify|require|enforce|check|ensure)',
   // es

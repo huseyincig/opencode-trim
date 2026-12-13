@@ -676,3 +676,151 @@ test('RED 14 (v2.4.4+ host shell truncation): metadata.truncated or metadata.ful
   assert.equal(seen[0].outputTruncated, true, 'v2.4.4+ fullOutputPath metadata must mark outputTruncated=true');
   assert.equal(extractCandidates(seen[0]).length, 0, 'Host-truncated shell output must never promote to VERIFICATION');
 });
+
+test('RED 15: benign exit=1 no-match search commands do not pollute FAILURE memory while real errors still do', () => {
+  const mkFail = (command: string, exitCode: number, content: string): CaptureEnvelope => ({
+    namespace: NS,
+    projectID: PROJ,
+    sessionID: 'ses_search_fail',
+    eventID: `evt_${Math.random().toString(16).slice(2)}`,
+    callID: 'call_s1',
+    kind: 'tool-evidence',
+    role: 'tool',
+    toolName: 'shell',
+    command,
+    exitCode,
+    executed: true,
+    outputTruncated: false,
+    toolStatus: 'error',
+    observedAt: 1_770_000_100_000,
+    content,
+    evidenceRefs: [{ namespace: NS, sessionID: 'ses_search_fail', callID: 'call_s1' }],
+  });
+
+  // Benign 0-match read-only search commands (exit=1, clean output)
+  assert.equal(extractCandidates(mkFail('grep -n "foo" src/app.ts', 1, '')).length, 0);
+  assert.equal(extractCandidates(mkFail('cd /workspace/app && grep -n "hintEligible" -A20 src/a.ts', 1, 'Command exited with code 1')).length, 0);
+  assert.equal(extractCandidates(mkFail('cd /workspace/app && ls tests/unit | grep -i skill && ls tests/int | grep -E "foo|bar"', 1, '')).length, 0);
+  assert.equal(extractCandidates(mkFail('rg "missingSymbol" src/', 1, '')).length, 0);
+  assert.equal(extractCandidates(mkFail('git grep "nonexistent_fn" src/', 1, '')).length, 0);
+
+  // Real failures MUST still produce FAILURE candidates
+  assert.equal(extractCandidates(mkFail('grep -n "foo" missing.ts', 2, 'grep: missing.ts: No such file or directory')).length, 1);
+  assert.equal(extractCandidates(mkFail('grep -n "foo" missing.ts', 1, 'grep: missing.ts: No such file or directory')).length, 1);
+  assert.equal(extractCandidates(mkFail('npm run check:all 2>&1 | grep -E "pass|fail"', 1, 'npm run failed')).length, 1);
+  assert.equal(extractCandidates(mkFail('cd /workspace/app && node -e "throw new Error(1)"', 1, 'Error: 1')).length, 1);
+});
+
+test('RED 16: long (>8KB) clean untruncated test runner output preserves tail summary for VERIFICATION, while hidden middle failure stays fail-closed', async () => {
+  const seen: CaptureEnvelope[] = [];
+  const cap = createTameCapture({
+    namespace: NS,
+    projectID: PROJ,
+    includeSubagents: false,
+    includeAutomations: false,
+    onEnvelope: (e) => { seen.push(e); },
+  });
+
+  const passingBody = Array.from(
+    { length: 260 },
+    (_, i) =>
+      i === 120
+        ? '✔ suite test case #121 handles timeout and SIGTERM interrupted recovery cleanly (1.4ms)'
+        : `✔ suite test case #${i + 1} completed cleanly with deterministic assertions (1.2ms)`,
+  ).join('\n');
+  const summaryTail = '\nℹ tests 260\nℹ suites 12\nℹ pass 260\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\n';
+  const cleanLongOutput = passingBody + summaryTail;
+  assert.ok(cleanLongOutput.length > 15_000, 'fixture must exceed 8KB capture window');
+
+  await cap.handleEvent({
+    type: 'session.tool.called',
+    id: 'lv1',
+    durable: { seq: 1 },
+    data: { sessionID: 'ses_long_ok', assistantMessageID: 'm1', id: 'call_lv1', name: 'shell', input: { command: 'cd /workspace/app && HI_SKIP_DEV_SYNC=1 npm run check:all' } },
+  });
+  await cap.handleEvent({
+    type: 'session.tool.success',
+    id: 'lv2',
+    durable: { seq: 2 },
+    data: {
+      sessionID: 'ses_long_ok',
+      assistantMessageID: 'm1',
+      id: 'call_lv1',
+      executed: false,
+      metadata: { exit: 0 },
+      content: [{ type: 'text', text: cleanLongOutput }],
+    },
+  });
+
+  // Hidden failure in omitted middle MUST remain fail-closed!
+  const poisonedLongOutput =
+    Array.from({ length: 100 }, (_, i) => `✔ pre test case #${i + 1} completed cleanly with deterministic assertions`).join('\n') +
+    '\nnot ok 101 - hidden failure in middle\nAssertionError [ERR_ASSERTION]: expected 1 to equal 2\n' +
+    Array.from({ length: 160 }, (_, i) => `✔ post test case #${i + 1} completed cleanly with deterministic assertions`).join('\n') +
+    summaryTail;
+
+  await cap.handleEvent({
+    type: 'session.tool.called',
+    id: 'lv3',
+    durable: { seq: 3 },
+    data: { sessionID: 'ses_long_bad', assistantMessageID: 'm2', id: 'call_lv2', name: 'shell', input: { command: 'npm run check:all' } },
+  });
+  await cap.handleEvent({
+    type: 'session.tool.success',
+    id: 'lv4',
+    durable: { seq: 4 },
+    data: {
+      sessionID: 'ses_long_bad',
+      assistantMessageID: 'm2',
+      id: 'call_lv2',
+      executed: false,
+      metadata: { exit: 0 },
+      content: [{ type: 'text', text: poisonedLongOutput }],
+    },
+  });
+  await cap.flush();
+
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].outputTruncated, false, 'untruncated clean >8KB test output must not be falsely flagged outputTruncated');
+  const okCands = extractCandidates(seen[0]);
+  assert.equal(okCands.length, 1, 'clean >8KB verification run must produce VERIFICATION');
+  assert.equal(okCands[0].kind, 'VERIFICATION');
+
+  assert.equal(seen[1].outputTruncated, true, 'omitted middle containing failure/AssertionError must fail-closed as outputTruncated=true');
+  assert.equal(extractCandidates(seen[1]).length, 0, 'poisoned middle output must never promote to VERIFICATION');
+});
+
+test('RED 17: descriptive Turkish sentences with "yalnızca" are not misclassified as CONSTRAINT while real Turkish directives still are', () => {
+  const mkUser = (content: string): CaptureEnvelope => ({
+    namespace: NS,
+    projectID: PROJ,
+    sessionID: 'ses_tr_constraint',
+    eventID: `evt_${Math.random().toString(16).slice(2)}`,
+    messageID: 'm_tr_1',
+    kind: 'user-delivered',
+    role: 'user',
+    observedAt: 1_770_000_200_000,
+    content,
+    isSynthetic: false,
+    evidenceRefs: [{ namespace: NS, sessionID: 'ses_tr_constraint', messageID: 'm_tr_1' }],
+  });
+
+  // Descriptive bug/code explanations using "yalnızca" must NOT become CONSTRAINT
+  const bugDesc = extractCandidates(
+    mkUser("`reapChildlessTasks`, yalnızca `(task.dependsOn?.length ?? 0) > 0` olan `pending` `background` görevleri orphan reaper'dan muaf tutuyor (satır 187-210)."),
+  );
+  assert.equal(bugDesc.some((c) => c.kind === 'CONSTRAINT'), false, 'descriptive Turkish bug explanation must not become CONSTRAINT');
+
+  const codeDesc = extractCandidates(mkUser('Bu fonksiyon yalnızca JSON çıktısı döndürüyor.'));
+  assert.equal(codeDesc.some((c) => c.kind === 'CONSTRAINT'), false);
+
+  // Genuine Turkish directives using "yalnızca" MUST still become CONSTRAINT
+  const dir1 = extractCandidates(mkUser('Yalnızca açık onayımla commit ve push at.'));
+  assert.equal(dir1.some((c) => c.kind === 'CONSTRAINT'), true, 'directive with yalnızca + onay must become CONSTRAINT');
+
+  const dir2 = extractCandidates(mkUser('Yalnızca Node 26 yerleşik SQLite modülünü kullan.'));
+  assert.equal(dir2.some((c) => c.kind === 'CONSTRAINT'), true, 'directive with yalnızca + kullan must become CONSTRAINT');
+
+  const dir3 = extractCandidates(mkUser('Yalnızca kapsam içi src dosyalarını değiştir.'));
+  assert.equal(dir3.some((c) => c.kind === 'CONSTRAINT'), true, 'directive with yalnızca + değiştir must become CONSTRAINT');
+});

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.8 — 2026-12-13
+
+- **Long untruncated verification capture (`src/memory/capture.ts`):** `extractToolText` now keeps a head+tail window (`2 KB` + `6 KB`) for tool outputs over `8 KB` and scans the omitted middle (up to `256 KB`) for hidden failures/bailouts so clean long test runs preserve their tail summaries and promote to `VERIFICATION` while poisoned, oversized, or host-truncated outputs stay fail-closed (`outputTruncated: true`).
+- **Benign no-match search exit filtering (`src/memory/extract.ts`):** Pure read-only search commands (`grep`, `rg`, `git grep`, and read-only `ls | grep` pipelines without verification runners or stderr errors) returning `exit=1` no longer create TAME `FAILURE` records; `exit=2`, missing-file errors, `sed -i`, command substitution, and failing verification pipelines still record `FAILURE`.
+- **Bounded `tame_receipts` retention (`src/memory/store.ts`):** Tightened receipt limits (`MAX_RECEIPTS_PER_NS: 10_000`, `RECEIPT_RETENTION_DAYS: 30`, `NO_CANDIDATE` retention `7` days) and added bounded cross-namespace expiry sweeps so stale receipts from closed/deleted worktrees are pruned automatically.
+- **Turkish constraint precision (`src/memory/lang.ts`):** Replaced bare `yalnizca` in `USER_CONSTRAINT_RE` with directive-qualified forms matching the other 7 languages so descriptive Turkish bug explanations are not misclassified as `CONSTRAINT`.
+- **Tests:** `827 / 827` passing across `65` suites (`npm run check`, `npm run bench`, `npm run pack:dry`).
+
 ## 0.14.7 — 2026-12-09
 
 - **Mesh protection fixes (`src/tool-processor.ts`, `src/prune/collectors.ts`):** Mesh-protected `read` outputs now skip read-envelope compaction, and mesh-protected `write`/`edit` tool inputs are skipped by superseded write-input pruning.

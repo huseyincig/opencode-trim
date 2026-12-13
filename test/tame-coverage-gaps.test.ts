@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +20,7 @@ import {
 } from '../src/memory/types.ts';
 import { createTameCapture } from '../src/memory/capture.ts';
 import { createTameRuntime } from '../src/memory/runtime.ts';
+import { openTameStore } from '../src/memory/store.ts';
 import { openMemoryStore } from '../src/memory-store.ts';
 
 // ---------------------------------------------------------------------------
@@ -950,5 +952,52 @@ test('runtime: retry queue evicts on item/byte ceilings and rejects oversized si
     assert.equal(snap.lastErrorCode, 'RETRY_DROPPED');
   } finally {
     await oversized.cleanup();
+  }
+});
+
+test('store maintenance: prunes stale NO_CANDIDATE (>7d) and expired receipts (>30d) across abandoned namespaces, and enforces 10k per-namespace cap', () => {
+  const memDb = new DatabaseSync(':memory:');
+  const activeNs = 'proj:/workspace/active-receipts';
+  try {
+    const store = openTameStore(memDb, TAME_DEFAULTS, activeNs);
+    const DAY = 86_400_000;
+    const now = 1_797_000_000_000;
+    const insertReceipt = memDb.prepare(
+      'INSERT INTO tame_receipts(namespace, source_identity, policy_epoch, action, record_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    // Stale NO_CANDIDATE (>7d) in abandoned worktree namespace
+    for (let i = 0; i < 20; i++) {
+      insertReceipt.run('proj:/tmp/abandoned-wt', `nc_${i}`, 'v1', 'NO_CANDIDATE', null, now - 10 * DAY);
+    }
+    // Fresh NO_CANDIDATE (<7d) in abandoned namespace must survive
+    insertReceipt.run('proj:/tmp/abandoned-wt', 'nc_fresh', 'v1', 'NO_CANDIDATE', null, now - 2 * DAY);
+    // Committed receipt (>30d) in abandoned namespace must be pruned; (<30d) must survive
+    insertReceipt.run('proj:/tmp/abandoned-wt', 'acc_old', 'v1', 'ACCEPT_ACTIVE', 'mem_old', now - 35 * DAY);
+    insertReceipt.run('proj:/tmp/abandoned-wt', 'acc_recent', 'v1', 'ACCEPT_ACTIVE', 'mem_recent', now - 15 * DAY);
+
+    // Per-namespace excess (>10_000) in active namespace
+    memDb.exec('BEGIN');
+    for (let i = 0; i < 10_150; i++) {
+      insertReceipt.run(activeNs, `bulk_${i}`, 'v1', 'NO_CANDIDATE', null, now - 1000 + i);
+    }
+    memDb.exec('COMMIT');
+
+    store.runMaintenance(activeNs, now);
+
+    const abandoned = memDb
+      .prepare("SELECT source_identity FROM tame_receipts WHERE namespace = 'proj:/tmp/abandoned-wt' ORDER BY source_identity")
+      .all() as Array<{ source_identity: string }>;
+    assert.deepEqual(
+      abandoned.map((r) => r.source_identity),
+      ['acc_recent', 'nc_fresh'],
+      'stale NO_CANDIDATE (>7d) and >30d receipts in abandoned namespaces must be pruned',
+    );
+
+    const activeCount = Number(
+      (memDb.prepare('SELECT COUNT(*) AS c FROM tame_receipts WHERE namespace = ?').get(activeNs) as any)?.c ?? 0,
+    );
+    assert.equal(activeCount, 10_000, 'per-namespace receipts must be capped at 10_000');
+  } finally {
+    memDb.close();
   }
 });

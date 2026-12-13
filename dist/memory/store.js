@@ -6,11 +6,12 @@ import { estimateRecordLogicalBytes, isRecordExpired, selectEvictionVictims } fr
 import { DAY_MS, compileSafeFtsQuery, defaultValidUntil, initTameSchema, makeRecordId, rowToRecord, } from "./schema.js";
 import { createTameQueries } from "./store-queries.js";
 export { compileSafeFtsQuery };
-const RECEIPT_RETENTION_DAYS = 90;
+const RECEIPT_RETENTION_DAYS = 30;
+const NO_CANDIDATE_RECEIPT_RETENTION_DAYS = 7;
 const MAINTENANCE_INTERVAL_INGESTS = 50;
 const MAX_EVIDENCE_PER_MEMORY = 12;
 const MAX_RELATIONS_PER_MEMORY = 16;
-const MAX_RECEIPTS_PER_NS = 50_000;
+const MAX_RECEIPTS_PER_NS = 10_000;
 const MAINTENANCE_SLICE = 64;
 export function openTameStore(db, options, trustedNamespace) {
     initTameSchema(db);
@@ -21,7 +22,18 @@ export function openTameStore(db, options, trustedNamespace) {
     const checkTombstoneStmt = db.prepare(`SELECT 1 AS hit FROM tame_tombstone WHERE namespace = ? AND source_identity = ?`);
     const insertReceiptStmt = db.prepare(`INSERT OR IGNORE INTO tame_receipts(namespace, source_identity, policy_epoch, action, record_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`);
     const deleteReceiptStmt = db.prepare(`DELETE FROM tame_receipts WHERE namespace = ? AND source_identity = ?`);
-    const pruneOldReceiptsStmt = db.prepare(`DELETE FROM tame_receipts WHERE namespace = ? AND created_at < ?`);
+    const pruneOldReceiptsStmt = db.prepare(`
+    DELETE FROM tame_receipts
+    WHERE rowid IN (
+      SELECT rowid FROM tame_receipts WHERE created_at < ? LIMIT ?
+    )
+  `);
+    const pruneOldNoCandidateReceiptsStmt = db.prepare(`
+    DELETE FROM tame_receipts
+    WHERE rowid IN (
+      SELECT rowid FROM tame_receipts WHERE action = 'NO_CANDIDATE' AND created_at < ? LIMIT ?
+    )
+  `);
     const upsertCursorStmt = db.prepare(`
     INSERT INTO tame_cursor(namespace, session_id, stream_kind, last_sequence, last_event_id, updated_at)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -207,10 +219,11 @@ export function openTameStore(db, options, trustedNamespace) {
     };
     const runMaintenanceInternal = (namespace, now) => {
         const candRes = expireOldCandidatesStmt.run(namespace, now);
-        pruneOldReceiptsStmt.run(namespace, now - RECEIPT_RETENTION_DAYS * DAY_MS);
+        pruneOldNoCandidateReceiptsStmt.run(now - NO_CANDIDATE_RECEIPT_RETENTION_DAYS * DAY_MS, MAINTENANCE_SLICE * 8);
+        pruneOldReceiptsStmt.run(now - RECEIPT_RETENTION_DAYS * DAY_MS, MAINTENANCE_SLICE * 8);
         const receiptCount = Number(countReceiptsStmt.get(namespace)?.c ?? 0);
         if (receiptCount > MAX_RECEIPTS_PER_NS) {
-            pruneExcessReceiptsStmt.run(namespace, Math.min(MAINTENANCE_SLICE * 4, receiptCount - MAX_RECEIPTS_PER_NS));
+            pruneExcessReceiptsStmt.run(namespace, Math.min(MAINTENANCE_SLICE * 8, receiptCount - MAX_RECEIPTS_PER_NS));
         }
         let expiredRecords = 0;
         // Bounded slice 1: expire rows whose explicit valid_until has elapsed.

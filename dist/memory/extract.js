@@ -25,6 +25,93 @@ const SAFE_TRAILING_PIPE_FILTER_RE = /^(?:tail(?:\s+(?:-n\s*\d+|-\d+))?|grep(?:\
 const INVERTED_FILTER_FLAG_RE = /(?:^|\s)(?:-[A-Za-z]*v[A-Za-z]*|--invert-match)(?=\s|$)/;
 const RECOGNIZED_VERIFICATION_RUNNER_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(?:(?:npx|pnpx|bunx|uv\s+run|poetry\s+run)\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|typecheck|build|lint)\b|node\s+--test\b|(?:vitest|jest|pytest|mocha|ava|tap|tsc|eslint|biome|ruff|mypy|oxlint)\b|cargo\s+(?:test|check)\b|go\s+test\b|dotnet\s+test\b|mvn\s+test\b|gradle\s+test\b)/i;
 const FAKE_RUNNER_OUTPUT_RE = /\b(?:Bail out!|bailing out|AssertionError|UNHANDLED|FATAL ERROR|aborted|timed out|timeout|SIGKILL|SIGTERM|interrupted)\b/i;
+const SEARCH_NO_MATCH_ERROR_RE = /\b(?:No such file or directory|Permission denied|Is a directory|Not a directory|invalid option|unrecognized option|unknown option|command not found|syntax error|cannot open|regex parse error|AssertionError|FATAL ERROR|UNHANDLED|Bail out!)\b|(?:^|\n)\s*(?:error|fail|failed):/im;
+const PURE_SEARCH_BINARIES = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack']);
+const READONLY_SEARCH_PIPELINE_BINARIES = new Set([
+    ...PURE_SEARCH_BINARIES,
+    'cd', 'ls', 'find', 'cat', 'head', 'tail', 'wc', 'sort', 'uniq', 'echo', 'pwd', 'cut', 'tr', 'sed', 'awk',
+]);
+const READONLY_GIT_SEARCH_SUBCMDS = new Set(['grep', 'log', 'status', 'diff', 'show', 'ls-files']);
+function splitTopLevelShellSegments(cmd) {
+    const segs = [];
+    let cur = '';
+    let quote = null;
+    for (let i = 0; i < cmd.length; i++) {
+        const ch = cmd[i];
+        if (quote) {
+            cur += ch;
+            if (ch === '\\' && quote === '"' && i + 1 < cmd.length) {
+                cur += cmd[++i];
+            }
+            else if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === "'" || ch === '"') {
+            quote = ch;
+            cur += ch;
+            continue;
+        }
+        if (ch === '\\' && i + 1 < cmd.length) {
+            cur += ch + cmd[++i];
+            continue;
+        }
+        if ((ch === '&' && cmd[i + 1] === '&') || (ch === '|' && cmd[i + 1] === '|')) {
+            if (cur.trim())
+                segs.push(cur.trim());
+            cur = '';
+            i += 1;
+            continue;
+        }
+        if (ch === '|' || ch === ';') {
+            if (cur.trim())
+                segs.push(cur.trim());
+            cur = '';
+            continue;
+        }
+        cur += ch;
+    }
+    if (cur.trim())
+        segs.push(cur.trim());
+    return segs;
+}
+function isBenignSearchNoMatchExit(cmd, exitCode, rawOutput) {
+    if (exitCode !== 1 || !cmd.trim())
+        return false;
+    if (SEARCH_NO_MATCH_ERROR_RE.test(rawOutput))
+        return false;
+    if (/\$\(|`/.test(cmd))
+        return false;
+    const segs = splitTopLevelShellSegments(cmd);
+    if (segs.length === 0)
+        return false;
+    let hasSearchTool = false;
+    for (const seg of segs) {
+        const stripped = seg.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+/, '').trim();
+        if (!stripped)
+            continue;
+        if (RECOGNIZED_VERIFICATION_RUNNER_RE.test(stripped))
+            return false;
+        const tokens = stripped.split(/\s+/);
+        const bin = (tokens[0] ?? '').replace(/^.*\//, '').toLowerCase();
+        if (bin === 'sed' && /(?:^|\s)-i(?:\S*|\s)/.test(stripped))
+            return false;
+        if (bin === 'git') {
+            const sub = (tokens[1] ?? '').toLowerCase();
+            if (!READONLY_GIT_SEARCH_SUBCMDS.has(sub))
+                return false;
+            if (sub === 'grep')
+                hasSearchTool = true;
+            continue;
+        }
+        if (!READONLY_SEARCH_PIPELINE_BINARIES.has(bin))
+            return false;
+        if (PURE_SEARCH_BINARIES.has(bin))
+            hasSearchTool = true;
+    }
+    return hasSearchTool;
+}
 const FULL_ZERO_FAIL_SUMMARY_RE = /(?:^=+\s+\d+\s+passed(?:,\s+\d+\s+(?:skipped|xfailed|warnings?|deselected))*\s+in\s+\d+(?:\.\d+)?s\s*=+$|^test result:\s*ok\.\s+\d+\s+passed;\s+0\s+failed\b|^Tests\s+\d+\s+passed\s+\(\d+\)$)/i;
 function parseVerificationRunner(cmd) {
     const cleaned = cmd
@@ -450,12 +537,15 @@ function buildToolVerificationCandidate(envelope, targetBytes, scan, runner, cmd
         parserReasons: ['TOOL_VERIFICATION_SUMMARY'],
     };
 }
-function buildToolOutputCandidates(envelope, targetBytes, scan) {
+function buildToolOutputCandidates(envelope, targetBytes, scan, rawOutput) {
     const isFailed = typeof envelope.exitCode === 'number' && Number.isFinite(envelope.exitCode) && envelope.exitCode !== 0;
     const runner = parseVerificationRunner(scan.cmd);
     const cmdKey = verificationCommandKey(runner.baseCmd || scan.cmd);
-    if (isFailed)
+    if (isFailed) {
+        if (isBenignSearchNoMatchExit(scan.cmd, envelope.exitCode, rawOutput))
+            return [];
         return buildToolFailureCandidate(envelope, targetBytes, scan, cmdKey);
+    }
     const verified = buildToolVerificationCandidate(envelope, targetBytes, scan, runner, cmdKey);
     return verified ? [verified] : [];
 }
@@ -517,7 +607,7 @@ function extractToolEvidence(envelope, targetBytes) {
         scope, scopeID, srcId, cmd, testsCount, passCount, failCount, skippedCount,
         todoCount, cancelledCount, firstErrorLine, hasBailoutOrError, hasFullZeroFailSummary,
     };
-    return buildToolOutputCandidates(envelope, targetBytes, scan);
+    return buildToolOutputCandidates(envelope, targetBytes, scan, raw);
 }
 export function extractCandidates(envelope, opts) {
     const targetBytes = Math.max(256, Math.min(4096, opts?.recordTargetBytes ?? DEFAULT_RECORD_TARGET_BYTES));

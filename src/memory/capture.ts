@@ -153,30 +153,72 @@ function extractPromptText(prompt: unknown): { text: string; allSynthetic: boole
   return { text: parts.join('\n'), allSynthetic: sawAnyText && !sawNonSynthetic, truncated };
 }
 
+const MAX_CAPTURED_TOOL_CHARS = 8192;
+const TOOL_HEAD_CHARS = 2048;
+const TOOL_OMIT_MARKER = '\n...[omitted]...\n';
+const TOOL_TAIL_CHARS = MAX_CAPTURED_TOOL_CHARS - TOOL_HEAD_CHARS - TOOL_OMIT_MARKER.length;
+const MAX_FULL_VERIFY_SCAN_CHARS = 262_144;
+const MIDDLE_PASSING_LINE_RE = /^\s*(?:✔|✓|ok\s+\d+\s+-|PASS\s)/;
+const MIDDLE_HARD_ABORT_RE = /\b(?:Bail out!|bailing out|FATAL ERROR|UNHANDLED)\b/i;
+const MIDDLE_HIDDEN_FAILURE_RE =
+  /\b(?:Bail out!|bailing out|AssertionError|UNHANDLED|FATAL ERROR|aborted|timed out|timeout|SIGKILL|SIGTERM|interrupted)\b|^\s*(?:not ok\s+\d+|✖|FAIL\s|FAILED\b|(?:ℹ\s*)?(?:fail|failed)\s+[1-9]\d*\b|[1-9]\d*\s+fail(?:ed|ing)?\b)/i;
+
+function hasHiddenMiddleFailure(middle: string): boolean {
+  if (!middle) return false;
+  for (const line of middle.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (MIDDLE_HARD_ABORT_RE.test(line)) return true;
+    if (MIDDLE_PASSING_LINE_RE.test(line)) continue;
+    if (MIDDLE_HIDDEN_FAILURE_RE.test(line)) return true;
+  }
+  return false;
+}
+
+function compactToolPayload(raw: string, overflowedCap: boolean): { text: string; truncated: boolean } {
+  if (!overflowedCap && raw.length <= MAX_CAPTURED_TOOL_CHARS) {
+    return { text: raw, truncated: false };
+  }
+  const head = raw.slice(0, TOOL_HEAD_CHARS);
+  const tail = raw.slice(Math.max(TOOL_HEAD_CHARS, raw.length - TOOL_TAIL_CHARS));
+  const middle = raw.slice(TOOL_HEAD_CHARS, Math.max(TOOL_HEAD_CHARS, raw.length - TOOL_TAIL_CHARS));
+  const hiddenFailure = overflowedCap || hasHiddenMiddleFailure(middle);
+  return { text: `${head}${TOOL_OMIT_MARKER}${tail}`, truncated: hiddenFailure };
+}
+
 function extractToolText(content: unknown, error: unknown): { text: string; truncated: boolean } {
-  const parts: string[] = [];
+  const prefixParts: string[] = [];
   let truncated = false;
   if (obj(error) && typeof error.message === 'string') {
     if (error.message.length > 512) truncated = true;
-    parts.push(`error: ${error.message.slice(0, 512)}`);
+    prefixParts.push(`error: ${error.message.slice(0, 512)}`);
   }
+  let raw = '';
+  let overflowedCap = false;
   if (typeof content === 'string') {
-    if (content.length > 8192) truncated = true;
-    parts.push(content.slice(0, 8192));
+    overflowedCap = content.length > MAX_FULL_VERIFY_SCAN_CHARS;
+    raw = overflowedCap ? content.slice(0, MAX_FULL_VERIFY_SCAN_CHARS) : content;
   } else if (Array.isArray(content)) {
+    const chunks: string[] = [];
     let chars = 0;
-    if (content.length > 16) truncated = true;
-    for (const p of content.slice(0, 16)) {
-      if (chars >= 8192) { truncated = true; break; }
+    if (content.length > 64) overflowedCap = true;
+    for (const p of content.slice(0, 64)) {
+      if (chars >= MAX_FULL_VERIFY_SCAN_CHARS) { overflowedCap = true; break; }
       if (obj(p) && p.type === 'text' && typeof p.text === 'string') {
-        if (p.text.length > 8192 - chars) truncated = true;
-        const s = p.text.slice(0, 8192 - chars);
-        parts.push(s);
+        const avail = MAX_FULL_VERIFY_SCAN_CHARS - chars;
+        if (p.text.length > avail) overflowedCap = true;
+        const s = p.text.slice(0, avail);
+        chunks.push(s);
         chars += s.length;
       }
     }
+    raw = chunks.join('\n');
   }
-  return { text: parts.join('\n').trim(), truncated };
+  if (raw) {
+    const compacted = compactToolPayload(raw, overflowedCap);
+    prefixParts.push(compacted.text);
+    if (compacted.truncated) truncated = true;
+  }
+  return { text: prefixParts.join('\n').trim(), truncated };
 }
 
 export function createTameCapture(opts: TameCaptureOptions) {
