@@ -395,7 +395,7 @@ export async function setupTrim(ctx) {
         if (autoCompactState.size >= 128)
             autoCompactState.delete(autoCompactState.keys().next().value);
         autoCompactState.set(sid, { inFlight: true, triggeredAt: now, turnsSince: 0, lastMsgCount: msgCount });
-        Promise.resolve().then(() => ctx.session.compact({ sessionID: sid, delivery: 'queue' })).catch(() => {
+        Promise.resolve().then(() => ctx.session.compact({ sessionID: sid, delivery: 'steer' })).catch(() => {
             const cur = autoCompactState.get(sid);
             if (cur)
                 cur.inFlight = false;

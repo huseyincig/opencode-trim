@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.9 — 2026-12-13
+
+- **Step-boundary `autoCompact` delivery (`src/plugin.ts`):** Switched `ctx.session.compact` from `delivery: "queue"` to `delivery: "steer"` so mid-turn compaction executes at the next step boundary instead of waiting for the entire autonomous tool loop to go idle (preventing context overshoot past `maxTokens` while continuing the active turn seamlessly).
+- **Tests:** `827 / 827` passing across `65` suites (`npm run check`, `npm run bench`, `npm run pack:dry`).
+
 ## 0.14.8 — 2026-12-13
 
 - **Long untruncated verification capture (`src/memory/capture.ts`):** `extractToolText` now keeps a head+tail window (`2 KB` + `6 KB`) for tool outputs over `8 KB` and scans the omitted middle (up to `256 KB`) for hidden failures/bailouts so clean long test runs preserve their tail summaries and promote to `VERIFICATION` while poisoned, oversized, or host-truncated outputs stay fail-closed (`outputTruncated: true`).

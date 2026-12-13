@@ -1557,7 +1557,7 @@ test('Step 15e: setupTrim 2-stage autoCompact skips compaction when pruning brin
   assert.equal(compactCalls.length, 0, 'must NOT trigger compact when pruning already brought context below 350k');
 
   // Case 2: Session where unprunable plain conversation text alone exceeds 350k (e.g. 420k tokens).
-  // Pruning runs first, sees post-prune context is STILL >= 350k -> Stage 2 triggers ctx.session.compact({ sessionID, delivery: "queue" })!
+  // Pruning runs first, sees post-prune context is STILL >= 350k -> Stage 2 triggers ctx.session.compact({ sessionID, delivery: "steer" })!
   const unprunable420k: any[] = [];
   for (let i = 0; i < 16; i++) {
     unprunable420k.push({
@@ -1570,7 +1570,7 @@ test('Step 15e: setupTrim 2-stage autoCompact skips compaction when pruning brin
   await contextCb({ sessionID: 'ses-needs-compact', model: { providerID: 'p', id: 'm' }, tools: {}, system: [], messages: unprunable420k });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(compactCalls.length, 1, 'must trigger ctx.session.compact when post-prune context still >= 350k');
-  assert.deepEqual(compactCalls[0], { sessionID: 'ses-needs-compact', delivery: 'queue' });
+  assert.deepEqual(compactCalls[0], { sessionID: 'ses-needs-compact', delivery: 'steer' });
 
   // Case 3: Immediate next turn on the same session while compaction is in-flight / within cooldown -> MUST NOT spam compact()!
   await contextCb({ sessionID: 'ses-needs-compact', model: { providerID: 'p', id: 'm' }, tools: {}, system: [], messages: unprunable420k });
