@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15.5 — 2026-12-30
+
+- **Live `Memory / Vault` and `TAME` toggles (`src/plugin.ts`, `src/stats.ts`):**
+  - `configure` now applies `memoryEnabled` / `tameMode` changes without restarting OpenCode or toggling the plugin. It opens or closes SQLite and calls `ctx.tool.reload()` to add or remove the memory tools (`trim_expand`, `trim_history_search`, `trim_memory_search`); the top `Vault`/`TAME` badges update immediately.
+  - Memory startup and teardown are serialized across rapid toggles, plugin disposal, and sibling in-process instances. A failed SQLite setup is attempted once per explicit memory change and is not retried by unrelated setting changes.
+  - `reloadRequired` is now always `false`; the field remains on `configure` and `snapshot.engine` for wire compatibility.
+- **6-switch Desktop `Settings` grid (`gui-experimental/views.js`, `gui-experimental/init.js`, `gui-experimental/locales/{en,tr}.json`):**
+  - `Shell`, `Filter`, `Pruning`, `Auto-compact`, `Memory / Vault`, and `TAME` now share one 2-column grid.
+  - Replaced the `Off` / `Observe` / `Active` TAME control and the reload warning with an on (`active`) / off (`off`) switch. `observe` remains supported in `opencode.json` and the `configure` RPC.
+- **Verification (Node `26.15.1`):** `999 / 999` tests passing across `68` test files, including `94` Desktop GUI tests in `test/gui-experimental.test.ts` (`npm run check`, including `gui-experimental/tsconfig.json`; `212` files syntax-checked, `17` mesh SHA-256 files at `rev 1.0.0`, `0` circular imports across `96` `src/` TypeScript files), `npm run bench` (`allChanged: true`, `worstMedianMs: 0.183 ms`), `npm run pack:dry` (`335` files, `bundled: []`), plus a live isolated Ubuntu `26.04` OpenCode `v2.7.0` service check (Node `26.13.1`) of live memory/TAME activation and shutdown with zero restarts.
+
 ## 0.15.4 — 2026-12-30
 
 - **Desktop collapsible sections (`gui-experimental/views.js`):** `Details` and `Settings` now pass their content to `ui.collapsible` even when collapsed, with `arrow: "end"` and leading icons (`bullet-list`, `settings-gear`), so Rune Desktop renders the disclosure chevron in both states. `Settings` shows its `Reload plugin` / `Custom` header badge while collapsed.

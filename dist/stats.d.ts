@@ -1,4 +1,4 @@
-export declare function createTrimStats({ options, hasOverrides, now, emit, setTimeout: setT, clearTimeout: clearT, maxSessions, emitIntervalMs, reloadRequired, bootMemoryEnabled, }?: {
+export declare function createTrimStats({ options, hasOverrides, now, emit, setTimeout: setT, clearTimeout: clearT, maxSessions, emitIntervalMs, }?: {
     options?: any;
     hasOverrides?: boolean;
     now?: () => number;
@@ -7,6 +7,4 @@ export declare function createTrimStats({ options, hasOverrides, now, emit, setT
     clearTimeout?: any;
     maxSessions?: number;
     emitIntervalMs?: number;
-    reloadRequired?: boolean;
-    bootMemoryEnabled?: boolean;
 }): Record<string, any>;

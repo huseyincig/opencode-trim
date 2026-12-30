@@ -73,14 +73,17 @@ test('setOptions is reflected in the engine snapshot', () => {
   stats.dispose();
 });
 
-test('memory badges follow the booted state while engine reports the pending settings', () => {
+test('memory badges follow the live settings and never ask for a reload', () => {
   const stats = createTrimStats({ options: parseOptions(), emit: () => {} });
   const before = stats.snapshot('s');
   assert.deepEqual([before.engine.memoryEnabled, before.engine.tameMode, before.engine.reloadRequired], [false, 'off', false]);
-  stats.setOptions(parseOptions({ memory: { enabled: true, tame: { enabled: true, mode: 'active' } } }), true, true);
+  stats.setMemoryState({ active: false, error: 'setup-failed' });
+  stats.setOptions(parseOptions({ memory: { enabled: true, tame: { enabled: true, mode: 'active' } } }), true);
   const after = stats.snapshot('s');
-  assert.deepEqual([after.engine.memoryEnabled, after.engine.tameMode, after.engine.reloadRequired], [true, 'active', true]);
-  assert.equal(after.memory.enabled, false);
+  assert.deepEqual([after.engine.memoryEnabled, after.engine.tameMode, after.engine.reloadRequired], [true, 'active', false]);
+  assert.deepEqual([after.memory.enabled, after.memory.error], [true, 'setup-failed']);
+  stats.setMemoryState({ active: true });
+  assert.equal(stats.snapshot('s').memory.error, null);
   stats.dispose();
 });
 

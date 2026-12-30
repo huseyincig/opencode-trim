@@ -38,7 +38,7 @@ function newState(at) {
         memory: { searches: 0, searchResults: 0, recalls: 0, recallHits: 0, recallMisses: 0, recallChars: 0 },
     };
 }
-export function createTrimStats({ options = {}, hasOverrides = false, now = Date.now, emit, setTimeout: setT = globalThis.setTimeout, clearTimeout: clearT = globalThis.clearTimeout, maxSessions = 256, emitIntervalMs = 250, reloadRequired = false, bootMemoryEnabled = !!options.memory?.enabled, } = {}) {
+export function createTrimStats({ options = {}, hasOverrides = false, now = Date.now, emit, setTimeout: setT = globalThis.setTimeout, clearTimeout: clearT = globalThis.clearTimeout, maxSessions = 256, emitIntervalMs = 250, } = {}) {
     const cap = Number.isSafeInteger(maxSessions) ? Math.min(4096, Math.max(1, maxSessions)) : 256;
     const interval = Number.isFinite(emitIntervalMs) ? Math.max(0, emitIntervalMs) : 250;
     const sessions = new Map(); // LRU: insertion order = recency
@@ -47,9 +47,6 @@ export function createTrimStats({ options = {}, hasOverrides = false, now = Date
     let disposed = false;
     let currentOpts = options;
     let currentHasOverrides = hasOverrides === true;
-    let currentReloadRequired = reloadRequired === true;
-    // Memory is only installed at startup, so its badges never follow later option changes.
-    let runningMemoryEnabled = bootMemoryEnabled === true;
     let memoryProvider = null;
     let shellObserverProvider = null;
     let persistence = null;
@@ -267,8 +264,8 @@ export function createTrimStats({ options = {}, hasOverrides = false, now = Date
         if (m.tame && typeof m.tame === 'object' && m.tame.enabled === true)
             memory.tame = tameSnapshot(m.tame);
     }
-    function memorySnapshot(id, s) {
-        const memory = { enabled: runningMemoryEnabled, active: !!memoryState.active, error: memoryState.error, summaries: null, searches: null, searchResults: null, lastSummaryAt: null, dbBytes: null };
+    function memorySnapshot(o, id, s) {
+        const memory = { enabled: !!o.memory?.enabled, active: !!memoryState.active, error: memoryState.error, summaries: null, searches: null, searchResults: null, lastSummaryAt: null, dbBytes: null };
         if (!memory.enabled || !memory.active)
             return memory;
         memory.searches = s ? s.memory.searches : 0;
@@ -315,7 +312,7 @@ export function createTrimStats({ options = {}, hasOverrides = false, now = Date
             hasOverrides: currentHasOverrides,
             memoryEnabled: !!o.memory?.enabled,
             tameMode: effectiveTameMode(o),
-            reloadRequired: currentReloadRequired,
+            reloadRequired: false, // every setting applies live; kept for wire compatibility
             thresholds: { start: numOf(o.pressureStartRatio), force: numOf(o.pressureForceRatio), critical: numOf(o.pressureCriticalRatio) },
         };
     }
@@ -328,7 +325,7 @@ export function createTrimStats({ options = {}, hasOverrides = false, now = Date
         const p = s?.pruning;
         const k = s?.compaction;
         const cachePolicy = cachePolicyOf(o, s, p);
-        const memory = memorySnapshot(id, s);
+        const memory = memorySnapshot(o, id, s);
         return {
             version: SNAPSHOT_VERSION,
             now: at,
@@ -576,14 +573,11 @@ export function createTrimStats({ options = {}, hasOverrides = false, now = Date
                 s.memory.recallChars += intOf(chars) ?? 0;
             });
         },
-        setOptions(nextOptions, nextHasOverrides = false, nextReloadRequired = false, nextBootMemoryEnabled) {
+        setOptions(nextOptions, nextHasOverrides = false) {
             if (disposed || !nextOptions || typeof nextOptions !== 'object')
                 return;
             currentOpts = nextOptions;
             currentHasOverrides = nextHasOverrides === true;
-            currentReloadRequired = nextReloadRequired === true;
-            if (typeof nextBootMemoryEnabled === 'boolean')
-                runningMemoryEnabled = nextBootMemoryEnabled;
             for (const [id, s] of sessions)
                 changed(id, s);
         },

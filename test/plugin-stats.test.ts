@@ -511,53 +511,196 @@ test('configure switches between fixed cap, percentage cap and uncapped; persist
   assert.deepEqual(await caps(again), [250000, 0.8, false]);
 });
 
-test('configure memory and TAME report reloadRequired while live badges stay on the booted state', async (t) => {
-  const memory = { enabled: false, dbPath: ':memory:' };
-  const { h, stop, configure } = await live(t, { memory });
-  const sibling = harness({ ...BASE, tui: { enabled: true }, memory });
-  const stopSibling = await setupTrim(sibling.ctx);
-  t.after(stopSibling);
-  const state = async (target) => {
-    const s = await target.snapshot('s1');
-    return [s.engine.memoryEnabled, s.engine.tameMode, s.engine.reloadRequired, s.memory.enabled, s.memory.active];
+const MEMORY_TOOLS = ['trim_expand', 'trim_history_search'];
+
+// Adds the host tool registry to a harness: live tool names, live registrations and reload calls.
+function withToolHost(h) {
+  const host = { live: new Set<{ names: string[] }>(), hooks: 0, reloads: 0, transforms: 0, gate: null as Promise<void> | null, fail: false };
+  h.ctx.tool.transform = async (register) => {
+    host.transforms += 1;
+    if (host.gate) await host.gate;
+    if (host.fail) throw new Error('transform failed');
+    const entry = { names: [] as string[] };
+    register({ add: (spec) => entry.names.push(spec.name) });
+    host.live.add(entry);
+    return { dispose: async () => { host.live.delete(entry); } };
   };
-  const onDisk = () => JSON.parse(readFileSync(SETTINGS, 'utf8'));
-  assert.deepEqual(await state(h), [false, 'off', false, false, false]);
+  h.ctx.tool.reload = async () => { host.reloads += 1; };
+  for (const domain of [h.ctx.tool, h.ctx.session]) {
+    const register = domain.hook;
+    domain.hook = async (name, fn) => {
+      const reg = await register(name, fn);
+      host.hooks += 1;
+      return { dispose: async () => { host.hooks -= 1; await reg.dispose(); } };
+    };
+  }
+  return Object.assign(host, { tools: () => [...host.live].flatMap((e) => e.names).sort() });
+}
+
+async function liveMemory(t, options = {}) {
+  rmSync(SETTINGS, { force: true });
+  const h = harness({ ...BASE, tui: { enabled: true }, memory: { enabled: false, dbPath: ':memory:' }, ...options });
+  const host = withToolHost(h);
+  const stop = await setupTrim(h.ctx);
+  t.after(async () => { await stop(); rmSync(SETTINGS, { force: true }); });
+  const configure = (patch) => h.handlers.configure({ sessionID: 's1', ...patch });
+  return { h, host, stop, configure };
+}
+
+const memoryState = async (target) => {
+  const s = await target.snapshot('s1');
+  return [s.engine.memoryEnabled, s.engine.tameMode, s.engine.reloadRequired, s.memory.enabled, s.memory.active, s.memory.tame?.mode ?? null];
+};
+
+test('configure hot-starts, hot-swaps and hot-stops memory and TAME without a restart', async (t) => {
+  const { h, host, stop, configure } = await liveMemory(t);
+  assert.deepEqual(await memoryState(h), [false, 'off', false, false, false, null]);
+  assert.deepEqual([host.tools(), host.reloads], [[], 0]);
+  const baseHooks = host.hooks;
 
   let out = await configure({ memoryEnabled: true });
-  assert.deepEqual([out.ok, out.reloadRequired, out.settings.memoryEnabled, out.settings.tameMode], [true, true, true, 'off']);
-  assert.deepEqual(onDisk(), { memoryEnabled: true });
-  assert.deepEqual(await state(h), [true, 'off', true, false, false]);
-  assert.deepEqual(await state(sibling), [true, 'off', true, false, false]);
+  assert.deepEqual([out.ok, out.reloadRequired, out.settings.memoryEnabled, out.settings.tameMode], [true, false, true, 'off']);
+  assert.deepEqual(await memoryState(h), [true, 'off', false, true, true, null]);
+  assert.deepEqual([host.tools(), host.reloads], [MEMORY_TOOLS, 1]);
+
+  out = await configure({ tameMode: 'active' });
+  assert.deepEqual([out.reloadRequired, out.settings.tameMode], [false, 'active']);
+  assert.deepEqual(await memoryState(h), [true, 'active', false, true, true, 'active']);
+  assert.equal((await h.snapshot('s1')).memory.tame.enabled, true);
+  assert.deepEqual([host.tools(), host.reloads], [MEMORY_TOOLS, 2]);
+
+  const transforms = host.transforms;
+  await configure({ shell: false, pruning: false, contextWindowCap: 50000 });
+  assert.deepEqual([host.transforms, host.reloads], [transforms, 2], 'unrelated settings never restart memory');
 
   out = await configure({ memoryEnabled: false });
   assert.deepEqual([out.reloadRequired, out.settings.memoryEnabled], [false, false]);
-  assert.deepEqual(await state(sibling), [false, 'off', false, false, false]);
+  assert.deepEqual(await memoryState(h), [false, 'off', false, false, false, null]);
+  assert.deepEqual([host.tools(), host.reloads, host.hooks], [[], 3, baseHooks]);
 
-  out = await configure({ tameMode: 'active' });
-  assert.deepEqual([out.reloadRequired, out.settings.memoryEnabled, out.settings.tameMode], [true, true, 'active']);
-  assert.deepEqual(onDisk(), { memoryEnabled: true, tameMode: 'active' });
-  assert.deepEqual(await state(h), [true, 'active', true, false, false]);
-
-  const rejected = await configure({ memoryEnabled: false, tameMode: 'active' });
-  assert.deepEqual([rejected.ok, rejected.reloadRequired], [false, true]);
-  assert.deepEqual(onDisk(), { memoryEnabled: true, tameMode: 'active' });
-
+  await configure({ tameMode: 'active' });
   out = await configure({ reset: true });
-  assert.deepEqual([out.reloadRequired, out.settings.memoryEnabled, out.settings.tameMode], [false, false, 'off']);
-  assert.deepEqual(await state(h), [false, 'off', false, false, false]);
+  assert.deepEqual([out.reloadRequired, out.settings.memoryEnabled], [false, false]);
+  assert.deepEqual(await memoryState(h), [false, 'off', false, false, false, null]);
+  assert.deepEqual([host.tools(), host.reloads], [[], 5]);
 
   await configure({ memoryEnabled: true });
   await stop();
-  await stopSibling();
-  const reloaded = harness({ ...BASE, tui: { enabled: true }, memory });
-  reloaded.ctx.tool.transform = async () => ({ dispose: async () => {} });
-  const stopReloaded = await setupTrim(reloaded.ctx);
-  t.after(stopReloaded);
-  assert.deepEqual(await state(reloaded), [true, 'off', false, true, true]);
-  const off = await reloaded.handlers.configure({ sessionID: 's1', memoryEnabled: false });
-  assert.equal(off.reloadRequired, true);
-  assert.deepEqual(await state(reloaded), [false, 'off', true, true, true], 'the running vault stays reported until reload');
+  assert.deepEqual([host.tools(), host.hooks], [[], 0]);
+});
+
+test('a persisted memory override is live on the next boot', async (t) => {
+  rmSync(SETTINGS, { force: true });
+  writeFileSync(SETTINGS, JSON.stringify({ memoryEnabled: true }));
+  t.after(() => rmSync(SETTINGS, { force: true }));
+  const h = harness({ ...BASE, tui: { enabled: true }, memory: { enabled: false, dbPath: ':memory:' } });
+  const host = withToolHost(h);
+  const stop = await setupTrim(h.ctx);
+  t.after(stop);
+  assert.deepEqual(await memoryState(h), [true, 'off', false, true, true, null]);
+  assert.deepEqual(host.tools(), MEMORY_TOOLS);
+});
+
+test('a sibling instance hot-applies memory changes', async (t) => {
+  const { configure } = await liveMemory(t);
+  const sibling = harness({ ...BASE, tui: { enabled: true }, memory: { enabled: false, dbPath: ':memory:' } });
+  const host = withToolHost(sibling);
+  const stopSibling = await setupTrim(sibling.ctx);
+  t.after(stopSibling);
+  await configure({ memoryEnabled: true });
+  await tick();
+  assert.deepEqual(await memoryState(sibling), [true, 'off', false, true, true, null]);
+  assert.deepEqual([host.tools(), host.reloads], [MEMORY_TOOLS, 1]);
+  await configure({ memoryEnabled: false });
+  await tick();
+  assert.deepEqual(await memoryState(sibling), [false, 'off', false, false, false, null]);
+  assert.deepEqual([host.tools(), host.reloads], [[], 2]);
+});
+
+const memoryBadge = async (target) => {
+  const { memory } = await target.snapshot('s1');
+  return [memory.enabled, memory.active, memory.error];
+};
+
+test('a failed hot start is attempted once and retried only by an explicit memory change', async (t) => {
+  const { h, host, configure } = await liveMemory(t);
+  const baseHooks = host.hooks;
+  host.fail = true;
+  await configure({ memoryEnabled: true });
+  assert.equal(host.transforms, 1, 'one attempt per configure');
+  assert.deepEqual(await memoryBadge(h), [true, false, 'setup-failed']);
+  assert.equal(host.hooks, baseHooks);
+
+  await configure({ shell: false });
+  await configure({ pruning: false, contextWindowCap: 50000 });
+  assert.equal(host.transforms, 1, 'unrelated settings never retry');
+  assert.deepEqual(await memoryBadge(h), [true, false, 'setup-failed']);
+
+  await configure({ memoryEnabled: true });
+  assert.equal(host.transforms, 2, 'asking again retries once');
+
+  await configure({ memoryEnabled: false });
+  assert.deepEqual(await memoryBadge(h), [false, false, null]);
+  host.fail = false;
+  await configure({ memoryEnabled: true });
+  assert.equal(host.transforms, 3);
+  assert.deepEqual(await memoryBadge(h), [true, true, null]);
+});
+
+test('an explicit retry made while a failing start is in flight still runs', async (t) => {
+  const { h, host, configure } = await liveMemory(t);
+  let release = () => {};
+  host.gate = new Promise<void>((resolve) => { release = resolve; });
+  host.fail = true;
+  const first = configure({ memoryEnabled: true });
+  await tick();
+  const retry = configure({ memoryEnabled: true });
+  host.gate = null;
+  release();
+  await first;
+  host.fail = false;
+  await retry;
+  assert.equal(host.transforms, 2);
+  assert.deepEqual(await memoryBadge(h), [true, true, null]);
+});
+
+test('toggles made while memory is starting settle on the last one with no leaked handles', async (t) => {
+  const { h, host, stop, configure } = await liveMemory(t);
+  const baseHooks = host.hooks;
+  await configure({ memoryEnabled: true });
+  const hooksWithMemory = host.hooks;
+  await configure({ memoryEnabled: false });
+
+  let release = () => {};
+  host.gate = new Promise<void>((resolve) => { release = resolve; });
+  const first = configure({ tameMode: 'active' });
+  await tick();
+  const second = configure({ memoryEnabled: false });
+  const third = configure({ memoryEnabled: true });
+  host.gate = null;
+  release();
+  await Promise.all([first, second, third]);
+  assert.deepEqual(await memoryState(h), [true, 'off', false, true, true, null]);
+  assert.deepEqual([host.tools(), host.live.size], [MEMORY_TOOLS, 1]);
+  assert.equal(host.hooks, hooksWithMemory);
+  assert.ok(hooksWithMemory > baseHooks);
+  await stop();
+  assert.deepEqual([host.tools(), host.hooks], [[], 0]);
+});
+
+test('disposal during an in-flight memory start disposes everything', async (t) => {
+  const { host, stop, configure } = await liveMemory(t);
+  let release = () => {};
+  host.gate = new Promise<void>((resolve) => { release = resolve; });
+  const pending = configure({ memoryEnabled: true });
+  await tick();
+  let stopped = false;
+  const stopping = stop().then(() => { stopped = true; });
+  await tick();
+  assert.equal(stopped, false, 'stop waits for the in-flight start');
+  release();
+  await Promise.all([pending, stopping]);
+  assert.deepEqual([host.tools(), host.hooks, host.reloads], [[], 0, 0]);
 });
 
 test('configure emits changed and rejects invalid input without applying or persisting', async (t) => {

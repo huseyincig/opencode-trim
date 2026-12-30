@@ -5,7 +5,7 @@
 const ui = require("@opencode/ui")
 const format = require("./format.js")
 
-const VERSION = "0.15.4"
+const VERSION = "0.15.5"
 
 /** @typedef {(key: string, args?: Record<string, any>) => string} Translate */
 /** @typedef {import("@opencode/ui").BadgeProps["variant"]} BadgeVariant */
@@ -71,10 +71,9 @@ const STAGES = Object.freeze(
   ]),
 )
 
-const TOGGLES = /** @type {const} */ (["shell", "toolFiltering", "pruning", "autoCompact"])
+const TOGGLES = /** @type {const} */ (["shell", "toolFiltering", "pruning", "autoCompact", "memoryEnabled", "tame"])
 const SUBAGENT_MODES = /** @type {const} */ (["emergency", "never", "always"])
 const CAP_MODES = /** @type {const} */ (["tokens", "percent"])
-const TAME_MODES = /** @type {const} */ (["off", "observe", "active"])
 const TOKEN_CAPS = Object.freeze([120_000, 180_000, 250_000, 400_000, 600_000, 850_000, 0])
 const RATIO_CAPS = Object.freeze([0.25, 0.33, 0.45, 0.6, 0.75, 0.85, 0.95])
 
@@ -724,43 +723,6 @@ function capSettings(model) {
 }
 
 /** @param {any} model */
-function memorySettings(model) {
-  const { T, snapshot } = model
-  const { engine } = snapshot
-  return ui.col({ ...FULL, key: "settings-memory", gap: 6 }, [
-    ui.text(T("settings.memory.title"), LABEL),
-    ui.row({ ...FULL, ...TILE, key: "tile-memoryEnabled", gap: 6, align: "center" }, [
-      ui.box(FLEX, [ui.text(T("settings.memoryEnabled"), LABEL)]),
-      ui.switch({
-        key: "toggle-memoryEnabled",
-        checked: engine.memoryEnabled === true,
-        disabled: model.configuring,
-        label: T("settings.memoryEnabled"),
-        shrink: false,
-        onChange: model.onSwitch("memoryEnabled"),
-      }),
-    ]),
-    ui.col({ ...FULL, key: "settings-tame", gap: 6 }, [
-      ui.text(T("settings.tame.title"), LABEL),
-      ui.segmented({
-        key: "tame-mode",
-        value: engine.tameMode ?? "off",
-        items: TAME_MODES.map((id) => ({ id, label: T(`settings.tame.${id}`) })),
-        showLabels: true,
-        label: T("settings.tame.title"),
-        onChange: model.onTameMode,
-      }),
-    ]),
-    engine.reloadRequired
-      ? ui.col({ ...FULL, key: "settings-reload", gap: 4, role: "status" }, [
-          ui.row({ gap: 0 }, [ui.badge({ key: "settings-reload-badge", text: T("settings.reloadBadge"), variant: "warning" })]),
-          ui.text(T("settings.reloadHint"), HINT),
-        ])
-      : null,
-  ])
-}
-
-/** @param {any} model */
 function settingsContent(model) {
   const { T, snapshot } = model
   const { engine } = snapshot
@@ -786,16 +748,15 @@ function settingsContent(model) {
           ui.box(FLEX, [ui.text(T(`settings.${field}`), LABEL)]),
           ui.switch({
             key: `toggle-${field}`,
-            checked: engine[field] === true,
+            checked: field === "tame" ? engine.tameMode === "active" : engine[field] === true,
             disabled: model.configuring,
             label: T(`settings.${field}`),
             shrink: false,
-            onChange: model.onSwitch(field),
+            onChange: field === "tame" ? model.onTameSwitch : model.onSwitch(field),
           }),
         ]),
       ),
     ),
-    memorySettings(model),
     ui.col({ ...FULL, key: "settings-subagents", gap: 6 }, [
       ui.text(T("settings.subagents.title"), LABEL),
       ui.segmented({
@@ -815,7 +776,6 @@ function settingsContent(model) {
 /** @param {any} model */
 function settingsCard(model) {
   const { T, snapshot } = model
-  const { reloadRequired, hasOverrides } = snapshot.engine
   return ui.collapsible(
     {
       ...FULL,
@@ -823,7 +783,7 @@ function settingsCard(model) {
       title: T("settings.title"),
       icon: "settings-gear",
       arrow: "end",
-      badge: reloadRequired ? T("settings.reloadBadge") : hasOverrides ? T("settings.custom") : undefined,
+      badge: snapshot.engine.hasOverrides ? T("settings.custom") : undefined,
       open: model.settingsOpen,
       onToggle: model.onToggleSettings,
     },

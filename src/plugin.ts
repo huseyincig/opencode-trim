@@ -14,7 +14,6 @@ import {
   saveRuntimeSettings,
   subscribeRuntimeSettings,
   type RuntimeSettingsOverrides,
-  type TameSettingMode,
 } from './runtime-settings.ts';
 import { createPluginUpdateManager } from './plugin-update.ts';
 import { pruneContext, type ReduceDirective } from './prune.ts';
@@ -685,10 +684,93 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }
   };
   await registerRuntimeHooks();
-  // Memory/TAME are installed once at startup; `boot` stays null until those startup options are settled.
-  let boot: {memoryEnabled: boolean; tameMode: TameSettingMode} | null=null;
-  const isReloadRequired=(o: TrimOptions): boolean=>
-    !!boot&&(!!o.memory.enabled!==boot.memoryEnabled||effectiveTameMode(o)!==boot.tameMode);
+  // Memory/TAME follow the live settings. Every start and stop runs on one chain so toggles never overlap.
+  const memoryKeyOf=(o: TrimOptions): string=>o.memory.enabled?`on:${effectiveTameMode(o)}`:'off';
+  let activeMemoryKey='';
+  // A start that failed is not repeated until the memory settings change or are explicitly set again.
+  let failedMemoryKey='';
+  let memoryStop: (()=>Promise<void>)|null=null;
+  let memoryChain: Promise<void>=Promise.resolve();
+  let memoryBooted=false;
+  const stopMemory=async(): Promise<void>=>{
+    const stop=memoryStop;
+    memoryStop=null;
+    activeMemoryKey='';
+    failedMemoryKey='';
+    if(stop)await Promise.resolve().then(stop).catch(()=>{});
+  };
+  const startMemory=async(memoryOpts: TrimOptions): Promise<void>=>{
+    let stop: ()=>Promise<void>;
+    // Memory is optional; a failure must not disable Trim itself.
+    try{
+      stop=await setupMemory(ctx,memoryOpts,{
+        onReady:({project,store,dbPath,vault,pruneDecisions,sessionStats,forgetSession,getTameStats}: any)=>{
+          activeVault=vault??null;
+          forgetMemorySession=typeof forgetSession==='function'?forgetSession:null;
+          cache.setPersistence(pruneDecisions??null);
+          if(stats){
+            stats.setPersistence(sessionStats??null);
+            stats.setMemoryProvider((sid?: string)=>{
+              const tame=typeof getTameStats==='function'?getTameStats():null;
+              return {
+                ...(typeof store.sidebarStats==='function'?store.sidebarStats(project,sid):store.stats(project)),
+                dbBytes:memoryDbBytes(dbPath),
+                ...(tame&&tame.enabled===true?{tame}:{}),
+              };
+            });
+            stats.setMemoryState({active:true});
+          }
+        },
+        onSearch:({sessionID,results}: any)=>stats?.recordMemorySearch({sessionID,results:Array.isArray(results)?results.length:0}),
+        onRecall:({sessionID,found,chars}: any)=>stats?.recordVaultRecall({sessionID,found,chars}),
+        onClose:()=>{
+          activeVault=null;
+          forgetMemorySession=null;
+          cache.setPersistence(null);
+          if(stats){stats.setPersistence(null);stats.setMemoryProvider(null);stats.setMemoryState({active:false});}
+        },
+        onCompactionEnded:(sid: string)=>{
+          resetCompactionState(sid);
+        },
+        onCompactionFailed:(sid: string)=>{
+          const cur=autoCompactState.get(sid);
+          if(cur)cur.inFlight=false;
+        },
+      });
+    }catch{
+      failedMemoryKey=memoryKeyOf(memoryOpts);
+      activeVault=null;
+      observe((s: any)=>{s.setMemoryProvider(null);s.setMemoryState({active:false,error:'setup-failed'});});
+      return;
+    }
+    memoryStop=stop;
+    activeMemoryKey=memoryKeyOf(memoryOpts);
+    failedMemoryKey='';
+    if(disposed)await stopMemory();
+  };
+  const applyMemoryRuntime=async(): Promise<void>=>{
+    if(disposed)return stopMemory();
+    const target=memoryKeyOf(opts);
+    if(target===activeMemoryKey||target===failedMemoryKey)return;
+    const hadRuntime=memoryStop!==null;
+    await stopMemory();
+    if(disposed)return;
+    // Settings may have changed during teardown: start whatever is current now.
+    const latest=opts;
+    if(latest.memory.enabled)await startMemory(latest);
+    else{
+      activeVault=null;
+      forgetMemorySession=null;
+      cache.setPersistence(null);
+      observe((s: any)=>{s.setPersistence(null);s.setMemoryProvider(null);s.setMemoryState({active:false,error:null});});
+      activeMemoryKey='off';
+    }
+    // Ask the host to rebuild its tool list so live sessions gain or lose the memory tools.
+    if((hadRuntime||latest.memory.enabled)&&!disposed&&typeof ctx?.tool?.reload==='function'){
+      await Promise.resolve().then(()=>ctx.tool.reload()).catch(()=>{});
+    }
+  };
+  const reconcileMemoryRuntime=(): Promise<void>=>memoryChain=memoryChain.then(applyMemoryRuntime).catch(()=>{});
   const applyOverrides=(next: RuntimeSettingsOverrides): void=>{
     if(disposed)return;
     const wasPruning=opts.pruning;
@@ -696,8 +778,9 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     opts=mergeRuntimeOptions(baseOpts,next);
     // Token baselines measured under the other pruning mode no longer describe the request.
     if(opts.pruning!==wasPruning){nativeBySession.clear();nativeSeeded.clear();lastOverheadBySession.clear();pendingAppliedChars.clear();}
-    stats?.setOptions(opts,hasOverrides(),isReloadRequired(opts));
+    stats?.setOptions(opts,hasOverrides());
     if(opts.pruning)void registerForkHook();
+    if(memoryBooted)void reconcileMemoryRuntime();
   };
   if(baseOpts.tui.enabled){
     unsubscribeSettings=subscribeRuntimeSettings(settingsPath,applyOverrides);
@@ -705,15 +788,13 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     const latest=loadRuntimeSettings(settingsPath);
     if(JSON.stringify(latest)!==JSON.stringify(activeOverrides))applyOverrides(latest);
   }
-  const bootOpts=opts;
-  boot={memoryEnabled:!!bootOpts.memory.enabled,tameMode:effectiveTameMode(bootOpts)};
-  stats?.setOptions(bootOpts,hasOverrides(),false,boot.memoryEnabled);
+  stats?.setOptions(opts,hasOverrides());
   const currentSettingsView=(o: TrimOptions)=>({
     shell:o.shell,toolFiltering:o.toolFiltering,pruning:o.pruning,autoCompact:o.autoCompact,pruneSubagents:o.pruneSubagents,
     contextWindowCap:o.contextWindowCap,contextWindowRatioCap:o.contextWindowRatioCap??null,
     memoryEnabled:!!o.memory.enabled,tameMode:effectiveTameMode(o),
   });
-  const configureResult=(ok: boolean)=>({ok,persisted:ok,hasOverrides:hasOverrides(),settings:currentSettingsView(opts),reloadRequired:isReloadRequired(opts)});
+  const configureResult=(ok: boolean)=>({ok,persisted:ok,hasOverrides:hasOverrides(),settings:currentSettingsView(opts),reloadRequired:false});
   const configure=async(input: any): Promise<any>=>{
     const sid=input?.sessionID;
     if(disposed||typeof sid!=='string'||!sid||sid.length>512)return configureResult(false);
@@ -726,8 +807,12 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       // Persist first: a failed write leaves the running settings unchanged.
       if(reset)clearRuntimeSettings(settingsPath);
       else saveRuntimeSettings(settingsPath,next);
+      // Queued ahead of the reconcile that notifying triggers, so an in-flight failure cannot swallow the retry.
+      if(reset||patch.memoryEnabled!==undefined||patch.tameMode!==undefined)memoryChain=memoryChain.then(()=>{failedMemoryKey='';});
       notifyRuntimeSettings(settingsPath,next);
     }catch{return configureResult(false);}
+    // Notifying already queued the reconcile; during boot it is not wired yet, so queue it here.
+    await (memoryBooted?memoryChain:reconcileMemoryRuntime());
     if(opts.pruning)await registerForkHook();
     try{
       void Promise.resolve(rpcReg?.events?.emit?.('changed',{sessionID:sid,revision:stats.snapshot(sid).revision})).catch(()=>{});
@@ -897,53 +982,14 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }
   };
   await startCoreEventPump();
-  const installMemoryBootstrap=async(): Promise<(() => Promise<void>) | null>=>{
-    if(!bootOpts.memory.enabled)return null;
-    // Memory is optional; a failure must not disable Trim itself.
-    try{
-      return await setupMemory(ctx,bootOpts,{
-        onReady:({project,store,dbPath,vault,pruneDecisions,sessionStats,forgetSession,getTameStats}: any)=>{
-          activeVault=vault??null;
-          forgetMemorySession=typeof forgetSession==='function'?forgetSession:null;
-          cache.setPersistence(pruneDecisions??null);
-          if(stats){
-            stats.setPersistence(sessionStats??null);
-            stats.setMemoryProvider((sid?: string)=>{
-              const tame=typeof getTameStats==='function'?getTameStats():null;
-              return {
-                ...(typeof store.sidebarStats==='function'?store.sidebarStats(project,sid):store.stats(project)),
-                dbBytes:memoryDbBytes(dbPath),
-                ...(tame&&tame.enabled===true?{tame}:{}),
-              };
-            });
-            stats.setMemoryState({active:true});
-          }
-        },
-        onSearch:({sessionID,results}: any)=>stats?.recordMemorySearch({sessionID,results:Array.isArray(results)?results.length:0}),
-        onRecall:({sessionID,found,chars}: any)=>stats?.recordVaultRecall({sessionID,found,chars}),
-        onClose:()=>{
-          activeVault=null;
-          forgetMemorySession=null;
-          cache.setPersistence(null);
-          if(stats){stats.setPersistence(null);stats.setMemoryProvider(null);stats.setMemoryState({active:false});}
-        },
-        onCompactionEnded:(sid: string)=>{
-          resetCompactionState(sid);
-        },
-        onCompactionFailed:(sid: string)=>{
-          const cur=autoCompactState.get(sid);
-          if(cur)cur.inFlight=false;
-        },
-      });
-    }catch{activeVault=null;observe((s: any)=>{s.setMemoryProvider(null);s.setMemoryState({active:false,error:'setup-failed'});});return null;}
-  };
-  const memoryStop=await installMemoryBootstrap();
+  memoryBooted=true;
+  await reconcileMemoryRuntime();
   return async()=>{
     if(disposed)return;
     disposed=true;
     try{subscriptionAbort?.abort();}catch{/* ignore */}
     try{updateAbort?.abort();}catch{/* ignore */}
-    if(memoryStop)await Promise.resolve().then(memoryStop).catch(()=>{});
+    await reconcileMemoryRuntime(); // waits out any in-flight start, then stops memory
     await dispose();
     await disposeRegistrationsReverse();
     cache.setPersistence(null);cache.clear();dedupeRing.clear();workingState.clear();sessionPressure.clear();autoCompactState.clear();sessionIsChild.clear();reduceQueue.clear();nativeBySession.clear();lastModelBySession.clear();lastOverheadBySession.clear();pendingAppliedChars.clear();sessionCharsPerToken.clear();nativeSeeded.clear();modelLimits.clear();resetModelLookupAttempts(modelLookups);activeVault=null;

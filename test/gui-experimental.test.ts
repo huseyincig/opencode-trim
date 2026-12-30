@@ -276,7 +276,7 @@ test("hydrates from the snapshot RPC and adapts to compact, narrow and wide pane
   for (const width of [340, 420, 519, 520, 560, 679, 680, 900]) {
     const tree = h.render(width)
     const text = texts(tree)
-    for (const part of ["Trim", "v0.15.4", "Healthy", "50k / 160k", "31%", "full limit 200k", "Stable", "Summaries"]) {
+    for (const part of ["Trim", "v0.15.5", "Healthy", "50k / 160k", "31%", "full limit 200k", "Stable", "Summaries"]) {
       assert.ok(text.includes(part), `${width}: ${part}`)
     }
     assert.doesNotMatch(text, /[a-z]+\.[a-z]+[A-Z]|\{\{|undefined|NaN|\[object/, String(width))
@@ -912,11 +912,11 @@ test("the settings card sits at the bottom, collapsed by default with its body a
   assert.equal(card.children.length, 1)
 })
 
-test("the settings header badge flags a pending restart or custom settings while collapsed", async () => {
+test("the settings header badge flags only custom settings while collapsed", async () => {
   const cases = [
-    [{ reloadRequired: true }, "settings.reloadBadge"],
+    [{ reloadRequired: true }, undefined],
     [{ hasOverrides: true }, "settings.custom"],
-    [{ reloadRequired: true, hasOverrides: true }, "settings.reloadBadge"],
+    [{ reloadRequired: true, hasOverrides: true }, "settings.custom"],
   ] as const
   for (const [engine, key] of cases) {
     const h = await hydrated(snapshot({ engine: settingsEngine(engine) }))
@@ -924,7 +924,9 @@ test("the settings header badge flags a pending restart or custom settings while
       h.setLocale(locale)
       const card = node(h, "settings")
       assert.equal(card.props.open, false)
-      assert.equal(card.props.badge, strings[key], `${locale}: ${key}`)
+      assert.deepEqual([card.props.arrow, card.props.icon], ["end", "settings-gear"])
+      assert.equal(card.children.length, 1)
+      assert.equal(card.props.badge, key && strings[key], `${locale}: ${key}`)
     }
   }
 })
@@ -946,12 +948,10 @@ test("normalizeSnapshot defaults and bounds the memory, TAME and reload settings
   }
 })
 
-test("the Memory / Vault switch sits below the engine toggles and configures memoryEnabled", async () => {
+test("the Memory / Vault switch sits in the toggle grid and configures memoryEnabled", async () => {
   for (const enabled of [false, true]) {
     const h = await settings({ memoryEnabled: enabled })
-    const keys = node(h, "settings-body").children.map((c: any) => c.props.key)
-    assert.equal(keys.indexOf("settings-memory"), keys.indexOf("settings-toggles") + 1)
-    assert.ok(keys.indexOf("settings-memory") < keys.indexOf("settings-subagents"))
+    assert.ok(find(node(h, "settings-toggles"), "toggle-memoryEnabled"))
     assert.ok(texts(node(h, "tile-memoryEnabled")).includes(EN["settings.memoryEnabled"]))
     const toggle = node(h, "toggle-memoryEnabled")
     assert.deepEqual(
@@ -961,74 +961,64 @@ test("the Memory / Vault switch sits below the engine toggles and configures mem
     toggle.props.onChange({ checked: !enabled })
     assert.deepEqual(patches(h), [{ sessionID: "s1", memoryEnabled: !enabled }])
     assert.equal(node(h, "toggle-memoryEnabled").props.disabled, true)
-    await h.reply(1, configured({ reloadRequired: true }))
+    await h.reply(1, configured())
     assert.equal(h.calls[2].args[1], "snapshot")
-    await h.reply(2, ok(snapshot({ engine: settingsEngine({ memoryEnabled: !enabled, reloadRequired: true }) })))
+    await h.reply(2, ok(snapshot({ engine: settingsEngine({ memoryEnabled: !enabled }) })))
     assert.equal(node(h, "toggle-memoryEnabled").props.checked, !enabled)
-    assert.ok(node(h, "settings-reload"))
   }
 })
 
-test("the TAME segmented control configures each mode and ignores no-op or concurrent picks", async () => {
-  const unknown = await settings()
-  assert.equal(node(unknown, "tame-mode").props.value, "off")
-
-  for (const [from, to] of [["off", "observe"], ["observe", "active"], ["active", "off"]]) {
-    const h = await settings({ tameMode: from })
-    const control = node(h, "tame-mode")
-    assert.equal(control.type, "segmented")
-    assert.equal(control.props.value, from)
-    assert.equal(control.props.showLabels, true)
-    assert.deepEqual(plain(control.props.items), [
-      { id: "off", label: EN["settings.tame.off"] },
-      { id: "observe", label: EN["settings.tame.observe"] },
-      { id: "active", label: EN["settings.tame.active"] },
-    ])
-    control.props.onChange({ value: from })
-    control.props.onChange({ value: "bogus" })
-    assert.equal(configureCalls(h).length, 0)
-    control.props.onChange({ value: to })
-    node(h, "tame-mode").props.onChange({ value: to })
-    assert.deepEqual(patches(h), [{ sessionID: "s1", tameMode: to }])
-    await h.reply(1, configured({ reloadRequired: true }))
-    await h.reply(2, ok(snapshot({ engine: settingsEngine({ tameMode: to }) })))
-    assert.equal(node(h, "tame-mode").props.value, to)
+test("the TAME switch is on only when active and configures active or off, never observe", async () => {
+  for (const [mode, checked, next] of [
+    [undefined, false, "active"],
+    ["off", false, "active"],
+    ["observe", false, "active"],
+    ["active", true, "off"],
+  ] as const) {
+    const h = await settings({ tameMode: mode })
+    const toggle = node(h, "toggle-tame")
+    assert.deepEqual(
+      [toggle.type, toggle.props.checked, toggle.props.disabled, toggle.props.label],
+      ["switch", checked, false, EN["settings.tame"]],
+      String(mode),
+    )
+    toggle.props.onChange({ checked: !checked })
+    node(h, "toggle-tame").props.onChange({ checked: !checked })
+    assert.deepEqual(patches(h), [{ sessionID: "s1", tameMode: next }], String(mode))
+    assert.equal(node(h, "toggle-tame").props.disabled, true)
+    await h.reply(1, configured())
+    await h.reply(2, ok(snapshot({ engine: settingsEngine({ tameMode: next }) })))
+    assert.equal(node(h, "toggle-tame").props.checked, !checked)
+    assert.equal(node(h, "toggle-tame").props.disabled, false)
   }
 })
 
-test("a pending reload is announced inside the Memory & TAME block in both locales", async () => {
-  const expected = {
-    en: ["Reload plugin", "Memory / Vault and TAME changes take effect after toggling the plugin off and on, or restarting OpenCode."],
-    tr: ["Eklentiyi yenile", "Bellek / Vault ve TAME değişiklikleri eklenti kapatılıp açıldığında veya OpenCode yeniden başlatıldığında devreye girer."],
+test("Settings has no observe mode or reload warning in either locale", async () => {
+  for (const locale of ["en", "tr"] as const) {
+    const h = await settings({ tameMode: "observe", reloadRequired: true })
+    h.setLocale(locale)
+    for (const key of ["tame-mode", "settings-memory", "settings-reload", "settings-reload-badge"]) {
+      assert.equal(node(h, key), null, key)
+    }
+    assert.doesNotMatch(texts(node(h, "settings")), /Observe|İzle|Reload plugin|Eklentiyi yenile/)
   }
   for (const strings of [EN, TR]) {
-    for (const key of ["settings.reloadBadge", "settings.reloadHint"]) assert.doesNotMatch(strings[key], /Ctrl\+R/i, key)
-  }
-  for (const locale of ["en", "tr"] as const) {
-    const h = await settings({ reloadRequired: true })
-    if (locale === "tr") h.setLocale("tr")
-    const block = node(h, "settings-memory")
-    const notice = find(block, "settings-reload")
-    const badge = find(notice, "settings-reload-badge")
-    assert.deepEqual([badge.type, badge.props.text, badge.props.variant], ["badge", expected[locale][0], "warning"])
-    assert.ok(texts(notice).includes(expected[locale][1]))
-
-    const quiet = await settings({ reloadRequired: false })
-    if (locale === "tr") quiet.setLocale("tr")
-    assert.equal(node(quiet, "settings-reload"), null)
-    const text = texts(node(quiet, "settings"))
-    for (const part of expected[locale]) assert.ok(!text.includes(part), `${locale}: ${part}`)
+    assert.deepEqual(Object.keys(strings).filter((k) => /^settings\.(memory\.|tame\.|reload)/.test(k)), [])
   }
 })
 
-test("the toggle grid shows four switches in two columns", async () => {
+test("the toggle grid shows six switches in two columns", async () => {
   const h = await settings()
+  const fields = ["shell", "toolFiltering", "pruning", "autoCompact", "memoryEnabled", "tame"]
   for (const width of [340, 900]) {
     const grid = node(h, "settings-toggles", width)
     assert.equal(grid.props.cols, 2)
-    assert.equal(grid.children.length, 4)
+    assert.equal(grid.props.gap, 6)
+    assert.deepEqual(
+      grid.children.map((c: any) => c.props.key),
+      fields.map((f) => `tile-${f}`),
+    )
   }
-  const fields = ["shell", "toolFiltering", "pruning", "autoCompact"]
   assert.deepEqual(
     fields.map((f) => [node(h, `toggle-${f}`).type, node(h, `toggle-${f}`).props.checked, node(h, `toggle-${f}`).props.label]),
     [
@@ -1036,6 +1026,8 @@ test("the toggle grid shows four switches in two columns", async () => {
       ["switch", false, EN["settings.toolFiltering"]],
       ["switch", true, EN["settings.pruning"]],
       ["switch", true, EN["settings.autoCompact"]],
+      ["switch", false, EN["settings.memoryEnabled"]],
+      ["switch", false, EN["settings.tame"]],
     ],
   )
 })

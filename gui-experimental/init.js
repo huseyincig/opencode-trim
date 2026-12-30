@@ -409,15 +409,6 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  /** @param {string} sid @param {unknown} mode */
-  function pickTameMode(sid, mode) {
-    const session = Sessions.Routed()
-    if (disposed || session?.id !== sid) return
-    if (mode !== "off" && mode !== "observe" && mode !== "active") return
-    if (entries.get(keyOf(session))?.snapshot?.engine.tameMode === mode) return
-    void configure(sid, { tameMode: mode })
-  }
-
   /** @param {string} sid @param {"tokens" | "percent"} mode */
   function pickCapMode(sid, mode) {
     const session = Sessions.Routed()
@@ -509,7 +500,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }),
         onSwitch: (/** @type {string} */ field) =>
           view.Handler((event) => void configure(sid, { [field]: !!event.checked })),
-        onTameMode: view.Handler((event) => pickTameMode(sid, event.value)),
+        onTameSwitch: view.Handler((event) => void configure(sid, { tameMode: event.checked ? "active" : "off" })),
         onPolicy: view.Handler((event) => void configure(sid, { pruneSubagents: event.value })),
         onCapMode: view.Handler((event) => pickCapMode(sid, event.value === "percent" ? "percent" : "tokens")),
         onCap: (/** @type {Record<string, unknown>} */ patch) => view.Handler(() => void configure(sid, patch)),
