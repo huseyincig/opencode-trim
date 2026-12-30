@@ -1,9 +1,12 @@
-// Plugin-owned overrides changed from the TUI. Only this file is written; host configuration is never touched.
+// Plugin-owned overrides changed from the sidebar settings. Only this file is written; host configuration is never touched.
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { SubagentPruneMode, TrimOptions } from './config.ts';
+import { TAME_DEFAULTS } from './memory/types.ts';
+
+export type TameSettingMode = 'off' | 'observe' | 'active';
 
 export interface RuntimeSettingsOverrides {
   shell?: boolean;
@@ -13,6 +16,8 @@ export interface RuntimeSettingsOverrides {
   pruneSubagents?: SubagentPruneMode;
   contextWindowCap?: number;
   contextWindowRatioCap?: number | null;
+  memoryEnabled?: boolean;
+  tameMode?: TameSettingMode;
 }
 
 const MAX_FILE_BYTES = 64 * 1024;
@@ -25,6 +30,8 @@ const FIELDS: Record<keyof RuntimeSettingsOverrides, (v: unknown) => boolean> = 
   pruneSubagents: (v) => v === 'never' || v === 'emergency' || v === 'always',
   contextWindowCap: (v) => Number.isSafeInteger(v) && (v === 0 || ((v as number) >= 8_192 && (v as number) <= 10_000_000)),
   contextWindowRatioCap: (v) => v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0.05 && v <= 1),
+  memoryEnabled: isBoolean,
+  tameMode: (v) => v === 'off' || v === 'observe' || v === 'active',
 };
 
 type SettingsListener = (overrides: RuntimeSettingsOverrides) => void;
@@ -74,6 +81,9 @@ export function parseRuntimeSettingsPatch(raw: unknown): RuntimeSettingsOverride
     if (!FIELDS[key as keyof RuntimeSettingsOverrides](value)) throw new TypeError(`opencode-trim: invalid setting: ${key}`);
     out[key] = value;
   }
+  if (out.memoryEnabled === false && (out.tameMode === 'observe' || out.tameMode === 'active')) {
+    throw new TypeError('opencode-trim: tameMode requires memoryEnabled');
+  }
   return out as RuntimeSettingsOverrides;
 }
 
@@ -81,14 +91,35 @@ export function parseRuntimeSettingsPatch(raw: unknown): RuntimeSettingsOverride
 export function applyRuntimeSettingsPatch(current: RuntimeSettingsOverrides, patch: RuntimeSettingsOverrides): RuntimeSettingsOverrides {
   const next = { ...current, ...patch };
   if (patch.contextWindowCap !== undefined && typeof patch.contextWindowRatioCap !== 'number') next.contextWindowRatioCap = null;
+  if (patch.tameMode === 'observe' || patch.tameMode === 'active') next.memoryEnabled = true;
+  else if (patch.memoryEnabled === false && patch.tameMode === undefined) next.tameMode = 'off';
   return next;
 }
 
+export function effectiveTameMode(opts: TrimOptions): TameSettingMode {
+  if (!opts.memory?.enabled || !opts.memory?.tame?.enabled) return 'off';
+  return opts.memory.tame.mode === 'active' ? 'active' : 'observe';
+}
+
+function mergeMemoryOptions(base: TrimOptions['memory'], { memoryEnabled, tameMode }: RuntimeSettingsOverrides): TrimOptions['memory'] {
+  if (memoryEnabled === undefined && tameMode === undefined) return base;
+  const enabled = memoryEnabled ?? base.enabled;
+  if (tameMode === 'observe' || tameMode === 'active') {
+    const tame = Object.freeze({ ...TAME_DEFAULTS, ...base.tame, enabled: true, mode: tameMode, autoInject: false as const });
+    return Object.freeze({ ...base, enabled: true, tame });
+  }
+  if ((tameMode === 'off' || !enabled) && base.tame) {
+    return Object.freeze({ ...base, enabled, tame: Object.freeze({ ...base.tame, enabled: false }) });
+  }
+  return enabled === base.enabled ? base : Object.freeze({ ...base, enabled });
+}
+
 export function mergeRuntimeOptions(base: TrimOptions, overrides: RuntimeSettingsOverrides): TrimOptions {
-  const { contextWindowRatioCap, ...scalars } = overrides;
+  const { contextWindowRatioCap, memoryEnabled, tameMode, ...scalars } = overrides;
   const merged: Record<string, any> = { ...base, ...scalars };
   if (contextWindowRatioCap === null) delete merged.contextWindowRatioCap;
   else if (contextWindowRatioCap !== undefined) merged.contextWindowRatioCap = contextWindowRatioCap;
+  if (memoryEnabled !== undefined || tameMode !== undefined) merged.memory = mergeMemoryOptions(base.memory, overrides);
   return Object.freeze(merged as TrimOptions);
 }
 

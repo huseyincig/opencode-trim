@@ -85,7 +85,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let disposed = false
   let revision = 0
   let detailsOpen = true
-  let settingsOpen = true
+  let settingsOpen = false
   // An update replaces the installed package for every session, so both guards span the whole plugin.
   let updateRequested = false
   let updating = false
@@ -409,6 +409,15 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
+  /** @param {string} sid @param {unknown} mode */
+  function pickTameMode(sid, mode) {
+    const session = Sessions.Routed()
+    if (disposed || session?.id !== sid) return
+    if (mode !== "off" && mode !== "observe" && mode !== "active") return
+    if (entries.get(keyOf(session))?.snapshot?.engine.tameMode === mode) return
+    void configure(sid, { tameMode: mode })
+  }
+
   /** @param {string} sid @param {"tokens" | "percent"} mode */
   function pickCapMode(sid, mode) {
     const session = Sessions.Routed()
@@ -500,6 +509,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }),
         onSwitch: (/** @type {string} */ field) =>
           view.Handler((event) => void configure(sid, { [field]: !!event.checked })),
+        onTameMode: view.Handler((event) => pickTameMode(sid, event.value)),
         onPolicy: view.Handler((event) => void configure(sid, { pruneSubagents: event.value })),
         onCapMode: view.Handler((event) => pickCapMode(sid, event.value === "percent" ? "percent" : "tokens")),
         onCap: (/** @type {Record<string, unknown>} */ patch) => view.Handler(() => void configure(sid, patch)),

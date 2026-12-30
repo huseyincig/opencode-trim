@@ -5,7 +5,7 @@
 const ui = require("@opencode/ui")
 const format = require("./format.js")
 
-const VERSION = "0.15.2"
+const VERSION = "0.15.3"
 
 /** @typedef {(key: string, args?: Record<string, any>) => string} Translate */
 /** @typedef {import("@opencode/ui").BadgeProps["variant"]} BadgeVariant */
@@ -74,6 +74,7 @@ const STAGES = Object.freeze(
 const TOGGLES = /** @type {const} */ (["shell", "toolFiltering", "pruning", "autoCompact"])
 const SUBAGENT_MODES = /** @type {const} */ (["emergency", "never", "always"])
 const CAP_MODES = /** @type {const} */ (["tokens", "percent"])
+const TAME_MODES = /** @type {const} */ (["off", "observe", "active"])
 const TOKEN_CAPS = Object.freeze([128_000, 200_000, 250_000, 400_000, 512_000, 0])
 const RATIO_CAPS = Object.freeze([0.25, 0.5, 0.75, 0.9, 1])
 
@@ -724,6 +725,43 @@ function capSettings(model) {
 }
 
 /** @param {any} model */
+function memorySettings(model) {
+  const { T, snapshot } = model
+  const { engine } = snapshot
+  return ui.col({ ...FULL, key: "settings-memory", gap: 6 }, [
+    ui.text(T("settings.memory.title"), LABEL),
+    ui.row({ ...FULL, ...TILE, key: "tile-memoryEnabled", gap: 6, align: "center" }, [
+      ui.box(FLEX, [ui.text(T("settings.memoryEnabled"), LABEL)]),
+      ui.switch({
+        key: "toggle-memoryEnabled",
+        checked: engine.memoryEnabled === true,
+        disabled: model.configuring,
+        label: T("settings.memoryEnabled"),
+        shrink: false,
+        onChange: model.onSwitch("memoryEnabled"),
+      }),
+    ]),
+    ui.col({ ...FULL, key: "settings-tame", gap: 6 }, [
+      ui.text(T("settings.tame.title"), LABEL),
+      ui.segmented({
+        key: "tame-mode",
+        value: engine.tameMode ?? "off",
+        items: TAME_MODES.map((id) => ({ id, label: T(`settings.tame.${id}`) })),
+        showLabels: true,
+        label: T("settings.tame.title"),
+        onChange: model.onTameMode,
+      }),
+    ]),
+    engine.reloadRequired
+      ? ui.col({ ...FULL, key: "settings-reload", gap: 4, role: "status" }, [
+          ui.row({ gap: 0 }, [ui.badge({ key: "settings-reload-badge", text: T("settings.reloadBadge"), variant: "warning" })]),
+          ui.text(T("settings.reloadHint"), HINT),
+        ])
+      : null,
+  ])
+}
+
+/** @param {any} model */
 function settingsContent(model) {
   const { T, snapshot } = model
   const { engine } = snapshot
@@ -758,6 +796,7 @@ function settingsContent(model) {
         ]),
       ),
     ),
+    memorySettings(model),
     ui.col({ ...FULL, key: "settings-subagents", gap: 6 }, [
       ui.text(T("settings.subagents.title"), LABEL),
       ui.segmented({

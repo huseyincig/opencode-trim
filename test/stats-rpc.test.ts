@@ -36,14 +36,16 @@ test('RPC definition: id, snapshot method, changed event', () => {
       pruneSubagents: { type: 'string', enum: ['never', 'emergency', 'always'] },
       contextWindowCap: { type: 'integer', minimum: 0, maximum: 10000000 },
       contextWindowRatioCap: { type: ['number', 'null'], minimum: 0.05, maximum: 1 },
+      memoryEnabled: { type: 'boolean' },
+      tameMode: { type: 'string', enum: ['off', 'observe', 'active'] },
     },
     required: ['sessionID'],
     additionalProperties: false,
   });
   assert.deepEqual(TRIM_STATS_RPC.methods.configure.output, {
     type: 'object',
-    properties: { ok: { type: 'boolean' }, persisted: { type: 'boolean' }, hasOverrides: { type: 'boolean' }, settings: { type: 'object' } },
-    required: ['ok', 'persisted', 'hasOverrides', 'settings'],
+    properties: { ok: { type: 'boolean' }, persisted: { type: 'boolean' }, hasOverrides: { type: 'boolean' }, settings: { type: 'object' }, reloadRequired: { type: 'boolean' } },
+    required: ['ok', 'persisted', 'hasOverrides', 'settings', 'reloadRequired'],
     additionalProperties: false,
   });
   assert.deepEqual(Object.keys(TRIM_STATS_RPC.methods), ['snapshot', 'update', 'flush', 'configure']);
@@ -68,6 +70,17 @@ test('setOptions is reflected in the engine snapshot', () => {
   assert.deepEqual([after.engine.shell, after.engine.contextWindowRatioCap, after.engine.hasOverrides], [false, 0.5, true]);
   assert.equal(after.shell.known, false);
   assert.ok(after.revision > revision);
+  stats.dispose();
+});
+
+test('memory badges follow the booted state while engine reports the pending settings', () => {
+  const stats = createTrimStats({ options: parseOptions(), emit: () => {} });
+  const before = stats.snapshot('s');
+  assert.deepEqual([before.engine.memoryEnabled, before.engine.tameMode, before.engine.reloadRequired], [false, 'off', false]);
+  stats.setOptions(parseOptions({ memory: { enabled: true, tame: { enabled: true, mode: 'active' } } }), true, true);
+  const after = stats.snapshot('s');
+  assert.deepEqual([after.engine.memoryEnabled, after.engine.tameMode, after.engine.reloadRequired], [true, 'active', true]);
+  assert.equal(after.memory.enabled, false);
   stats.dispose();
 });
 

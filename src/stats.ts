@@ -1,3 +1,4 @@
+import { effectiveTameMode } from './runtime-settings.ts';
 import { SNAPSHOT_VERSION } from './stats-rpc.ts';
 
 // In-memory, per-session/process counters for the TUI. Nothing is persisted. Snapshots are JSON-safe and carry
@@ -43,8 +44,8 @@ function newState(at: number): any {
 
 export function createTrimStats({
   options = {}, hasOverrides = false, now = Date.now, emit, setTimeout: setT = globalThis.setTimeout, clearTimeout: clearT = globalThis.clearTimeout,
-  maxSessions = 256, emitIntervalMs = 250,
-}: { options?: any; hasOverrides?: boolean; now?: () => number; emit?: (sessionID: string, revision: number) => any; setTimeout?: any; clearTimeout?: any; maxSessions?: number; emitIntervalMs?: number } = {}) {
+  maxSessions = 256, emitIntervalMs = 250, reloadRequired = false, bootMemoryEnabled = !!options.memory?.enabled,
+}: { options?: any; hasOverrides?: boolean; now?: () => number; emit?: (sessionID: string, revision: number) => any; setTimeout?: any; clearTimeout?: any; maxSessions?: number; emitIntervalMs?: number; reloadRequired?: boolean; bootMemoryEnabled?: boolean } = {}) {
   const cap = Number.isSafeInteger(maxSessions) ? Math.min(4096, Math.max(1, maxSessions)) : 256;
   const interval = Number.isFinite(emitIntervalMs) ? Math.max(0, emitIntervalMs) : 250;
   const sessions = new Map<string, any>(); // LRU: insertion order = recency
@@ -53,6 +54,9 @@ export function createTrimStats({
   let disposed = false;
   let currentOpts: any = options;
   let currentHasOverrides = hasOverrides === true;
+  let currentReloadRequired = reloadRequired === true;
+  // Memory is only installed at startup, so its badges never follow later option changes.
+  let runningMemoryEnabled = bootMemoryEnabled === true;
   let memoryProvider: any = null;
   let shellObserverProvider: any = null;
   let persistence: any = null;
@@ -229,8 +233,8 @@ export function createTrimStats({
     }
     if (m.tame && typeof m.tame === 'object' && m.tame.enabled === true) memory.tame = tameSnapshot(m.tame);
   }
-  function memorySnapshot(o: any, id: string | null, s: any): Record<string, any> {
-    const memory: Record<string, any> = { enabled: !!o.memory?.enabled, active: !!memoryState.active, error: memoryState.error, summaries: null, searches: null, searchResults: null, lastSummaryAt: null, dbBytes: null };
+  function memorySnapshot(id: string | null, s: any): Record<string, any> {
+    const memory: Record<string, any> = { enabled: runningMemoryEnabled, active: !!memoryState.active, error: memoryState.error, summaries: null, searches: null, searchResults: null, lastSummaryAt: null, dbBytes: null };
     if (!memory.enabled || !memory.active) return memory;
     memory.searches = s ? s.memory.searches : 0;
     memory.searchResults = s ? s.memory.searchResults : 0;
@@ -272,6 +276,9 @@ export function createTrimStats({
       contextWindowCap: numOf(o.contextWindowCap),
       contextWindowRatioCap: typeof o.contextWindowRatioCap === 'number' ? o.contextWindowRatioCap : null,
       hasOverrides: currentHasOverrides,
+      memoryEnabled: !!o.memory?.enabled,
+      tameMode: effectiveTameMode(o),
+      reloadRequired: currentReloadRequired,
       thresholds: { start: numOf(o.pressureStartRatio), force: numOf(o.pressureForceRatio), critical: numOf(o.pressureCriticalRatio) },
     };
   }
@@ -284,7 +291,7 @@ export function createTrimStats({
     const p = s?.pruning;
     const k = s?.compaction;
     const cachePolicy = cachePolicyOf(o, s, p);
-    const memory = memorySnapshot(o, id, s);
+    const memory = memorySnapshot(id, s);
     return {
       version: SNAPSHOT_VERSION,
       now: at,
@@ -493,10 +500,12 @@ export function createTrimStats({
         s.memory.recallChars += intOf(chars) ?? 0;
       });
     },
-    setOptions(nextOptions: any, nextHasOverrides: boolean = false) {
+    setOptions(nextOptions: any, nextHasOverrides: boolean = false, nextReloadRequired: boolean = false, nextBootMemoryEnabled?: boolean) {
       if (disposed || !nextOptions || typeof nextOptions !== 'object') return;
       currentOpts = nextOptions;
       currentHasOverrides = nextHasOverrides === true;
+      currentReloadRequired = nextReloadRequired === true;
+      if (typeof nextBootMemoryEnabled === 'boolean') runningMemoryEnabled = nextBootMemoryEnabled;
       for (const [id, s] of sessions) changed(id, s);
     },
     setMemoryProvider(fn: any) { memoryProvider = typeof fn === 'function' ? fn : null; },

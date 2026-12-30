@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   applyRuntimeSettingsPatch,
   clearRuntimeSettings,
+  effectiveTameMode,
   loadRuntimeSettings,
   mergeRuntimeOptions,
   notifyRuntimeSettings,
@@ -97,6 +98,73 @@ test('applyRuntimeSettingsPatch: fixed-token patch leaves percentage mode; perce
   assert.deepEqual(fixed, { contextWindowCap: 0, shell: false, contextWindowRatioCap: null });
   assert.deepEqual(applyRuntimeSettingsPatch(fixed, { contextWindowCap: 9000, contextWindowRatioCap: 0.3 }), { contextWindowCap: 9000, shell: false, contextWindowRatioCap: 0.3 });
   assert.equal(percent.contextWindowRatioCap, 0.5, 'input is not mutated');
+});
+
+test('parseRuntimeSettingsPatch validates memoryEnabled/tameMode and rejects contradictions', () => {
+  for (const tameMode of ['off', 'observe', 'active']) assert.deepEqual(parseRuntimeSettingsPatch({ tameMode }), { tameMode });
+  assert.deepEqual(parseRuntimeSettingsPatch({ memoryEnabled: false, tameMode: 'off' }), { memoryEnabled: false, tameMode: 'off' });
+  assert.deepEqual(parseRuntimeSettingsPatch({ memoryEnabled: true, tameMode: 'active' }), { memoryEnabled: true, tameMode: 'active' });
+  for (const bad of [{ memoryEnabled: 'on' }, { memoryEnabled: null }, { tameMode: true }, { tameMode: 'on' }, { tameMode: null }]) {
+    assert.throws(() => parseRuntimeSettingsPatch(bad), /invalid setting/, JSON.stringify(bad));
+  }
+  for (const tameMode of ['observe', 'active']) {
+    assert.throws(() => parseRuntimeSettingsPatch({ memoryEnabled: false, tameMode }), { name: 'TypeError', message: 'opencode-trim: tameMode requires memoryEnabled' });
+  }
+});
+
+test('applyRuntimeSettingsPatch couples tameMode and memoryEnabled', () => {
+  for (const tameMode of ['observe', 'active'] as const) {
+    assert.deepEqual(applyRuntimeSettingsPatch({ memoryEnabled: false, tameMode: 'off' }, { tameMode }), { memoryEnabled: true, tameMode });
+  }
+  assert.deepEqual(applyRuntimeSettingsPatch({ memoryEnabled: true, tameMode: 'active' }, { memoryEnabled: false }), { memoryEnabled: false, tameMode: 'off' });
+  assert.deepEqual(applyRuntimeSettingsPatch({ memoryEnabled: true, tameMode: 'active' }, { tameMode: 'off' }), { memoryEnabled: true, tameMode: 'off' });
+  assert.deepEqual(applyRuntimeSettingsPatch({ tameMode: 'observe' }, { memoryEnabled: true }), { tameMode: 'observe', memoryEnabled: true });
+});
+
+test('mergeRuntimeOptions applies memory overrides and keeps the other memory fields', () => {
+  const base = parseOptions({
+    memory: {
+      enabled: false, dbPath: ':memory:', retentionDays: 7, agentAllowlist: ['a'], agentDenylist: ['b'], recentWork: false, allowCrossProjectSearch: true,
+      tame: { enabled: false, recallLimit: 3 },
+    },
+  });
+  const baseCopy = JSON.stringify(base);
+  const rest = (memory: any) => {
+    const { enabled: _, tame: __, ...other } = memory;
+    return other;
+  };
+  assert.equal(effectiveTameMode(base), 'off');
+
+  const on = mergeRuntimeOptions(base, { memoryEnabled: true });
+  assert.equal(on.memory.enabled, true);
+  assert.equal(on.memory.tame, base.memory.tame);
+  assert.deepEqual(rest(on.memory), rest(base.memory));
+
+  for (const tameMode of ['observe', 'active'] as const) {
+    const tame = mergeRuntimeOptions(base, { tameMode });
+    assert.equal(tame.memory.enabled, true);
+    assert.deepEqual(tame.memory.tame, { ...base.memory.tame, enabled: true, mode: tameMode, autoInject: false });
+    assert.deepEqual(rest(tame.memory), rest(base.memory));
+    assert.equal(effectiveTameMode(tame), tameMode);
+    assert.ok(Object.isFrozen(tame) && Object.isFrozen(tame.memory) && Object.isFrozen(tame.memory.tame));
+    for (const key of ['memoryEnabled', 'tameMode']) assert.equal(Object.hasOwn(tame, key), false);
+  }
+
+  const enabled = parseOptions({ memory: { enabled: true, tame: { enabled: true, mode: 'active', recallLimit: 3 } } });
+  assert.equal(effectiveTameMode(enabled), 'active');
+  for (const [overrides, memoryEnabled] of [[{ tameMode: 'off' }, true], [{ memoryEnabled: false }, false]] as const) {
+    const off = mergeRuntimeOptions(enabled, overrides);
+    assert.equal(off.memory.enabled, memoryEnabled);
+    assert.deepEqual(off.memory.tame, { ...enabled.memory.tame, enabled: false });
+    assert.equal(effectiveTameMode(off), 'off');
+    assert.ok(Object.isFrozen(off.memory) && Object.isFrozen(off.memory.tame));
+  }
+
+  const bare = mergeRuntimeOptions(parseOptions(), { tameMode: 'observe' });
+  assert.equal(bare.memory.enabled, true);
+  assert.equal(effectiveTameMode(bare), 'observe');
+  assert.equal(mergeRuntimeOptions(parseOptions(), { tameMode: 'off' }).memory.tame, undefined);
+  assert.equal(JSON.stringify(base), baseCopy);
 });
 
 test('save is atomic with private modes and leaves no temp or backup files', (t) => {

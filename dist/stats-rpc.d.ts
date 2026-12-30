@@ -133,6 +133,13 @@ export declare const TRIM_STATS_RPC: {
                         minimum: number;
                         maximum: number;
                     };
+                    memoryEnabled: {
+                        type: string;
+                    };
+                    tameMode: {
+                        type: string;
+                        enum: string[];
+                    };
                 };
                 required: string[];
                 additionalProperties: boolean;
@@ -150,6 +157,9 @@ export declare const TRIM_STATS_RPC: {
                         type: string;
                     };
                     settings: {
+                        type: string;
+                    };
+                    reloadRequired: {
                         type: string;
                     };
                 };

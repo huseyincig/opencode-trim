@@ -2,7 +2,7 @@ import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseOptions } from "./config.js";
-import { applyRuntimeSettingsPatch, clearRuntimeSettings, loadRuntimeSettings, mergeRuntimeOptions, notifyRuntimeSettings, parseRuntimeSettingsPatch, resolveSettingsPath, saveRuntimeSettings, subscribeRuntimeSettings, } from "./runtime-settings.js";
+import { applyRuntimeSettingsPatch, clearRuntimeSettings, effectiveTameMode, loadRuntimeSettings, mergeRuntimeOptions, notifyRuntimeSettings, parseRuntimeSettingsPatch, resolveSettingsPath, saveRuntimeSettings, subscribeRuntimeSettings, } from "./runtime-settings.js";
 import { createPluginUpdateManager } from "./plugin-update.js";
 import { pruneContext } from "./prune.js";
 import { setupMemory, memoryDbBytes } from "./memory.js";
@@ -783,6 +783,9 @@ export async function setupTrim(ctx) {
         }
     };
     await registerRuntimeHooks();
+    // Memory/TAME are installed once at startup; `boot` stays null until those startup options are settled.
+    let boot = null;
+    const isReloadRequired = (o) => !!boot && (!!o.memory.enabled !== boot.memoryEnabled || effectiveTameMode(o) !== boot.tameMode);
     const applyOverrides = (next) => {
         if (disposed)
             return;
@@ -796,7 +799,7 @@ export async function setupTrim(ctx) {
             lastOverheadBySession.clear();
             pendingAppliedChars.clear();
         }
-        stats?.setOptions(opts, hasOverrides());
+        stats?.setOptions(opts, hasOverrides(), isReloadRequired(opts));
         if (opts.pruning)
             void registerForkHook();
     };
@@ -807,11 +810,15 @@ export async function setupTrim(ctx) {
         if (JSON.stringify(latest) !== JSON.stringify(activeOverrides))
             applyOverrides(latest);
     }
+    const bootOpts = opts;
+    boot = { memoryEnabled: !!bootOpts.memory.enabled, tameMode: effectiveTameMode(bootOpts) };
+    stats?.setOptions(bootOpts, hasOverrides(), false, boot.memoryEnabled);
     const currentSettingsView = (o) => ({
         shell: o.shell, toolFiltering: o.toolFiltering, pruning: o.pruning, autoCompact: o.autoCompact, pruneSubagents: o.pruneSubagents,
         contextWindowCap: o.contextWindowCap, contextWindowRatioCap: o.contextWindowRatioCap ?? null,
+        memoryEnabled: !!o.memory.enabled, tameMode: effectiveTameMode(o),
     });
-    const configureResult = (ok) => ({ ok, persisted: ok, hasOverrides: hasOverrides(), settings: currentSettingsView(opts) });
+    const configureResult = (ok) => ({ ok, persisted: ok, hasOverrides: hasOverrides(), settings: currentSettingsView(opts), reloadRequired: isReloadRequired(opts) });
     const configure = async (input) => {
         const sid = input?.sessionID;
         if (disposed || typeof sid !== 'string' || !sid || sid.length > 512)
@@ -1049,11 +1056,11 @@ export async function setupTrim(ctx) {
     };
     await startCoreEventPump();
     const installMemoryBootstrap = async () => {
-        if (!opts.memory.enabled)
+        if (!bootOpts.memory.enabled)
             return null;
         // Memory is optional; a failure must not disable Trim itself.
         try {
-            return await setupMemory(ctx, opts, {
+            return await setupMemory(ctx, bootOpts, {
                 onReady: ({ project, store, dbPath, vault, pruneDecisions, sessionStats, forgetSession, getTameStats }) => {
                     activeVault = vault ?? null;
                     forgetMemorySession = typeof forgetSession === 'function' ? forgetSession : null;

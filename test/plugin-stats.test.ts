@@ -504,11 +504,60 @@ test('configure switches between fixed cap, percentage cap and uncapped; persist
   assert.equal(await usable(again, 'restart'), 100000 - 8192);
   const reset = await again.handlers.configure({ sessionID: 's1', reset: true });
   assert.deepEqual(reset, {
-    ok: true, persisted: true, hasOverrides: false,
-    settings: { shell: true, toolFiltering: true, pruning: true, autoCompact: true, pruneSubagents: 'emergency', contextWindowCap: 250000, contextWindowRatioCap: 0.8 },
+    ok: true, persisted: true, hasOverrides: false, reloadRequired: false,
+    settings: { shell: true, toolFiltering: true, pruning: true, autoCompact: true, pruneSubagents: 'emergency', contextWindowCap: 250000, contextWindowRatioCap: 0.8, memoryEnabled: false, tameMode: 'off' },
   });
   assert.equal(existsSync(SETTINGS), false);
   assert.deepEqual(await caps(again), [250000, 0.8, false]);
+});
+
+test('configure memory and TAME report reloadRequired while live badges stay on the booted state', async (t) => {
+  const memory = { enabled: false, dbPath: ':memory:' };
+  const { h, stop, configure } = await live(t, { memory });
+  const sibling = harness({ ...BASE, tui: { enabled: true }, memory });
+  const stopSibling = await setupTrim(sibling.ctx);
+  t.after(stopSibling);
+  const state = async (target) => {
+    const s = await target.snapshot('s1');
+    return [s.engine.memoryEnabled, s.engine.tameMode, s.engine.reloadRequired, s.memory.enabled, s.memory.active];
+  };
+  const onDisk = () => JSON.parse(readFileSync(SETTINGS, 'utf8'));
+  assert.deepEqual(await state(h), [false, 'off', false, false, false]);
+
+  let out = await configure({ memoryEnabled: true });
+  assert.deepEqual([out.ok, out.reloadRequired, out.settings.memoryEnabled, out.settings.tameMode], [true, true, true, 'off']);
+  assert.deepEqual(onDisk(), { memoryEnabled: true });
+  assert.deepEqual(await state(h), [true, 'off', true, false, false]);
+  assert.deepEqual(await state(sibling), [true, 'off', true, false, false]);
+
+  out = await configure({ memoryEnabled: false });
+  assert.deepEqual([out.reloadRequired, out.settings.memoryEnabled], [false, false]);
+  assert.deepEqual(await state(sibling), [false, 'off', false, false, false]);
+
+  out = await configure({ tameMode: 'active' });
+  assert.deepEqual([out.reloadRequired, out.settings.memoryEnabled, out.settings.tameMode], [true, true, 'active']);
+  assert.deepEqual(onDisk(), { memoryEnabled: true, tameMode: 'active' });
+  assert.deepEqual(await state(h), [true, 'active', true, false, false]);
+
+  const rejected = await configure({ memoryEnabled: false, tameMode: 'active' });
+  assert.deepEqual([rejected.ok, rejected.reloadRequired], [false, true]);
+  assert.deepEqual(onDisk(), { memoryEnabled: true, tameMode: 'active' });
+
+  out = await configure({ reset: true });
+  assert.deepEqual([out.reloadRequired, out.settings.memoryEnabled, out.settings.tameMode], [false, false, 'off']);
+  assert.deepEqual(await state(h), [false, 'off', false, false, false]);
+
+  await configure({ memoryEnabled: true });
+  await stop();
+  await stopSibling();
+  const reloaded = harness({ ...BASE, tui: { enabled: true }, memory });
+  reloaded.ctx.tool.transform = async () => ({ dispose: async () => {} });
+  const stopReloaded = await setupTrim(reloaded.ctx);
+  t.after(stopReloaded);
+  assert.deepEqual(await state(reloaded), [true, 'off', false, true, true]);
+  const off = await reloaded.handlers.configure({ sessionID: 's1', memoryEnabled: false });
+  assert.equal(off.reloadRequired, true);
+  assert.deepEqual(await state(reloaded), [false, 'off', true, true, true], 'the running vault stays reported until reload');
 });
 
 test('configure emits changed and rejects invalid input without applying or persisting', async (t) => {

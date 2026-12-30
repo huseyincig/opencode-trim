@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15.3 — 2026-12-30
+
+- **Memory / Vault and TAME controls in Desktop `Settings` (`src/runtime-settings.ts`, `src/stats-rpc.ts`, `src/stats.ts`, `src/plugin.ts`, `gui-experimental/`):**
+  - Added a `Memory / Vault` (`memoryEnabled`) switch and a `TAME` (`tameMode`: `Off` / `Observe` / `Active`) segmented control (`en`/`tr`).
+  - Enabling TAME (`observe` or `active`) enables `memoryEnabled`; disabling `memoryEnabled` sets `tameMode` to `off`. Contradictory patches (`{ memoryEnabled: false, tameMode: "observe" | "active" }`) are rejected before writing.
+  - Values persist in the same plugin-owned `settings.json` (`0600` atomic write; `opencode.json` is never modified). Existing `memory` fields (`dbPath`, `retentionDays`, allow/deny lists, cross-project flag) are preserved, missing TAME fields come from `TAME_DEFAULTS`, and `autoInject` stays `false`.
+  - These two settings require a reload. `memorySnapshot` keeps reporting the booted state, so the top `Vault`/`TAME` badges do not change early; `snapshot.engine` and `configure` report `reloadRequired: true`, and `Settings` shows a `Reload (Ctrl+R)` badge and hint until OpenCode reloads or the change is reverted or reset to the booted state.
+  - **Downgrade note:** after `memoryEnabled`/`tameMode` has been saved, `v0.15.2` ignores the saved overrides (strict key validation) until settings are applied again.
+- **`Settings` collapsed by default (`gui-experimental/init.js`):** `Settings` now starts collapsed; `Details` remains open by default.
+- **Verification (Node `26.15.1`):** `992 / 992` tests passing across `68` test files (`npm run check`, including `gui-experimental/tsconfig.json`; `212` files syntax-checked, `17` mesh SHA-256 files at `rev 1.0.0`, `0` circular imports across `96` `src/` TypeScript files), `npm run bench` (`allChanged: true`, `worstMedianMs: 0.194 ms`), `npm run pack:dry` (`335` files, `bundled: []`), plus a live isolated Ubuntu `26.04` OpenCode `v2.7.0` service check (Node `26.13.1`) of the memory/TAME `configure`, reload, and reset paths.
+
 ## 0.15.2 — 2026-12-30
 
 - **`tui.enabled` now defaults to `true` (`src/config.ts`):** A fresh install with no options registers the `opencode-trim-stats` RPC, so the Desktop sidebar and TUI work without extra configuration. `tui: { enabled: false }` is the opt-out (no RPC, event subscription, runtime settings persistence, or update check). On npm installs, the lazy `https://registry.npmjs.org/opencode-trim/latest` check is now active by default when sidebar statistics are requested; there is still no background polling and no session data is sent.
