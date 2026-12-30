@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.0 — 2026-12-30
+
+- **Native OpenCode Desktop GUI (`./gui-experimental`, `contract = "1.23"`):** Added a zero-build native Desktop session panel (`Trim`), session command (`Toggle Trim panel`), and top-right titlebar toggle icon (`AddTitlebarItem`, shown only in routed sessions) requesting only the `server-rpc` capability, with `en`/`tr` locales, width-adaptive layout (compact/narrow/wide), live `opencode-trim-stats` (`snapshot`/`flush`) RPC sync, native `session.usage` + `Models.Get` fallback when `tui.enabled` is `false`, and automatic recovery on `plugin.updated`/reconnect.
+- **OpenCode `v2.7.0` alignment (`src/plugin.ts`, `src/memory/capture.ts`, `src/memory-tools.ts`, `package.json`):**
+  - Subscribed to `session.execution.interrupted` to release stuck `autoCompactState.inFlight` locks on interrupted turns while preserving cooldowns and location isolation.
+  - Raised TAME `MAX_FULL_VERIFY_SCAN_CHARS` to `1 MiB` (`1_048_576`) and extended `hasHiddenFailure()` to scan full bounded raw output (head, middle, and tail) including mid-line failure patterns.
+  - Preserved `AbortSignal.reason` in `trim_reduce`, `trim_history_search`, and `trim_expand`; updated `trim_expand` schema example text and devDependencies (`@opencode/plugin@^2.7.0`, `@opentui/{core,solid}@^0.9.18`).
+- **Docs (`README.md`):** Fixed `plugins` config examples to use the V2 `{ "package", "options" }` object syntax instead of array tuples.
+- **Tests:** `880 / 880` passing across `66` suites (`npm run check`, `npm run bench`, `npm run pack:dry`, plus live Ubuntu Desktop load, approval dialog, titlebar toggle, coexistence, and server RPC verification).
+
 ## 0.14.9 — 2026-12-13
 
 - **Step-boundary `autoCompact` delivery (`src/plugin.ts`):** Switched `ctx.session.compact` from `delivery: "queue"` to `delivery: "steer"` so mid-turn compaction executes at the next step boundary instead of waiting for the entire autonomous tool loop to go idle (preventing context overshoot past `maxTokens` while continuing the active turn seamlessly).

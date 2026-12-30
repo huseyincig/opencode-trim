@@ -1,0 +1,8 @@
+id = "opencode-trim"
+name = "OpenCode Trim"
+version = "0.15.0"
+contract = "1.23"
+description = "Deterministic context pruning, tool-output compression, prompt-cache economics, and optional compaction/selective memory telemetry."
+entry = "init.js"
+os = ["windows", "macos", "linux"]
+capabilities = ["server-rpc"]

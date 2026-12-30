@@ -4,8 +4,10 @@ import { expandMemoryRecord, formatExpandedDetail, formatTameRecall, recallMemor
 import { applyUnifiedAllBudget } from "./memory/output-budget.js";
 import { EXPAND_TOOL_NAME, MAX_QUERY, TOOL_NAME, callHook, formatHistoryRows, locationState, sessionIdOf, } from "./memory-helpers.js";
 function assertToolAccess(context, localDir, toolName, isAgentAllowed) {
-    if (context?.signal?.aborted)
-        throw new Error('Cancelled');
+    if (context?.signal?.aborted) {
+        const { reason } = context.signal;
+        throw reason instanceof Error ? reason : new Error(typeof reason === 'string' && reason ? reason : 'Cancelled');
+    }
     const ls = locationState(context, localDir);
     if (ls === 'ambiguous' || ls === 'conflict' || ls === 'foreign')
         throw new Error(`${toolName} is not available for this location`);
@@ -261,7 +263,7 @@ export function buildExpandToolSpec(deps) {
             type: 'object',
             properties: {
                 id: { type: 'string', minLength: 1, maxLength: 128, pattern: '^trm_[0-9a-f]{32}$', description: 'Exact opencode-trim vault ref ID ("trm_<32 hex>") from an `[opencode-trim: ...]` notice or `trim_expand` discovery output. Never pass external task/job/process IDs or file paths. Omit `id` to search across the vault (with `grep`) or list recent cached refs.' },
-                tool: { type: 'string', maxLength: 64, description: 'Optional discovery/search filter when `id` is omitted: filter cached refs by tool name (e.g. "shell", "webfetch").' },
+                tool: { type: 'string', maxLength: 64, description: 'Optional discovery/search filter when `id` is omitted: filter cached refs by tool name (e.g. "shell", "grep").' },
                 target: { type: 'string', maxLength: 256, description: 'Optional discovery/search filter when `id` is omitted: case-insensitive substring match on target path or command.' },
                 limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Optional discovery/search limit when `id` is omitted (default 20, max 50).' },
                 startLine: { type: 'integer', minimum: 1, description: 'Optional 1-based start line (inclusive).' },

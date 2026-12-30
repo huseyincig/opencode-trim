@@ -157,15 +157,14 @@ const MAX_CAPTURED_TOOL_CHARS = 8192;
 const TOOL_HEAD_CHARS = 2048;
 const TOOL_OMIT_MARKER = '\n...[omitted]...\n';
 const TOOL_TAIL_CHARS = MAX_CAPTURED_TOOL_CHARS - TOOL_HEAD_CHARS - TOOL_OMIT_MARKER.length;
-const MAX_FULL_VERIFY_SCAN_CHARS = 262_144;
+const MAX_FULL_VERIFY_SCAN_CHARS = 1_048_576;
 const MIDDLE_PASSING_LINE_RE = /^\s*(?:✔|✓|ok\s+\d+\s+-|PASS\s)/;
 const MIDDLE_HARD_ABORT_RE = /\b(?:Bail out!|bailing out|FATAL ERROR|UNHANDLED)\b/i;
 const MIDDLE_HIDDEN_FAILURE_RE =
-  /\b(?:Bail out!|bailing out|AssertionError|UNHANDLED|FATAL ERROR|aborted|timed out|timeout|SIGKILL|SIGTERM|interrupted)\b|^\s*(?:not ok\s+\d+|✖|FAIL\s|FAILED\b|(?:ℹ\s*)?(?:fail|failed)\s+[1-9]\d*\b|[1-9]\d*\s+fail(?:ed|ing)?\b)/i;
+  /\b(?:Bail out!|bailing out|AssertionError|UNHANDLED|FATAL ERROR|aborted|timed out|timeout|SIGKILL|SIGTERM|interrupted)\b|^\s*(?:not ok\s+\d+|✖|FAIL\s|FAILED\b)|\btest result:\s*FAILED\b|\.\.\.\s*FAILED\b|\bfail(?:ed)?\s+[1-9]\d*\b|\b[1-9]\d*\s+fail(?:ed|ing)?\b/i;
 
-function hasHiddenMiddleFailure(middle: string): boolean {
-  if (!middle) return false;
-  for (const line of middle.split(/\r?\n/)) {
+function hasHiddenFailure(raw: string): boolean {
+  for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
     if (MIDDLE_HARD_ABORT_RE.test(line)) return true;
     if (MIDDLE_PASSING_LINE_RE.test(line)) continue;
@@ -180,8 +179,7 @@ function compactToolPayload(raw: string, overflowedCap: boolean): { text: string
   }
   const head = raw.slice(0, TOOL_HEAD_CHARS);
   const tail = raw.slice(Math.max(TOOL_HEAD_CHARS, raw.length - TOOL_TAIL_CHARS));
-  const middle = raw.slice(TOOL_HEAD_CHARS, Math.max(TOOL_HEAD_CHARS, raw.length - TOOL_TAIL_CHARS));
-  const hiddenFailure = overflowedCap || hasHiddenMiddleFailure(middle);
+  const hiddenFailure = overflowedCap || hasHiddenFailure(raw);
   return { text: `${head}${TOOL_OMIT_MARKER}${tail}`, truncated: hiddenFailure };
 }
 

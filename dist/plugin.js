@@ -675,8 +675,10 @@ export async function setupTrim(ctx) {
                             },
                             options: { codemode: false },
                             execute: async (input, context) => {
-                                if (context?.signal?.aborted)
-                                    throw new Error('Cancelled');
+                                if (context?.signal?.aborted) {
+                                    const { reason } = context.signal;
+                                    throw reason instanceof Error ? reason : new Error(typeof reason === 'string' && reason ? reason : 'Cancelled');
+                                }
                                 const sid = reduceSessionIdOf(context);
                                 if (!sid)
                                     throw new Error('trim_reduce requires an active sessionID');
@@ -739,7 +741,7 @@ export async function setupTrim(ctx) {
         if (typeof ctx?.event?.subscribe === 'function') {
             subscriptionAbort = new AbortController();
             const signal = subscriptionAbort.signal;
-            const coreTypes = [...COMPACTION_EVENTS, 'session.step.ended', 'session.deleted', 'session.moved', 'session.revert.committed', 'model.updated', 'provider.updated'];
+            const coreTypes = [...COMPACTION_EVENTS, 'session.step.ended', 'session.execution.interrupted', 'session.deleted', 'session.moved', 'session.revert.committed', 'model.updated', 'provider.updated'];
             const waitReconnect = (ms) => new Promise((resolve) => {
                 if (signal.aborted || disposed) {
                     resolve();
@@ -832,6 +834,12 @@ export async function setupTrim(ctx) {
                 }
                 if (e?.type === 'session.step.ended') {
                     handleStepEnded(p, sid);
+                    return;
+                }
+                if (e?.type === 'session.execution.interrupted') {
+                    const cur = typeof sid === 'string' && sid ? autoCompactState.get(sid) : undefined;
+                    if (cur)
+                        cur.inFlight = false;
                     return;
                 }
                 if (e?.type === 'session.revert.committed') {

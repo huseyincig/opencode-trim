@@ -8,15 +8,17 @@ const tsx = readFileSync(new URL("src/tui.tsx", root), "utf8")
 const peers = ["@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js"]
 
 test("package exposes ./tui and keeps existing exports", () => {
-  assert.equal(pkg.version, "0.14.9")
+  assert.equal(pkg.version, "0.15.0")
   assert.deepEqual(pkg.exports["./tui"], { types: "./dist/tui.d.ts", default: "./dist/tui.js" })
   assert.deepEqual(pkg.exports["./rpc"], { types: "./dist/stats-rpc.d.ts", default: "./dist/stats-rpc.js" })
+  assert.equal(pkg.exports["./gui-experimental"], "./gui-experimental/plugin.toml")
   for (const k of [".", "./core", "./prune", "./pressure"]) {
     assert.ok(pkg.exports[k], k)
     assert.match(pkg.exports[k].default, /^\.\/dist\/.*\.js$/)
     assert.match(pkg.exports[k].types, /^\.\/dist\/.*\.d\.ts$/)
   }
   assert.ok(pkg.files.includes("src/"))
+  assert.ok(pkg.files.includes("gui-experimental/"))
 })
 
 test("TUI deps are optional peers, no dependencies", () => {

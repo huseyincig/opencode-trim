@@ -579,7 +579,10 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
             },
             options:{codemode:false},
             execute:async(input: any, context: any)=>{
-              if(context?.signal?.aborted)throw new Error('Cancelled');
+              if(context?.signal?.aborted){
+                const {reason}=context.signal;
+                throw reason instanceof Error?reason:new Error(typeof reason==='string'&&reason?reason:'Cancelled');
+              }
               const sid=reduceSessionIdOf(context);
               if(!sid)throw new Error('trim_reduce requires an active sessionID');
               const {directive,mode}=normalizeReduceDirective(input);
@@ -630,7 +633,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     if(typeof ctx?.event?.subscribe==='function'){
       subscriptionAbort=new AbortController();
       const signal=subscriptionAbort.signal;
-      const coreTypes=[...COMPACTION_EVENTS,'session.step.ended','session.deleted','session.moved','session.revert.committed','model.updated','provider.updated'];
+      const coreTypes=[...COMPACTION_EVENTS,'session.step.ended','session.execution.interrupted','session.deleted','session.moved','session.revert.committed','model.updated','provider.updated'];
       const waitReconnect=(ms: number)=>new Promise<void>((resolve)=>{
         if(signal.aborted||disposed){resolve();return;}
         const onAbort=()=>{clearTimeout(timer);resolve();};
@@ -703,6 +706,11 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
         if(foreignEvent(e))return;
         if(e?.type==='model.updated'||e?.type==='provider.updated'){refreshModelCatalog();return;}
         if(e?.type==='session.step.ended'){handleStepEnded(p,sid);return;}
+        if(e?.type==='session.execution.interrupted'){
+          const cur=typeof sid==='string'&&sid?autoCompactState.get(sid):undefined;
+          if(cur)cur.inFlight=false;
+          return;
+        }
         if(e?.type==='session.revert.committed'){
           if(typeof sid==='string'&&sid)invalidateSessionEphemeralState(sid);
           return;

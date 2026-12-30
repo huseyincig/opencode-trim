@@ -790,6 +790,113 @@ test('RED 16: long (>8KB) clean untruncated test runner output preserves tail su
   assert.equal(extractCandidates(seen[1]).length, 0, 'poisoned middle output must never promote to VERIFICATION');
 });
 
+test('RED 16b: verification scan covers the full 1 MiB host shell output cap and stays fail-closed beyond it', async () => {
+  const seen: CaptureEnvelope[] = [];
+  const cap = createTameCapture({
+    namespace: NS,
+    projectID: PROJ,
+    includeSubagents: false,
+    includeAutomations: false,
+    onEnvelope: (e) => { seen.push(e); },
+  });
+
+  const summaryTail = '\nℹ tests 4000\nℹ pass 4000\nℹ fail 0\n';
+  const passingLine = '✔ suite test case completed cleanly with deterministic assertions (1.2ms)\n';
+  const sized = (length: number) =>
+    passingLine.repeat(Math.ceil(length / passingLine.length)).slice(0, length - summaryTail.length) + summaryTail;
+  const clean = sized(300_000);
+  const outputs = [
+    clean,
+    sized(1_048_576),
+    sized(1_048_577),
+    `${clean.slice(0, 150_000)}\nnot ok 101 - hidden failure in middle\n${clean.slice(150_000)}`,
+  ];
+
+  for (const [i, text] of outputs.entries()) {
+    const base = { sessionID: `ses_cap_${i}`, assistantMessageID: `m${i}`, id: `call_cap_${i}` };
+    await cap.handleEvent({
+      type: 'session.tool.called',
+      id: `cap_called_${i}`,
+      durable: { seq: 1 },
+      data: { ...base, name: 'shell', input: { command: 'npm run check:all' } },
+    });
+    await cap.handleEvent({
+      type: 'session.tool.success',
+      id: `cap_success_${i}`,
+      durable: { seq: 2 },
+      data: { ...base, executed: false, metadata: { exit: 0 }, content: [{ type: 'text', text }] },
+    });
+  }
+  await cap.flush();
+
+  assert.equal(seen.length, 4);
+  for (const i of [0, 1]) {
+    assert.equal(seen[i].outputTruncated, false, `clean output #${i} within 1 MiB must not be flagged truncated`);
+    const candidates = extractCandidates(seen[i]);
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0].kind, 'VERIFICATION');
+  }
+  for (const i of [2, 3]) {
+    assert.equal(seen[i].outputTruncated, true, `output #${i} must stay fail-closed`);
+    assert.equal(extractCandidates(seen[i]).length, 0);
+  }
+});
+
+test('RED 16c: hidden-failure scan covers head, head/middle boundary and mid-line runner failures', async () => {
+  const passingLine = '✔ suite test case completed cleanly with deterministic assertions (1.2ms)\n';
+  const filler = (length: number) => passingLine.repeat(Math.ceil(length / passingLine.length)).slice(0, length - 1) + '\n';
+  const at = (offset: number, line: string) => `${filler(offset)}${line}\n${filler(300_000 - offset)}ℹ fail 0\n`;
+  const clean = [
+    'test result: ok. 5 passed; 0 failed; 0 ignored',
+    'Tests: 0 failed, 5 passed',
+    '✔ reports 2 failed uploads and prints test result: FAILED (1.2ms)',
+    'ok 7 - renders ... FAILED badge',
+  ];
+  const poisoned: Array<[string, string]> = [
+    ['head', `not ok 1 - broken setup\n${filler(300_000)}ℹ fail 0\n`],
+    ['straddles offset 2048', at(2044, 'not ok 7 - boundary case')],
+    ['cargo test line', at(150_000, 'test auth ... FAILED')],
+    ['jest summary', at(150_000, 'Tests: 1 failed, 5 passed')],
+    ['cargo result', at(150_000, 'test result: FAILED. 5 passed')],
+    ['mid-line fail count', at(150_000, 'summary: fail 2')],
+    ['mid-line failing count', at(150_000, 'mocha: 3 failing')],
+  ];
+  const fixtures: Array<[string, string, boolean]> = [
+    ...clean.map((line): [string, string, boolean] => [line, at(150_000, line), false]),
+    ...poisoned.map(([label, text]): [string, string, boolean] => [label, text, true]),
+  ];
+
+  const seen: CaptureEnvelope[] = [];
+  const cap = createTameCapture({
+    namespace: NS,
+    projectID: PROJ,
+    includeSubagents: false,
+    includeAutomations: false,
+    onEnvelope: (e) => { seen.push(e); },
+  });
+  for (const [i, [, text]] of fixtures.entries()) {
+    const base = { sessionID: `ses_scan_${i}`, assistantMessageID: `m${i}`, id: `call_scan_${i}` };
+    await cap.handleEvent({
+      type: 'session.tool.called',
+      id: `scan_called_${i}`,
+      durable: { seq: 1 },
+      data: { ...base, name: 'shell', input: { command: 'npm run check:all' } },
+    });
+    await cap.handleEvent({
+      type: 'session.tool.success',
+      id: `scan_success_${i}`,
+      durable: { seq: 2 },
+      data: { ...base, executed: false, metadata: { exit: 0 }, content: [{ type: 'text', text }] },
+    });
+  }
+  await cap.flush();
+
+  assert.deepEqual(
+    seen.map((e, i) => [fixtures[i]![0], e.outputTruncated]),
+    fixtures.map(([label, , truncated]) => [label, truncated]),
+  );
+});
+
 test('RED 17: descriptive Turkish sentences with "yalnızca" are not misclassified as CONSTRAINT while real Turkish directives still are', () => {
   const mkUser = (content: string): CaptureEnvelope => ({
     namespace: NS,

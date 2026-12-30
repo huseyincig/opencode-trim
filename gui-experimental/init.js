@@ -1,0 +1,459 @@
+"use strict"
+
+const plugin = require("@opencode/plugin")
+const format = require("./format.js")
+const views = require("./views.js")
+
+const RPC = "opencode-trim-stats"
+const PANEL = "trim"
+const MAX_SESSIONS = 32
+const EVENT_THROTTLE_SECONDS = 1
+
+/**
+ * @typedef {object} Entry
+ * @property {any} snapshot
+ * @property {number} receivedAt
+ * @property {"idle" | "loading" | "ready" | "unavailable" | "error"} status
+ * @property {number} generation
+ * @property {boolean} inFlight
+ * @property {boolean} dirty
+ * @property {boolean} flushing
+ * @property {string | null} notice
+ * @property {number} noticeGeneration Snapshot requests up to this one predate the notice.
+ * @property {{ drops: number | null, revision: number | null } | null} flushBaseline
+ * @property {boolean} retryRequested
+ */
+
+/** @param {number | null | undefined} now @param {number | null | undefined} before */
+const rose = (now, before) => typeof now === "number" && typeof before === "number" && now > before
+
+/** @param {Entry} entry @param {number} generation the request that produced the current snapshot */
+function settleNotice(entry, generation) {
+  if (!entry.notice || generation <= entry.noticeGeneration) return
+  const before = entry.flushBaseline
+  const applied =
+    rose(entry.snapshot.pruning.totalDrops, before?.drops) || rose(entry.snapshot.revision, before?.revision)
+  if (entry.notice !== "flush.queued" || applied) entry.notice = null
+}
+
+/** @param {ServerResponse<any>} response */
+const isUnregistered = (response) =>
+  response.status === 404 ||
+  (response.status === 400 &&
+    /rpc[\s._-]*(method[\s._-]*)?(not[\s._-]*(found|registered)|unavailable)/i.test(
+      `${response.json?.type} ${response.json?.message}`,
+    ))
+
+/** @param {ServerResponse<any>} response */
+const output = (response) => response.json?.output ?? response.json
+
+module.exports = plugin.defineWindow((ctx) => {
+  const Sessions = ctx.GetService("Sessions")
+  const Server = ctx.GetService("Server")
+  const Models = ctx.GetService("Models")
+  const Layout = ctx.GetService("Layout")
+  const I18n = ctx.GetService("I18n")
+  const Toast = ctx.GetService("Toast")
+  const changed = ctx.CreateSignal()
+
+  /** @type {Map<string, Entry>} */
+  const entries = new Map()
+  /** @type {TaskHandle | null} */
+  let scheduled = null
+  /** @type {TaskHandle | null} */
+  let deferred = null
+  /** @type {TaskHandle | null} */
+  let freshness = null
+  let freshnessBusy = false
+  /** @type {Contribution} */
+  let command
+  /** @type {Contribution | null} */
+  let titlebar = null
+  let disposed = false
+  let revision = 0
+  let detailsOpen = false
+
+  /** @type {I18nService["T"]} */
+  const T = (key, args) => I18n.T(key, args)
+
+  const redraw = () => {
+    revision++
+    changed.Fire()
+    titlebar?.Refresh()
+  }
+
+  // A session moved to another directory is answered by another plugin instance, so it gets its own entry.
+  /** @param {Session} session */
+  const keyOf = (session) => `${session.serverId}\n${session.id}\n${session.directory}`
+
+  /** @param {Session} session @returns {Entry} */
+  const entryFor = (session) => {
+    const key = keyOf(session)
+    let entry = entries.get(key)
+    if (!entry) {
+      entry = {
+        snapshot: null,
+        receivedAt: 0,
+        status: "idle",
+        generation: 0,
+        inFlight: false,
+        dirty: false,
+        flushing: false,
+        notice: null,
+        noticeGeneration: 0,
+        flushBaseline: null,
+        retryRequested: false,
+      }
+      entries.set(key, entry)
+      const oldest = entries.keys().next().value
+      if (entries.size > MAX_SESSIONS && oldest !== undefined) entries.delete(oldest)
+    }
+    return entry
+  }
+
+  /** @param {Session} session */
+  const isRouted = (session) => {
+    const routed = Sessions.Routed()
+    return !!routed && keyOf(routed) === keyOf(session)
+  }
+
+  /** @param {Session} session */
+  const isVisible = (session) => Layout.PanelState(PANEL, session.id) === "visible"
+
+  /** @param {Session} session */
+  const markDirty = (session) => {
+    const entry = entries.get(keyOf(session))
+    if (entry) entry.dirty = true
+  }
+
+  // One redraw at the routed snapshot's freshness boundary, so the stale marker appears without polling.
+  function armFreshness() {
+    freshness?.cancel()
+    freshness = null
+    const session = Sessions.Routed()
+    if (disposed || !session) return
+    freshnessBusy = !!session.busy
+    const entry = entries.get(keyOf(session))
+    if (!entry?.snapshot) return
+    const boundary = entry.receivedAt + (freshnessBusy ? format.FRESH_RUNNING_MS : format.FRESH_IDLE_MS)
+    const remaining = boundary - Date.now()
+    if (remaining < 0) return
+    freshness = task.delay((remaining + 1) / 1000, () => {
+      freshness = null
+      const routed = Sessions.Routed()
+      if (routed && isVisible(routed)) redraw()
+    })
+  }
+
+  /** @param {Session} session @param {"snapshot" | "flush"} method */
+  const call = (session, method) =>
+    Server.RpcAsync(RPC, method, { sessionID: session.id }, { server: session.serverId, directory: session.directory, timeout: 15 })
+
+  /** @param {Session} session */
+  async function fetchSnapshot(session) {
+    const entry = entryFor(session)
+    const generation = ++entry.generation
+    entry.inFlight = true
+    entry.dirty = false
+    if (!entry.snapshot) entry.status = "loading"
+    redraw()
+
+    /** @type {ServerResponse<any> | null} */
+    let response = null
+    try {
+      response = await call(session, "snapshot")
+    } catch {
+      response = null
+    }
+    if (disposed || generation !== entry.generation) return
+    entry.inFlight = false
+    if (!isRouted(session)) {
+      if (!entry.snapshot) entry.status = "idle"
+      return
+    }
+
+    const retryRequested = entry.retryRequested
+    entry.retryRequested = false
+    const snapshot = response?.ok ? format.normalizeSnapshot(output(response)) : null
+    if (snapshot && snapshot.sessionID === session.id) {
+      entry.snapshot = snapshot
+      entry.receivedAt = Date.now()
+      entry.status = "ready"
+      settleNotice(entry, generation)
+      armFreshness()
+    } else if (response && isUnregistered(response)) {
+      entry.snapshot = null
+      entry.status = retryRequested ? "idle" : "unavailable"
+      entry.notice = null
+    } else {
+      entry.status = "error"
+    }
+    redraw()
+    if (entry.dirty) schedule()
+  }
+
+  // Background path: runs only while the panel is on screen, and never re-polls an unregistered RPC.
+  function refreshIfVisible() {
+    const session = Sessions.Routed()
+    if (disposed || !session || !isVisible(session)) return
+    const entry = entryFor(session)
+    if (entry.status === "unavailable") return
+    if (entry.inFlight) entry.dirty = true
+    else void fetchSnapshot(session)
+  }
+
+  // Something changed server-side: refetch soon when on screen, otherwise remember that the cache is behind.
+  function schedule() {
+    const session = Sessions.Routed()
+    if (disposed || !session) return
+    if (!isVisible(session)) return markDirty(session)
+    if (scheduled) return
+    scheduled = task.delay(EVENT_THROTTLE_SECONDS, () => {
+      scheduled = null
+      const routed = Sessions.Routed()
+      if (routed && !isVisible(routed)) markDirty(routed)
+      else refreshIfVisible()
+    })
+  }
+
+  // Deferred so the layout has applied the selection that triggered it; triggers in one batch share a request.
+  function scheduleSoon() {
+    if (disposed || deferred) return
+    deferred = task.defer(() => {
+      deferred = null
+      refreshIfVisible()
+    })
+  }
+
+  // An explicit request or a reconnect may find the RPC registered again.
+  function retry() {
+    const session = Sessions.Routed()
+    if (disposed || !session) return
+    const entry = entryFor(session)
+    if (entry.status === "unavailable") entry.status = "idle"
+    // A request already in flight may still be answered by the old, unregistered instance.
+    if (entry.inFlight) entry.retryRequested = true
+    scheduleSoon()
+  }
+
+  /** @param {string} sid */
+  function refresh(sid) {
+    const session = Sessions.Routed()
+    if (!disposed && session?.id === sid) void fetchSnapshot(session)
+  }
+
+  /** @param {string} sid */
+  async function flush(sid) {
+    const session = Sessions.Routed()
+    if (disposed || session?.id !== sid) return
+    const entry = entryFor(session)
+    if (entry.flushing) return
+    entry.flushing = true
+    entry.notice = null
+    const before = entry.snapshot
+    entry.flushBaseline = before ? { drops: before.pruning.totalDrops, revision: before.revision } : null
+    redraw()
+
+    /** @type {ServerResponse<any> | null} */
+    let response = null
+    try {
+      response = await call(session, "flush")
+    } catch {
+      response = null
+    }
+    if (disposed) return
+    entry.flushing = false
+    if (isRouted(session)) {
+      const answer = response?.ok ? output(response) : null
+      const result = answer?.sessionID === session.id ? answer : null
+      entry.noticeGeneration = entry.generation
+      if (result?.queued === true) {
+        entry.notice = "flush.queued"
+        Toast.Success(T("flush.queued"))
+        schedule()
+      } else if (result) {
+        entry.notice = "flush.notQueued"
+        Toast.Info(T("flush.notQueued"))
+      } else {
+        entry.notice = "flush.failed"
+        Toast.Error(T("flush.failed"))
+      }
+    }
+    redraw()
+  }
+
+  /** @param {Session | null} session */
+  function nativeUsage(session) {
+    const usage = session?.usage
+    const tokens = usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0
+    const provider = session?.usageProviderId ?? session?.providerId
+    const model = session?.usageModelId ?? session?.modelId
+    const limit = provider && model ? (Models.Get(provider, model)?.contextLimit ?? null) : null
+    return { tokens: tokens > 0 ? tokens : null, limit }
+  }
+
+  /** @param {View} view @param {PanelProps} props */
+  function render(view, props) {
+    const sid = props.sessionId
+    const session = sid ? Sessions.Get(sid) : null
+    const entry = session ? entries.get(keyOf(session)) : undefined
+    const snapshot = entry?.snapshot ?? null
+    const native = nativeUsage(session)
+    const behind = entry?.status === "error" || (!!entry?.dirty && !entry.inFlight)
+    const stale = !!snapshot && (behind || format.isStale({ now: entry?.receivedAt }, Date.now(), session?.busy))
+    const layout = views.layoutFor(props.width)
+    const version = [
+      sid,
+      layout.compact,
+      layout.wide,
+      layout.kpiColumns,
+      revision,
+      changed.Version(),
+      session?.version,
+      native.tokens,
+      native.limit,
+      stale,
+      I18n.Locale().id,
+    ].join("|")
+
+    return view.Memo("trim", version, () => {
+      const usage = format.contextUsage(snapshot, native)
+      const status = entry?.status ?? "idle"
+      return views.panel({
+        T,
+        width: props.width,
+        sid,
+        snapshot,
+        status,
+        notice: entry?.notice ?? null,
+        usage,
+        health: format.health(usage.ratio, usage.over, snapshot?.engine.thresholds),
+        stale,
+        detailsOpen,
+        flushDisabled: !sid || status === "unavailable" || !!entry?.flushing || snapshot?.engine.pruning === false,
+        onRefresh: view.Handler(() => refresh(sid)),
+        onFlush: view.Handler(() => void flush(sid)),
+        onToggle: view.Handler((event) => {
+          detailsOpen = event.open ?? !detailsOpen
+          redraw()
+        }),
+      })
+    })
+  }
+
+  ctx.AddPanel({
+    id: PANEL,
+    title: T("panel.title"),
+    description: T("panel.description"),
+    icon: "window-analytics",
+    width: 420,
+    order: 36,
+    mobile: { title: T("panel.title"), order: 45, kind: "drawer", icon: "window-analytics" },
+    onFocus: retry,
+    render,
+  })
+
+  function togglePanel() {
+    Layout.TogglePanel(PANEL, { transition: "default" })
+    redraw()
+    scheduleSoon()
+  }
+
+  function addCommand() {
+    command = ctx.AddCommand({
+      id: "toggle",
+      title: T("command.toggle"),
+      description: T("command.toggleDesc"),
+      keywords: "trim context pruning cache memory stats",
+      section: "session",
+      requiresSession: true,
+      run: togglePanel,
+    })
+  }
+  addCommand()
+
+  titlebar =
+    typeof ctx.AddTitlebarItem === "function"
+      ? ctx.AddTitlebarItem({
+          id: "trim-toggle",
+          alwaysInTitlebar: true,
+          show: () => {
+            changed.Version()
+            const routed = Sessions.Routed()
+            if (!routed) return null
+            return {
+              label: T("panel.title"),
+              title: T("command.toggle"),
+              icon: "window-analytics",
+              pressed: isVisible(routed),
+            }
+          },
+          run: togglePanel,
+        })
+      : null
+
+  // Only the command is replaced: withdrawing the panel would close an open tab.
+  I18n.Changed.Connect(() => {
+    if (disposed) return
+    command.Withdraw()
+    addCommand()
+    redraw()
+  })
+
+  /** A queued flush has run once the session finishes a step. @param {string} serverId @param {string} sid */
+  function clearQueued(serverId, sid) {
+    let cleared = false
+    for (const [key, entry] of entries) {
+      if (entry.notice !== "flush.queued" || !key.startsWith(`${serverId}\n${sid}\n`)) continue
+      entry.notice = null
+      cleared = true
+    }
+    if (cleared) redraw()
+  }
+
+  Sessions.RoutedChanged.Connect(() => {
+    if (disposed) return
+    armFreshness()
+    redraw()
+    scheduleSoon()
+  })
+  Sessions.Changed.Connect((session) => {
+    if (disposed || !session || session.id !== Sessions.Routed()?.id) return
+    if (!!session.busy !== freshnessBusy) {
+      armFreshness()
+      redraw()
+    }
+    schedule()
+  })
+  // Without a server option only the window's active server is heard; the routed session may be on another.
+  Server.OnEvent("session.", { server: "*" }).Connect((event) => {
+    if (disposed) return
+    if (event.type === "session.step.ended") clearQueued(event.serverId, event.data?.sessionID)
+    const routed = Sessions.Routed()
+    // Streaming deltas change nothing the snapshot reports.
+    if (!routed || event.type.includes("delta")) return
+    if (event.data?.sessionID === routed.id && event.serverId === routed.serverId) schedule()
+  })
+  Server.OnEvent("plugin.updated", { server: "*" }).Connect((event) => {
+    if (event.serverId === Sessions.Routed()?.serverId) retry()
+  })
+  Server.Connected.Connect((connected) => {
+    if (connected) retry()
+  })
+  Models.Changed.Connect(() => {
+    if (!disposed) redraw()
+  })
+
+  ctx.Disposing.Connect(() => {
+    disposed = true
+    scheduled?.cancel()
+    deferred?.cancel()
+    freshness?.cancel()
+    scheduled = null
+    deferred = null
+    freshness = null
+    entries.clear()
+  })
+
+  scheduleSoon()
+})

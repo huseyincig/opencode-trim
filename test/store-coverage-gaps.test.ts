@@ -7,6 +7,7 @@ import { openMemoryStore, MAX_TEXT_CHARS } from '../src/memory-store.ts';
 import { openTameStore } from '../src/memory/store.ts';
 import { createTameQueries } from '../src/memory/store-queries.ts';
 import { TAME_DEFAULTS } from '../src/memory/types.ts';
+import { buildExpandToolSpec, buildHistorySearchToolSpec } from '../src/memory-tools.ts';
 
 const DAY = 86_400_000;
 
@@ -703,4 +704,51 @@ test('store-queries: recordAccessBatch applies cooldown, rejects empty/begin fai
   assert.equal(rolledBack, 0, 'rollback must undo the batch updates');
   assert.equal(inTransaction, false);
   base.close();
+});
+
+// ---------------------------------------------------------------------------
+// memory-tools: host abort propagation + tool schema text
+// ---------------------------------------------------------------------------
+
+function toolDeps(queried: string[]): any {
+  const store = new Proxy({}, {
+    get: (_target, key) => () => { queried.push(String(key)); return { text: '', found: false }; },
+  });
+  return {
+    project: '/repo',
+    localDir: '/repo',
+    mem: {},
+    store,
+    isAgentAllowed: () => true,
+    tameNamespace: NS,
+    getTameStore: () => null,
+    markTameDegraded: () => {},
+  };
+}
+
+test('memory-tools: trim_history_search and trim_expand rethrow the host abort reason before touching SQLite', async () => {
+  const queried: string[] = [];
+  const deps = toolDeps(queried);
+  const calls = [
+    { spec: buildHistorySearchToolSpec(deps), input: { query: 'alpha' } },
+    { spec: buildExpandToolSpec(deps), input: { id: ref(1) } },
+  ];
+  const abortedWith = (reason: unknown) => {
+    const controller = new AbortController();
+    controller.abort(reason);
+    return { signal: controller.signal };
+  };
+
+  for (const { spec, input } of calls) {
+    const reason = new Error('host-aborted');
+    await assert.rejects(spec.execute(input, abortedWith(reason)), (err) => err === reason);
+    await assert.rejects(spec.execute(input, abortedWith('session stopped')), { message: 'session stopped' });
+    await assert.rejects(spec.execute(input, abortedWith('')), { message: 'Cancelled' });
+  }
+  assert.deepEqual(queried, []);
+});
+
+test('memory-tools: trim_expand tool filter description only names available host tools', () => {
+  const { description } = buildExpandToolSpec(toolDeps([])).input.properties.tool;
+  assert.match(description, /\(e\.g\. "shell", "grep"\)/);
 });

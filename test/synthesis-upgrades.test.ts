@@ -1760,6 +1760,65 @@ test('Step 16b: autoCompact clears inFlight when compaction shrinks transcript o
   await stop();
 });
 
+test('Step 16b-2: session.execution.interrupted clears autoCompact inFlight while preserving the 3-turn cooldown', async () => {
+  const compactCalls: any[] = [];
+  let contextCb: any;
+  let subscribedTypes: string[] = [];
+  const queue: any[] = []; let wake: any; let done = false;
+  const ctx = {
+    options: {
+      maxTokens: '350k',
+      autoCompact: true,
+      protectRecentMessages: 4,
+      pruneAfterToolChars: 20000,
+      tui: { enabled: false },
+      memory: { enabled: false },
+    },
+    model: { list: async () => ({ data: [{ providerID: 'p', id: 'm', limit: { context: 1_000_000, output: 384_000 } }] }) },
+    tool: { hook: async () => ({ dispose: async () => {} }) },
+    session: {
+      hook: async (name: string, fn: any) => { if (name === 'context') contextCb = fn; return { dispose: async () => {} }; },
+      compact: async (input: any) => { compactCalls.push(input); return { id: `cmp-${compactCalls.length}` }; },
+      get: async ({ sessionID }: any) => ({ id: sessionID }),
+    },
+    event: {
+      subscribe: async (args: any) => {
+        subscribedTypes = args.types;
+        args.signal?.addEventListener('abort', () => { done = true; wake?.(); });
+        return (async function* () { while (!done) { if (queue.length) yield queue.shift(); else await new Promise((r) => { wake = r; }); } })();
+      },
+    },
+  };
+  const stop = await setupTrim(ctx);
+  // Constant length and over-cap tokens: neither shrinkage nor pressure relief can clear inFlight.
+  const turn = async () => {
+    const messages = Array.from({ length: 16 }, (_, i) => ({
+      id: `m-${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: [{ type: 'text', text: `turn ${i}` }],
+      ...(i === 15 ? { info: { role: 'assistant', tokens: { input: 400_000, output: 1000 } } } : {}),
+    }));
+    await contextCb({ sessionID: 's-int', model: { providerID: 'p', id: 'm' }, tools: {}, system: [], messages });
+    await new Promise((r) => setTimeout(r, 10));
+  };
+
+  await turn();
+  assert.equal(compactCalls.length, 1);
+  assert.ok(subscribedTypes.includes('session.execution.interrupted'), 'must subscribe to session.execution.interrupted');
+
+  queue.push({ type: 'session.execution.interrupted', data: { sessionID: 's-int' } });
+  wake?.();
+  await new Promise((r) => setTimeout(r, 20));
+
+  await turn();
+  await turn();
+  assert.equal(compactCalls.length, 1, 'interrupt must not reset the 3-turn cooldown');
+  await turn();
+  assert.equal(compactCalls.length, 2, 'interrupted compaction must not stay inFlight for 120s');
+
+  await stop();
+});
+
 test('Step 16c: trim_expand / vault enforces query-time retentionDays on hasVault/getVault/listVault, strict 50000 maxChars cap, and redaction boundaries', async () => {
   const DAY = 86_400_000;
   const now = Date.now();
@@ -2157,4 +2216,27 @@ test('Step 20d: opt-in trim_reduce tool queues cache-safe/immediate drops while 
   assert.match(msgs[3].content[0].result.value, /^instructions /, 'protected AGENTS.md must NEVER be pruned');
   assert.match(msgs[5].content[0].result.value, /^active code /, 'non-matching recent read must remain');
   await stopOn();
+});
+
+test('Step 20d-2: trim_reduce rethrows the host abort reason', async () => {
+  let reduceTool: any;
+  const stop = await setupTrim({
+    options: { reduceTool: true, tui: { enabled: false }, memory: { enabled: false } },
+    tool: {
+      hook: async () => ({ dispose: async () => {} }),
+      transform: async (fn: any) => { fn({ add: (t: any) => { if (t.name === 'trim_reduce') reduceTool = t; } }); return { dispose: async () => {} }; },
+    },
+    session: { hook: async () => ({ dispose: async () => {} }) },
+  });
+  const run = (reason: unknown) => {
+    const controller = new AbortController();
+    controller.abort(reason);
+    return reduceTool.execute({ scope: 'older_tools' }, { sessionID: 'sr-abort', signal: controller.signal });
+  };
+
+  const reason = new Error('host-aborted');
+  await assert.rejects(run(reason), (err) => err === reason);
+  await assert.rejects(run('session stopped'), { message: 'session stopped' });
+  await assert.rejects(run(''), { message: 'Cancelled' });
+  await stop();
 });
