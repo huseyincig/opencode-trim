@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.4 — 2026-12-30
+
+- **Desktop collapsible sections (`gui-experimental/views.js`):** `Details` and `Settings` now pass their content to `ui.collapsible` even when collapsed, with `arrow: "end"` and leading icons (`bullet-list`, `settings-gear`), so Rune Desktop renders the disclosure chevron in both states. `Settings` shows its `Reload plugin` / `Custom` header badge while collapsed.
+- **Context limit presets (`gui-experimental/views.js`):** `Fixed` is now `120k`, `180k`, `250k`, `400k`, `600k`, `850k`, `Full`; `Model %` is now `25%`, `33%`, `45%`, `60%`, `75%`, `85%`, `95%`.
+- **Desktop reload wording (`gui-experimental/locales/{en,tr}.json`, `README.md`):** Removed the non-existent Desktop `Ctrl+R` shortcut. The badge now reads `Reload plugin` / `Eklentiyi yenile`, and the hint says changes take effect after toggling the plugin off and on, or restarting OpenCode.
+- **Verification (Node `26.15.1`):** `993 / 993` tests passing across `68` test files, including `94` Desktop GUI tests in `test/gui-experimental.test.ts` (`npm run check`, including `gui-experimental/tsconfig.json`; `212` files syntax-checked, `17` mesh SHA-256 files at `rev 1.0.0`, `0` circular imports across `96` `src/` TypeScript files), `npm run pack:dry` (`335` files, `bundled: []`). Desktop GUI-only patch: no server, compression, or pruning engine changes.
+
 ## 0.15.3 — 2026-12-30
 
 - **Memory / Vault and TAME controls in Desktop `Settings` (`src/runtime-settings.ts`, `src/stats-rpc.ts`, `src/stats.ts`, `src/plugin.ts`, `gui-experimental/`):**

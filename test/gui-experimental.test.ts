@@ -276,7 +276,7 @@ test("hydrates from the snapshot RPC and adapts to compact, narrow and wide pane
   for (const width of [340, 420, 519, 520, 560, 679, 680, 900]) {
     const tree = h.render(width)
     const text = texts(tree)
-    for (const part of ["Trim", "v0.15.3", "Healthy", "50k / 160k", "31%", "full limit 200k", "Stable", "Summaries"]) {
+    for (const part of ["Trim", "v0.15.4", "Healthy", "50k / 160k", "31%", "full limit 200k", "Stable", "Summaries"]) {
       assert.ok(text.includes(part), `${width}: ${part}`)
     }
     assert.doesNotMatch(text, /[a-z]+\.[a-z]+[A-Z]|\{\{|undefined|NaN|\[object/, String(width))
@@ -313,15 +313,19 @@ test("the host's native usage wins over the plugin estimate", async () => {
   assert.doesNotMatch(text, /Estimated/)
 })
 
-test("details are open by default, collapsible and built only when expanded", async () => {
+test("details are open by default and keep their body and chevron when collapsed", async () => {
   const h = await hydrated()
   let details = find(h.render(), "details")
   assert.equal(details.props.open, true)
+  assert.deepEqual([details.props.arrow, details.props.icon], ["end", "bullet-list"])
   assert.match(texts(details), /grep/)
   details.props.onToggle({ open: false })
   details = find(h.render(), "details")
   assert.equal(details.props.open, false)
-  assert.equal(details.children.length, 0)
+  assert.deepEqual([details.props.arrow, details.props.icon], ["end", "bullet-list"])
+  // Rune hides the disclosure chevron of a collapsible without children.
+  assert.equal(details.children.length, 1)
+  assert.match(texts(details), /grep/)
 })
 
 test("session events are coalesced, filtered to the routed session and never poll deltas", async () => {
@@ -887,7 +891,7 @@ test("normalizeSnapshot bounds the context cap settings", () => {
   assert.equal(engine({ hasOverrides: "yes" }).hasOverrides, null)
 })
 
-test("the settings card sits at the bottom, collapsed by default and built only when expanded", async () => {
+test("the settings card sits at the bottom, collapsed by default with its body and chevron", async () => {
   const h = await hydrated(snapshot({ engine: settingsEngine() }))
   const scroll = node(h, "scroll")
   assert.equal(scroll.children.at(-1).props.key, "settings")
@@ -895,15 +899,34 @@ test("the settings card sits at the bottom, collapsed by default and built only 
   assert.equal(card.type, "collapsible")
   assert.equal(card.props.title, EN["settings.title"])
   assert.equal(card.props.open, false)
-  assert.equal(card.children.length, 0)
+  assert.deepEqual([card.props.arrow, card.props.icon, card.props.badge], ["end", "settings-gear", undefined])
+  assert.equal(card.children.length, 1)
   card.props.onToggle({ open: true })
   card = node(h, "settings")
   assert.equal(card.props.open, true)
+  assert.deepEqual([card.props.arrow, card.props.icon], ["end", "settings-gear"])
   assert.ok(texts(card).includes(EN["settings.hint"]))
   card.props.onToggle({ open: false })
   card = node(h, "settings")
   assert.equal(card.props.open, false)
-  assert.equal(card.children.length, 0)
+  assert.equal(card.children.length, 1)
+})
+
+test("the settings header badge flags a pending restart or custom settings while collapsed", async () => {
+  const cases = [
+    [{ reloadRequired: true }, "settings.reloadBadge"],
+    [{ hasOverrides: true }, "settings.custom"],
+    [{ reloadRequired: true, hasOverrides: true }, "settings.reloadBadge"],
+  ] as const
+  for (const [engine, key] of cases) {
+    const h = await hydrated(snapshot({ engine: settingsEngine(engine) }))
+    for (const [locale, strings] of [["en", EN], ["tr", TR]] as const) {
+      h.setLocale(locale)
+      const card = node(h, "settings")
+      assert.equal(card.props.open, false)
+      assert.equal(card.props.badge, strings[key], `${locale}: ${key}`)
+    }
+  }
 })
 
 test("normalizeSnapshot defaults and bounds the memory, TAME and reload settings", () => {
@@ -975,8 +998,11 @@ test("the TAME segmented control configures each mode and ignores no-op or concu
 
 test("a pending reload is announced inside the Memory & TAME block in both locales", async () => {
   const expected = {
-    en: ["Reload (Ctrl+R)", "Memory / Vault and TAME changes take effect after reloading OpenCode (Ctrl+R)."],
-    tr: ["Yeniden yükle (Ctrl+R)", "Bellek / Vault ve TAME değişiklikleri OpenCode yeniden yüklendikten (Ctrl+R) sonra devreye girer."],
+    en: ["Reload plugin", "Memory / Vault and TAME changes take effect after toggling the plugin off and on, or restarting OpenCode."],
+    tr: ["Eklentiyi yenile", "Bellek / Vault ve TAME değişiklikleri eklenti kapatılıp açıldığında veya OpenCode yeniden başlatıldığında devreye girer."],
+  }
+  for (const strings of [EN, TR]) {
+    for (const key of ["settings.reloadBadge", "settings.reloadHint"]) assert.doesNotMatch(strings[key], /Ctrl\+R/i, key)
   }
   for (const locale of ["en", "tr"] as const) {
     const h = await settings({ reloadRequired: true })
@@ -1059,10 +1085,10 @@ test("fixed context presets highlight the active cap and clear the ratio", async
   assert.equal(node(h, "cap-mode").props.showLabels, true)
   assert.equal(node(h, "cap-presets", 340).props.cols, 2)
   assert.equal(node(h, "cap-presets", 420).props.cols, 3)
-  assert.deepEqual(presets(h).map((c: any) => c.props.text), ["128k", "200k", "250k", "400k", "512k", EN["settings.cap.full"]])
+  assert.deepEqual(presets(h).map((c: any) => c.props.text), ["120k", "180k", "250k", "400k", "600k", "850k", EN["settings.cap.full"]])
   assert.deepEqual(activePresets(h), ["250k"])
   assert.equal(node(h, "cap-preview"), null)
-  presets(h)[5].props.onPress()
+  presets(h)[6].props.onPress()
   assert.deepEqual(patches(h), [{ sessionID: "s1", contextWindowCap: 0, contextWindowRatioCap: null }])
   assert.ok(presets(h).every((c: any) => c.props.disabled))
   assert.deepEqual(activePresets(await settings({ contextWindowCap: 0 })), [EN["settings.cap.full"]])
@@ -1076,22 +1102,22 @@ test("the Model % tab reveals its presets before a ratio is picked and previews 
   openSettings(h)
   node(h, "cap-mode").props.onChange({ value: "percent" })
   assert.equal(node(h, "cap-mode").props.value, "percent")
-  assert.deepEqual(presets(h).map((c: any) => c.props.text), ["25%", "50%", "75%", "90%", "100%"])
+  assert.deepEqual(presets(h).map((c: any) => c.props.text), ["25%", "33%", "45%", "60%", "75%", "85%", "95%"])
   assert.deepEqual(activePresets(h), [])
   assert.equal(node(h, "cap-preview"), null)
   assert.equal(configureCalls(h).length, 0, "switching tabs changes nothing on the server")
 
   presets(h)[1].props.onPress()
-  assert.deepEqual(patches(h), [{ sessionID: "s1", contextWindowRatioCap: 0.5 }])
+  assert.deepEqual(patches(h), [{ sessionID: "s1", contextWindowRatioCap: 0.33 }])
   await h.reply(1, configured())
   assert.equal(node(h, "cap-mode").props.value, "percent", "no flash back while the refresh is pending")
-  await h.reply(2, ok(snapshot({ engine: settingsEngine({ contextWindowRatioCap: 0.5 }) })))
+  await h.reply(2, ok(snapshot({ engine: settingsEngine({ contextWindowRatioCap: 0.33 }) })))
   assert.equal(node(h, "cap-mode").props.value, "percent")
-  assert.deepEqual(activePresets(h), ["50%"])
-  assert.equal(node(h, "cap-preview").content, "50% × 1M = 500k")
+  assert.deepEqual(activePresets(h), ["33%"])
+  assert.equal(node(h, "cap-preview").content, "33% × 1M = 330k")
 
   node(h, "cap-mode").props.onChange({ value: "tokens" })
-  assert.equal(presets(h).length, 6)
+  assert.equal(presets(h).length, 7)
   assert.deepEqual(activePresets(h), [], "a ratio overrides the fixed cap")
   assert.equal(node(h, "cap-preview"), null)
 })
@@ -1111,8 +1137,8 @@ test("the tab override is dropped once a fixed cap change is confirmed", async (
   node(h, "cap-mode").props.onChange({ value: "tokens" })
   presets(h)[0].props.onPress()
   await h.reply(1, configured())
-  await h.reply(2, ok(snapshot({ engine: settingsEngine({ contextWindowCap: 128_000 }) })))
-  assert.deepEqual(activePresets(h), ["128k"])
+  await h.reply(2, ok(snapshot({ engine: settingsEngine({ contextWindowCap: 120_000 }) })))
+  assert.deepEqual(activePresets(h), ["120k"])
   await refreshWith(h, snapshot({ engine: settingsEngine({ contextWindowRatioCap: 0.75 }) }))
   assert.equal(node(h, "cap-mode").props.value, "percent", "follows the server again")
 })
@@ -1187,6 +1213,7 @@ test("the settings card is translated in both tabs and locales", async () => {
 // ---- Mock Rune host ----------------------------------------------------------------------------
 
 const EN: Record<string, string> = JSON.parse(read("locales/en.json"))
+const TR: Record<string, string> = JSON.parse(read("locales/tr.json"))
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
 const ok = (output: unknown) => ({ ok: true, status: 200, text: "", json: { output } })
 const event = (type: string, sessionID = "s1") => ({ type, serverId: "local", data: { sessionID } })

@@ -5,7 +5,7 @@
 const ui = require("@opencode/ui")
 const format = require("./format.js")
 
-const VERSION = "0.15.3"
+const VERSION = "0.15.4"
 
 /** @typedef {(key: string, args?: Record<string, any>) => string} Translate */
 /** @typedef {import("@opencode/ui").BadgeProps["variant"]} BadgeVariant */
@@ -75,8 +75,8 @@ const TOGGLES = /** @type {const} */ (["shell", "toolFiltering", "pruning", "aut
 const SUBAGENT_MODES = /** @type {const} */ (["emergency", "never", "always"])
 const CAP_MODES = /** @type {const} */ (["tokens", "percent"])
 const TAME_MODES = /** @type {const} */ (["off", "observe", "active"])
-const TOKEN_CAPS = Object.freeze([128_000, 200_000, 250_000, 400_000, 512_000, 0])
-const RATIO_CAPS = Object.freeze([0.25, 0.5, 0.75, 0.9, 1])
+const TOKEN_CAPS = Object.freeze([120_000, 180_000, 250_000, 400_000, 600_000, 850_000, 0])
+const RATIO_CAPS = Object.freeze([0.25, 0.33, 0.45, 0.6, 0.75, 0.85, 0.95])
 
 const FUNNEL = Object.freeze(
   /** @type {const} */ ([
@@ -672,13 +672,12 @@ function overhead(model) {
   ])
 }
 
+// Rune hides the disclosure chevron of a collapsible without children, so the body is passed even when closed.
 /** @param {any} model */
 const details = (model) =>
   ui.collapsible(
-    { ...FULL, key: "details", title: model.T("details.title"), open: model.detailsOpen, onToggle: model.onToggle },
-    model.detailsOpen
-      ? [grid("breakdown", model.layout, [topTools(model), overhead(model)]) ?? ui.text(model.T("details.empty"), HINT)]
-      : [],
+    { ...FULL, key: "details", title: model.T("details.title"), icon: "bullet-list", arrow: "end", open: model.detailsOpen, onToggle: model.onToggle },
+    [grid("breakdown", model.layout, [topTools(model), overhead(model)]) ?? ui.text(model.T("details.empty"), HINT)],
   )
 
 /** @param {any} model */
@@ -814,11 +813,23 @@ function settingsContent(model) {
 }
 
 /** @param {any} model */
-const settingsCard = (model) =>
-  ui.collapsible(
-    { ...FULL, key: "settings", title: model.T("settings.title"), open: model.settingsOpen, onToggle: model.onToggleSettings },
-    model.settingsOpen ? [settingsContent(model)] : [],
+function settingsCard(model) {
+  const { T, snapshot } = model
+  const { reloadRequired, hasOverrides } = snapshot.engine
+  return ui.collapsible(
+    {
+      ...FULL,
+      key: "settings",
+      title: T("settings.title"),
+      icon: "settings-gear",
+      arrow: "end",
+      badge: reloadRequired ? T("settings.reloadBadge") : hasOverrides ? T("settings.custom") : undefined,
+      open: model.settingsOpen,
+      onToggle: model.onToggleSettings,
+    },
+    [settingsContent(model)],
   )
+}
 
 /** @param {any} model */
 function body(model) {
