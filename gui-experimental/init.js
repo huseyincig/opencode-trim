@@ -54,6 +54,11 @@ module.exports = plugin.defineWindow((ctx) => {
   const Layout = ctx.GetService("Layout")
   const I18n = ctx.GetService("I18n")
   const Toast = ctx.GetService("Toast")
+  /** @type {DialogService | null} */
+  let Dialog = null
+  try {
+    Dialog = ctx.GetService("Dialog")
+  } catch {}
   const changed = ctx.CreateSignal()
 
   /** @type {Map<string, Entry>} */
@@ -67,11 +72,12 @@ module.exports = plugin.defineWindow((ctx) => {
   let freshnessBusy = false
   /** @type {Contribution} */
   let command
-  /** @type {Contribution | null} */
-  let titlebar = null
   let disposed = false
   let revision = 0
-  let detailsOpen = false
+  let detailsOpen = true
+  // An update replaces the installed package for every session, so both guards span the whole plugin.
+  let updateRequested = false
+  let updating = false
 
   /** @type {I18nService["T"]} */
   const T = (key, args) => I18n.T(key, args)
@@ -79,11 +85,10 @@ module.exports = plugin.defineWindow((ctx) => {
   const redraw = () => {
     revision++
     changed.Fire()
-    titlebar?.Refresh()
   }
 
   // A session moved to another directory is answered by another plugin instance, so it gets its own entry.
-  /** @param {Session} session */
+  /** @param {{ serverId: string, id: string, directory: string }} session */
   const keyOf = (session) => `${session.serverId}\n${session.id}\n${session.directory}`
 
   /** @param {Session} session @returns {Entry} */
@@ -145,12 +150,12 @@ module.exports = plugin.defineWindow((ctx) => {
     })
   }
 
-  /** @param {Session} session @param {"snapshot" | "flush"} method */
-  const call = (session, method) =>
-    Server.RpcAsync(RPC, method, { sessionID: session.id }, { server: session.serverId, directory: session.directory, timeout: 15 })
+  /** @param {Session} session @param {"snapshot" | "flush" | "update"} method */
+  const call = (session, method, args = {}, timeout = 15) =>
+    Server.RpcAsync(RPC, method, { sessionID: session.id, ...args }, { server: session.serverId, directory: session.directory, timeout })
 
-  /** @param {Session} session */
-  async function fetchSnapshot(session) {
+  /** @param {Session} session @param {boolean} [forceRefresh] also re-check the registry for a newer version */
+  async function fetchSnapshot(session, forceRefresh = false) {
     const entry = entryFor(session)
     const generation = ++entry.generation
     entry.inFlight = true
@@ -161,7 +166,7 @@ module.exports = plugin.defineWindow((ctx) => {
     /** @type {ServerResponse<any> | null} */
     let response = null
     try {
-      response = await call(session, "snapshot")
+      response = await call(session, "snapshot", forceRefresh ? { refresh: true } : {})
     } catch {
       response = null
     }
@@ -239,7 +244,79 @@ module.exports = plugin.defineWindow((ctx) => {
   /** @param {string} sid */
   function refresh(sid) {
     const session = Sessions.Routed()
-    if (!disposed && session?.id === sid) void fetchSnapshot(session)
+    if (!disposed && session?.id === sid) void fetchSnapshot(session, true)
+  }
+
+  /** @param {Entry} entry @param {{ updateAvailable: boolean, restartRequired?: boolean }} patch */
+  function patchUpdate(entry, patch) {
+    if (!entry.snapshot?.pluginUpdate) return
+    entry.snapshot = { ...entry.snapshot, pluginUpdate: { ...entry.snapshot.pluginUpdate, ...patch } }
+    // A snapshot still in flight predates this result and would bring the button back.
+    entry.generation++
+    entry.inFlight = false
+  }
+
+  /** @param {string} sid */
+  async function updatePlugin(sid) {
+    const session = Sessions.Routed()
+    if (disposed || updateRequested || session?.id !== sid) return
+    const entry = entries.get(keyOf(session))
+    const update = entry?.snapshot?.pluginUpdate
+    if (!entry || !update?.updateAvailable || update.installKind === "source") return
+    const { current, latest } = update
+    if (update.pinnedSpec) {
+      Toast.Info(T("update.pinnedTitle"), T("update.pinnedBody", { spec: format.sanitizeToastText(update.pinnedSpec), latest }))
+      return
+    }
+    // Installing is never done without an explicit confirmation.
+    if (typeof Dialog?.ConfirmAsync !== "function") {
+      Toast.Error(T("update.failedTitle"), T("update.noDialog"))
+      return
+    }
+
+    updateRequested = true
+    try {
+      const accepted = await Dialog
+        .ConfirmAsync({
+          title: T("update.confirmTitle"),
+          body: T("update.confirmBody", { current, latest }),
+          confirmLabel: T("update.confirm"),
+          cancelLabel: T("update.cancel"),
+        })
+        .catch(() => false)
+      if (!accepted || disposed || !isRouted(session)) return
+
+      updating = true
+      redraw()
+      /** @type {ServerResponse<any> | null} */
+      let response = null
+      try {
+        response = await call(session, "update", { confirm: true }, 180)
+      } catch {
+        response = null
+      }
+      if (disposed || !isRouted(session)) return
+
+      const result = response?.ok ? output(response) : null
+      const message = format.sanitizeToastText(result?.message)
+      if (result?.status === "in_progress") {
+        Toast.Info(T("panel.title"), message)
+      } else if (!result?.ok) {
+        Toast.Error(T("update.failedTitle"), message || T("update.failedFallback"))
+      } else if (result.status === "up_to_date" && !result.restartRequired) {
+        patchUpdate(entry, { updateAvailable: false })
+        Toast.Info(T("update.upToDate"))
+      } else if (result.status === "updated" || result.restartRequired) {
+        patchUpdate(entry, { updateAvailable: false, restartRequired: true })
+        Toast.Success(T("update.successTitle"), T("update.reloadHelp"))
+      } else {
+        Toast.Info(T("panel.title"), message)
+      }
+    } finally {
+      updateRequested = false
+      updating = false
+      if (!disposed) redraw()
+    }
   }
 
   /** @param {string} sid */
@@ -305,7 +382,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const version = [
       sid,
       layout.compact,
-      layout.wide,
+      layout.hero,
+      layout.grid,
       layout.kpiColumns,
       revision,
       changed.Version(),
@@ -313,6 +391,7 @@ module.exports = plugin.defineWindow((ctx) => {
       native.tokens,
       native.limit,
       stale,
+      updating,
       I18n.Locale().id,
     ].join("|")
 
@@ -330,9 +409,14 @@ module.exports = plugin.defineWindow((ctx) => {
         health: format.health(usage.ratio, usage.over, snapshot?.engine.thresholds),
         stale,
         detailsOpen,
+        updating,
         flushDisabled: !sid || status === "unavailable" || !!entry?.flushing || snapshot?.engine.pruning === false,
+        onUpdate: view.Handler(() => void updatePlugin(sid)),
         onRefresh: view.Handler(() => refresh(sid)),
         onFlush: view.Handler(() => void flush(sid)),
+        onContext: view.Handler(() => {
+          if (sid) Layout.OpenPanel("context:main", { sessionId: sid, transition: "default" })
+        }),
         onToggle: view.Handler((event) => {
           detailsOpen = event.open ?? !detailsOpen
           redraw()
@@ -372,25 +456,31 @@ module.exports = plugin.defineWindow((ctx) => {
   }
   addCommand()
 
-  titlebar =
-    typeof ctx.AddTitlebarItem === "function"
-      ? ctx.AddTitlebarItem({
-          id: "trim-toggle",
-          alwaysInTitlebar: true,
-          show: () => {
-            changed.Version()
-            const routed = Sessions.Routed()
-            if (!routed) return null
-            return {
-              label: T("panel.title"),
-              title: T("command.toggle"),
-              icon: "window-analytics",
-              pressed: isVisible(routed),
-            }
-          },
-          run: togglePanel,
-        })
-      : null
+  ctx.AddSlot({
+    id: "trim-header",
+    at: "session.header",
+    order: 20,
+    render(view, props) {
+      const sid = props.sessionId
+      if (!sid) return null
+      changed.Version()
+      const session = Sessions.Get(sid)
+      const serverId = props.server ?? session?.serverId
+      const directory = props.directory ?? session?.directory
+      const entry = serverId && directory ? entries.get(keyOf({ serverId, id: sid, directory })) : undefined
+      return views.headerButton({
+        T,
+        compact: !!props.compact,
+        visible: Layout.PanelState(PANEL, sid) === "visible",
+        saved: entry?.snapshot ? format.savings(entry.snapshot).chars : null,
+        onPress: view.Handler(() => {
+          Layout.TogglePanel(PANEL, { sessionId: sid, transition: "default" })
+          redraw()
+          scheduleSoon()
+        }),
+      })
+    },
+  })
 
   // Only the command is replaced: withdrawing the panel would close an open tab.
   I18n.Changed.Connect(() => {

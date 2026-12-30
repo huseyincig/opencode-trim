@@ -12,12 +12,60 @@ export declare const TRIM_STATS_RPC: {
                         minLength: number;
                         maxLength: number;
                     };
+                    refresh: {
+                        type: string;
+                    };
                 };
                 required: string[];
                 additionalProperties: boolean;
             };
             output: {
                 type: string;
+            };
+        };
+        update: {
+            input: {
+                type: string;
+                properties: {
+                    sessionID: {
+                        type: string;
+                        minLength: number;
+                        maxLength: number;
+                    };
+                    confirm: {
+                        type: string;
+                    };
+                };
+                required: string[];
+                additionalProperties: boolean;
+            };
+            output: {
+                type: string;
+                properties: {
+                    ok: {
+                        type: string;
+                    };
+                    status: {
+                        type: string;
+                    };
+                    current: {
+                        type: string;
+                    };
+                    latest: {
+                        type: string;
+                    };
+                    restartRequired: {
+                        type: string;
+                    };
+                    command: {
+                        type: string;
+                    };
+                    message: {
+                        type: string;
+                    };
+                };
+                required: string[];
+                additionalProperties: boolean;
             };
         };
         flush: {

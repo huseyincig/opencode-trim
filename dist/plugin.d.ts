@@ -4,7 +4,7 @@ import { compactReadEnvelope, effectiveToolOptions, processToolEvent } from './t
 export { ToolDedupeRing, SessionWorkingState, pruneEditDiagnostics, effectiveToolOptions, compactReadEnvelope, processToolEvent, };
 export type { ActiveFileEntry, OpenErrorEntry, WorkingStateSnapshot, PrunedDiagnosticsResult, };
 /**
- * This plugin never calls a model, writes a database, spawns a process,
- * creates a tool, adds a prompt, or edits the user's OpenCode configuration.
+ * The engine never calls a model, adds a prompt, or edits the user's OpenCode configuration.
+ * The only process it starts is the OpenCode CLI, for a plugin update the user confirmed.
  */
 export declare function setupTrim(ctx: any): Promise<() => Promise<void>>;

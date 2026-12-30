@@ -311,6 +311,34 @@ test('tui enabled with pruning disabled: stats-only context hook records context
   await stop();
 });
 
+test('RPC contract: snapshot accepts refresh and update requires confirmation', () => {
+  assert.deepEqual(TRIM_STATS_RPC.methods.snapshot.input.properties.refresh, { type: 'boolean' });
+  assert.deepEqual(TRIM_STATS_RPC.methods.snapshot.input.required, ['sessionID']);
+  assert.equal(TRIM_STATS_RPC.methods.snapshot.input.additionalProperties, false);
+  assert.deepEqual(TRIM_STATS_RPC.methods.update.input.required, ['sessionID', 'confirm']);
+  assert.equal(TRIM_STATS_RPC.methods.update.input.additionalProperties, false);
+  assert.deepEqual(TRIM_STATS_RPC.methods.update.output.required, ['ok', 'status', 'message']);
+});
+
+// The repository root is a git checkout, so these never reach the registry or start a process.
+test('snapshot carries pluginUpdate and update is wired, validated and cancelled on dispose', async () => {
+  const h = harness({ ...BASE, tui: { enabled: true } });
+  const stop = await setupTrim(h.ctx);
+  const s = await h.handlers.snapshot({ sessionID: 's1', refresh: true });
+  assert.equal(s.sessionID, 's1');
+  assert.equal(s.pluginUpdate.installKind, 'source');
+  assert.equal(s.pluginUpdate.updateAvailable, false);
+  assert.match(s.pluginUpdate.current, /^\d+\.\d+\.\d+$/);
+  assert.equal((await h.handlers.update({ sessionID: 's1', confirm: true })).status, 'unsupported');
+  for (const bad of [undefined, {}, { sessionID: 's1' }, { sessionID: 's1', confirm: false }, { sessionID: '', confirm: true }, { sessionID: 'x'.repeat(513), confirm: true }]) {
+    const out = await h.handlers.update(bad);
+    assert.equal(out.ok, false);
+    assert.equal(out.status, 'failed');
+  }
+  await stop();
+  assert.match((await h.handlers.update({ sessionID: 's1', confirm: true })).message, /cancelled/);
+});
+
 test('RPC snapshot handler tolerates bad input', async () => {
   const h = harness({ ...BASE, tui: { enabled: true } });
   const stop = await setupTrim(h.ctx);

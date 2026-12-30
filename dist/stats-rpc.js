@@ -9,11 +9,33 @@ export const TRIM_STATS_RPC = {
         snapshot: {
             input: {
                 type: 'object',
-                properties: { sessionID: { type: 'string', minLength: 1, maxLength: 512 } },
+                properties: { sessionID: { type: 'string', minLength: 1, maxLength: 512 }, refresh: { type: 'boolean' } },
                 required: ['sessionID'],
                 additionalProperties: false,
             },
             output: { type: 'object' },
+        },
+        update: {
+            input: {
+                type: 'object',
+                properties: { sessionID: { type: 'string', minLength: 1, maxLength: 512 }, confirm: { type: 'boolean' } },
+                required: ['sessionID', 'confirm'],
+                additionalProperties: false,
+            },
+            output: {
+                type: 'object',
+                properties: {
+                    ok: { type: 'boolean' },
+                    status: { type: 'string' },
+                    current: { type: 'string' },
+                    latest: { type: 'string' },
+                    restartRequired: { type: 'boolean' },
+                    command: { type: 'string' },
+                    message: { type: 'string' },
+                },
+                required: ['ok', 'status', 'message'],
+                additionalProperties: false,
+            },
         },
         flush: {
             input: {

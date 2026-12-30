@@ -207,7 +207,7 @@ test("every health icon is a built-in host icon", () => {
   for (const ratio of [null, 0.1, 0.7, 0.9]) assert.ok(builtins.has(f.health(ratio).icon), f.health(ratio).icon)
 })
 
-test("registers one panel, one session command and one titlebar toggle", () => {
+test("registers one panel, one session command and one session header slot", () => {
   const h = host()
   assert.equal(h.panels.length, 1)
   const { render, onFocus, ...panel } = h.panels[0]
@@ -227,6 +227,10 @@ test("registers one panel, one session command and one titlebar toggle", () => {
   assert.equal(command.requiresSession, true)
   run()
   assert.deepEqual(h.toggled, [["trim", { transition: "default" }]])
+  assert.equal(h.slots.length, 1)
+  const { render: draw, ...slot } = h.slots[0]
+  assert.deepEqual(slot, { id: "trim-header", at: "session.header", order: 20 })
+  assert.doesNotMatch(read("init.js"), /AddTitlebarItem/)
 })
 
 test("no RPC runs while the panel is closed, listed or selected but hidden", async () => {
@@ -269,21 +273,33 @@ test("hydrates from the snapshot RPC and adapts to compact, narrow and wide pane
   ])
   assert.match(texts(h.render()), /Loading/)
   await h.reply(0, ok(snapshot()))
-  for (const width of [340, 420, 900]) {
+  for (const width of [340, 420, 519, 520, 560, 679, 680, 900]) {
     const tree = h.render(width)
     const text = texts(tree)
-    for (const part of ["Trim", "v0.15.0", "Healthy", "50k / 160k", "31%", "full limit 200k", "Stable", "Summaries"]) {
+    for (const part of ["Trim", "v0.15.1", "Healthy", "50k / 160k", "31%", "full limit 200k", "Stable", "Summaries"]) {
       assert.ok(text.includes(part), `${width}: ${part}`)
     }
     assert.doesNotMatch(text, /[a-z]+\.[a-z]+[A-Z]|\{\{|undefined|NaN|\[object/, String(width))
-    assert.equal(find(tree, "kpis").props.cols, width >= 540 ? 4 : 2)
-    assert.equal(find(tree, "columns") !== null, width >= 860)
+    assert.equal(find(tree, "kpis").props.cols, width >= 560 ? 4 : 2)
+    assert.equal(find(tree, "columns"), null, "one vertical flow at every width")
+    assert.deepEqual(
+      find(tree, "scroll").children.map((c: any) => c.props.key),
+      ["context", "kpis", "activity", "memory", "details"],
+    )
+    assert.equal(find(tree, "hero").type, width >= 520 ? "row" : "col")
+    assert.equal(find(tree, "activity").props.cols, width >= 680 ? 2 : undefined)
+    assert.equal(find(tree, "breakdown").props.cols, width >= 680 ? 2 : undefined)
+    if (width >= 680) {
+      assert.equal(find(tree, "activity").props.align, "stretch")
+      assert.equal(find(tree, "breakdown").props.align, "stretch")
+    }
     assert.equal(find(tree, "refresh").type, width < 380 ? "iconButton" : "button")
     assert.equal(find(tree, "scroll").props.scrollY, true)
     assert.equal(tree.props.clip, true)
     assert.equal(tree.props.minW, 0)
     const bar = find(tree, "composition")
     assert.deepEqual(plain(bar.children.map((c: any) => c.props.w)), ["20%", "30%", "50%"])
+    assert.deepEqual(plain(bar.children.map((c: any) => c.props.fill)), ["status-danger", "status-info", "status-success"])
   }
 })
 
@@ -297,15 +313,15 @@ test("the host's native usage wins over the plugin estimate", async () => {
   assert.doesNotMatch(text, /Estimated/)
 })
 
-test("details are built only when expanded", async () => {
+test("details are open by default, collapsible and built only when expanded", async () => {
   const h = await hydrated()
   let details = find(h.render(), "details")
-  assert.equal(details.props.open, false)
-  assert.equal(details.children.length, 0)
-  details.props.onToggle({ open: true })
-  details = find(h.render(), "details")
   assert.equal(details.props.open, true)
   assert.match(texts(details), /grep/)
+  details.props.onToggle({ open: false })
+  details = find(h.render(), "details")
+  assert.equal(details.props.open, false)
+  assert.equal(details.children.length, 0)
 })
 
 test("session events are coalesced, filtered to the routed session and never poll deltas", async () => {
@@ -733,7 +749,11 @@ function host({
   state = "visible",
   usage = null,
   limit = 200_000,
-}: { state?: string; usage?: Record<string, number> | null; limit?: number } = {}) {
+  dialog = true,
+}: { state?: string; usage?: Record<string, number> | null; limit?: number; dialog?: boolean } = {}) {
+  const confirms: Array<{ spec: any; resolve: (v: unknown) => void; reject: (e: unknown) => void }> = []
+  const toast = (kind: string) => (title: string, body?: string) =>
+    void toasts.push(body === undefined ? [kind, title] : [kind, title, body])
   const session = {
     id: "s1",
     serverId: "local",
@@ -760,8 +780,8 @@ function host({
   let localeId = "en"
   const panels: any[] = []
   const commands: any[] = []
-  const titlebarItems: any[] = []
-  let titlebarRefreshes = 0
+  const slots: any[] = []
+  const opened: any[] = []
   const toggled: any[] = []
   const toasts: any[] = []
   const calls: Array<{ args: any[]; resolve: (v: unknown) => void; reject: (e: unknown) => void }> = []
@@ -798,6 +818,7 @@ function host({
     Layout: {
       PanelState: () => state,
       TogglePanel: (...args: any[]) => void toggled.push(args),
+      OpenPanel: (...args: any[]) => void opened.push(args),
     },
     I18n: {
       T: (key: string, args: Record<string, unknown> = {}) =>
@@ -805,11 +826,12 @@ function host({
       Locale: () => ({ id: localeId }),
       Changed: signals.locale,
     },
-    Toast: {
-      Success: (title: string) => void toasts.push(["Success", title]),
-      Info: (title: string) => void toasts.push(["Info", title]),
-      Error: (title: string) => void toasts.push(["Error", title]),
-    },
+    Toast: { Success: toast("Success"), Info: toast("Info"), Error: toast("Error") },
+  }
+  if (dialog) {
+    services.Dialog = {
+      ConfirmAsync: (spec: any) => new Promise((resolve, reject) => void confirms.push({ spec, resolve, reject })),
+    }
   }
   const ctx = {
     GetService: (name: string) => {
@@ -817,10 +839,7 @@ function host({
       return services[name]
     },
     AddPanel: (spec: any) => void panels.push(spec),
-    AddTitlebarItem: (spec: any) => {
-      titlebarItems.push(spec)
-      return { Withdraw: () => void titlebarItems.splice(titlebarItems.indexOf(spec), 1), Refresh: () => void titlebarRefreshes++ }
-    },
+    AddSlot: (spec: any) => void slots.push(spec),
     AddCommand: (spec: any) => {
       commands.push(spec)
       return { Withdraw: () => void commands.splice(commands.indexOf(spec), 1), Refresh: () => {} }
@@ -859,11 +878,19 @@ function host({
     signals,
     panels,
     commands,
-    titlebarItems,
-    titlebarRefreshes: () => titlebarRefreshes,
+    slots,
+    opened,
+    header: (props: Record<string, unknown> = {}): any =>
+      slots[0].render(view, { sessionId: "s1", directory: "/work", server: "local", active: true, compact: false, ...props }),
     toggled,
     toasts,
     calls,
+    confirms,
+    async confirm(value: unknown, index = confirms.length - 1) {
+      assert.ok(confirms[index], `no confirm ${index}`)
+      confirms[index].resolve(value)
+      await settle()
+    },
     fired: () => fired,
     builds: () => builds,
     route(next: any) {
@@ -901,36 +928,462 @@ async function hydrated(data: unknown = snapshot()) {
   return h
 }
 
-test("titlebar toggle item shows for a routed session, reflects panel visibility, localizes and toggles the panel", async () => {
-  const h = host()
-  assert.equal(h.titlebarItems.length, 1)
-  const item = h.titlebarItems[0]
-  assert.equal(item.id, "trim-toggle")
-  assert.equal(item.alwaysInTitlebar, true)
+// ---- Session header slot ------------------------------------------------------------------------
 
-  // Hidden when no session is routed so Home/Settings chrome stays uncluttered.
-  h.route(null)
-  assert.equal(item.show(), null)
+test("the header slot draws nothing without a session and never calls the server", async () => {
+  const h = host({ state: "closed" })
+  assert.equal(h.header({ sessionId: undefined }), null)
+  h.header()
+  h.header({ compact: true })
+  await h.tick()
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.fired(), 0)
+})
 
-  // Visible with pressed=true when routed session has panel visible.
-  h.route(h.session)
-  h.show("visible")
-  assert.deepEqual(plain(item.show()), {
-    label: EN["panel.title"],
-    title: EN["command.toggle"],
-    icon: "window-analytics",
-    pressed: true,
-  })
-
-  // Reflects closed state and toggles panel on click.
+test("the header button shows real cached savings only, per session identity", async () => {
+  const cold = host()
+  assert.equal(cold.header().props.text, "Trim")
+  const h = await hydrated()
+  const button = h.header()
+  assert.equal(button.type, "button")
+  assert.equal(button.props.text, "Trim · -9k")
+  assert.equal(button.props.variant, "neutral")
+  assert.equal(button.props.size, "small")
+  assert.equal(button.props.icon, "window-analytics")
+  assert.equal(button.props.help, EN["command.toggle"])
+  assert.equal(h.header({ directory: "/elsewhere" }).props.text, "Trim")
+  assert.equal(h.header({ server: "remote" }).props.text, "Trim")
   h.show("closed")
-  assert.equal(item.show().pressed, false)
-  const beforeRefreshes = h.titlebarRefreshes()
-  item.run()
-  assert.deepEqual(plain(h.toggled), [["trim", { transition: "default" }]])
-  assert.ok(h.titlebarRefreshes() > beforeRefreshes)
+  assert.equal(h.header().props.variant, "ghost")
+  const zero = await hydrated(snapshot({ shell: {}, pruning: { known: true, totalRemovedChars: 0 }, memory: {} }))
+  assert.equal(zero.header().props.text, "Trim")
+})
 
-  // Re-localizes tooltip on I18n.Changed.
-  h.setLocale("tr")
-  assert.equal(item.show().title, JSON.parse(read("locales/tr.json"))["command.toggle"])
+test("the compact header is an icon button and both forms toggle the panel for their session", async () => {
+  const h = host({ state: "closed" })
+  h.signals.routed.fire(h.session)
+  await h.tick()
+  const compact = h.header({ compact: true })
+  assert.equal(compact.type, "iconButton")
+  assert.equal(compact.props.icon, "window-analytics")
+  assert.equal(compact.props.label, EN["panel.title"])
+  assert.equal(compact.props.help, EN["command.toggle"])
+  const before = h.fired()
+  h.show("visible")
+  compact.props.onPress()
+  h.header().props.onPress()
+  assert.deepEqual(plain(h.toggled), Array(2).fill(["trim", { sessionId: "s1", transition: "default" }]))
+  assert.ok(h.fired() > before)
+  await h.tick()
+  assert.equal(h.calls.length, 1)
+})
+
+// ---- Context link, telemetry and visual blocks -------------------------------------------------
+
+test("the context button opens the host context panel and needs a session", async () => {
+  const h = await hydrated()
+  const button = find(h.render(), "open-context")
+  assert.equal(button.props.text, EN["action.context"])
+  assert.equal(button.props.disabled, false)
+  button.props.onPress()
+  assert.deepEqual(plain(h.opened), [["context:main", { sessionId: "s1", transition: "default" }]])
+})
+
+test("normalizeSnapshot preserves every emitted telemetry field and bounds live shell items", () => {
+  const f = load("format.js")
+  const raw = rich()
+  const snap = f.normalizeSnapshot(raw)
+  for (const section of ["engine", "shell", "filtering", "pruning", "compaction", "memory"] as const) {
+    for (const key of Object.keys(raw[section])) assert.ok(key in snap[section], `${section}.${key}`)
+  }
+  for (const key of Object.keys(raw.memory.tame)) assert.ok(key in snap.memory.tame, `tame.${key}`)
+  assert.equal(snap.context.source, "event-model")
+  assert.equal(snap.context.media, true)
+  assert.equal(snap.shell.activeItems.length, 3)
+  assert.deepEqual(plain(snap.shell.activeItems[1]), { label: "shell", elapsedMs: 0, state: "running", duplicate: false })
+  assert.equal(snap.pruning.lastReason, "subagent-protected")
+  const empty = f.normalizeSnapshot({})
+  assert.deepEqual([empty.shell.active, empty.shell.activeItems.length, empty.memory.recalls, empty.context.media], [null, 0, null, null])
+})
+
+test("the hero card draws the context ring, threshold pills and prompt cache", async () => {
+  const h = await hydrated()
+  const card = find(h.render(), "context")
+  const ring = find(card, "context-ring")
+  assert.equal(ring.type, "progressCircle")
+  assert.equal(ring.props.percentage, 31)
+  assert.equal(ring.props.progress, "status-success")
+  const used = find(card, "context-used")
+  assert.equal(used.type, "metric")
+  assert.deepEqual([used.props.value, used.props.tabular, used.props.animate], [50_000, true, true])
+  assert.deepEqual(find(card, "thresholds").children.slice(1).map((c: any) => c.props.text), ["65%", "85%", "94%"])
+  assert.equal(find(card, "cache-ring").props.percentage, 80)
+  assert.match(texts(find(card, "cache")), /Stable/)
+  const unmeasured = await hydrated(snapshot({ context: {}, cache: {} }))
+  assert.equal(find(unmeasured.render(), "context-ring"), null)
+  assert.equal(find(unmeasured.render(), "cache-ring"), null)
+})
+
+test("KPI tiles animate measured numbers and show a dash for unmeasured ones", async () => {
+  const h = await hydrated(rich())
+  const kpis = find(h.render(), "kpis")
+  assert.deepEqual(kpis.children.map((c: any) => c.props.key), ["saved", "drops", "compactions", "session"])
+  assert.equal(find(kpis, "drops").children[1].props.value, 7)
+  assert.match(texts(find(kpis, "drops")), /Subagent protected/)
+  const empty = await hydrated({ sessionID: "s1" })
+  for (const tile of find(empty.render(), "kpis").children) assert.equal(tile.children[1].type, "text")
+})
+
+test("the pipeline card splits savings by stage and reports engine status", async () => {
+  const h = await hydrated(rich())
+  const card = find(h.render(), "pipeline")
+  assert.deepEqual(
+    ["shell", "filter", "prune"].map((k) => find(card, `bar-${k}`).props.value),
+    [25, 25, 50],
+  )
+  assert.match(texts(find(card, "stage-shell")), /10 runs/)
+  assert.match(texts(find(card, "stage-prune")), /7 drops/)
+  const pills = find(card, "engine").children
+  assert.deepEqual(pills.map((p: any) => p.props.key), ["shell", "filter", "prune", "autoCompact", "vault", "tame"])
+  assert.equal(pills[1].props.variant, "neutral")
+  assert.equal(pills[1].props.label, "Filter: Off")
+  assert.equal(pills[0].props.variant, "success")
+
+  const persisted = await hydrated({
+    sessionID: "s1",
+    memory: { sessionShellSavedChars: 100, sessionFilterSavedChars: 100, sessionPruneSavedChars: 200 },
+  })
+  assert.equal(find(persisted.render(), "bar-prune").props.value, 50)
+})
+
+test("compaction, live shell and memory cards appear only with real data", async () => {
+  const h = await hydrated(rich())
+  const tree = h.render()
+  const compaction = texts(find(tree, "compaction"))
+  for (const part of ["80k → 20k", "−75%", "2 auto", "1 manual", "1 failed", "Effective"]) {
+    assert.ok(compaction.includes(part), part)
+  }
+  assert.equal(find(tree, "compaction-bar").props.value, 25)
+  const shell = texts(find(tree, "shell-activity"))
+  for (const part of ["npm test", "1m", "Stale", "Duplicate"]) assert.ok(shell.includes(part), part)
+  assert.equal(find(tree, "recall-bar").props.value, 75)
+  const memory = texts(find(tree, "memory"))
+  for (const part of ["10 candidates", "6 accepted", "2 rejected", "1 linked", "1 conflicts", "4.1kB"]) {
+    assert.ok(memory.includes(part), part)
+  }
+  assert.deepEqual(find(tree, "funnel").children.map((c: any) => c.props.w), ["60%", "20%", "10%", "10%"])
+
+  const quiet = await hydrated(snapshot({ compaction: {}, memory: {} }))
+  for (const key of ["compaction", "shell-activity", "memory"]) assert.equal(find(quiet.render(), key), null, key)
+  const running = await hydrated(snapshot({ compaction: { running: true } }))
+  assert.match(texts(find(running.render(), "compaction")), /Running/)
+})
+
+test("details rank tool consumers and compare context overhead visually", async () => {
+  const h = await hydrated(rich())
+  const details = find(h.render(), "details")
+  assert.equal(find(details, "tool-bar-0").props.value, 80)
+  assert.equal(find(details, "tool-bar-1").props.value, 20)
+  const tools = texts(find(details, "top-tools"))
+  for (const part of ["#1", "grep", "80%", "#2", "read"]) assert.ok(tools.includes(part), part)
+  for (const key of ["system", "schema", "chat", "tools"]) assert.ok(find(details, `overhead-${key}`), key)
+  const overhead = texts(find(details, "overhead"))
+  for (const part of ["4 tools", "3.5 chars/tok", "Media"]) assert.ok(overhead.includes(part), part)
+  const empty = await hydrated({ sessionID: "s1" })
+  assert.ok(texts(find(empty.render(), "details")).includes(EN["details.empty"]))
+})
+
+test("every rendered icon is a built-in host icon and no label leaks a key in either locale", async () => {
+  const dts = readFileSync(join(root, "node_modules/@opencode/plugin/gui-experimental/opencode.d.ts"), "utf8")
+  const start = dts.indexOf("type BuiltinIconName =")
+  const builtins = new Set([...dts.slice(start, dts.indexOf(";", start)).matchAll(/"([^"]+)"/g)].map((m) => m[1]))
+  for (const file of ["init.js", "views.js", "format.js"]) {
+    for (const match of read(file).matchAll(/icon(?: = |: )"([^"]+)"/g)) assert.ok(builtins.has(match[1]), match[1])
+  }
+  const variants = [
+    rich(),
+    withUpdate(),
+    withUpdate({ updateAvailable: false, restartRequired: true }),
+    snapshot({ engine: { pruning: false }, cache: { policy: "off" } }),
+    rich({ compaction: { known: true, running: true, verification: "grew" }, cache: { policy: "bust", hitRate: 0 } }),
+    rich({ compaction: { known: true, verification: "under-reduced" }, memory: { enabled: true, error: "locked" } }),
+  ]
+  for (const locale of ["en", "tr"] as const) {
+    for (const data of variants) {
+      const h = await hydrated(data)
+      if (locale === "tr") h.setLocale("tr")
+      for (const tree of [h.render(360), h.render(900), h.header(), h.header({ compact: true })]) {
+        walk(tree, (node) => {
+          for (const icon of [node.props.icon, node.type === "icon" ? node.name : undefined]) {
+            if (icon !== undefined) assert.ok(builtins.has(icon), String(icon))
+          }
+          if (node.type === "metric") assert.ok(Number.isFinite(node.props.value))
+          if (node.type === "progressCircle") assert.ok(node.props.percentage >= 0 && node.props.percentage <= 100)
+        })
+        assert.doesNotMatch(
+          texts(tree),
+          /\b(action|badge|cache|compaction|context|details|engine|kpi|memory|pipeline|reason|shell|tame|update|verification)\.[a-z]|\{\{|undefined|NaN|\[object/,
+          locale,
+        )
+      }
+    }
+  }
+})
+
+function rich(overrides: Record<string, any> = {}): any {
+  return snapshot({
+    engine: {
+      enabled: true, shell: true, toolFiltering: false, pruning: true, compactionInputPruning: true, autoCompact: true,
+      thresholds: { start: 0.65, force: 0.85, critical: 0.94 },
+    },
+    context: {
+      known: true, estimatedTokens: 50_000, usableTokens: 160_000, limitTokens: 200_000, source: "event-model", media: true,
+      ["charsPerToken"]: 3.5,
+      breakdown: { systemChars: 2000, chatChars: 3000, toolChars: 1000 },
+      diagnostics: { toolSchemaChars: 900, toolCount: 4, topTools: [{ name: "grep", chars: 800 }, { name: "read", chars: 200 }] },
+    },
+    shell: {
+      known: true, runs: 10, changed: 4, savedChars: 1000, active: 2, stale: 1, duplicateRunning: 1, failed: 1,
+      activeItems: [
+        { label: "npm test", elapsedMs: 65_000, state: "stale", duplicate: true },
+        {},
+        { label: "make", elapsedMs: 5, state: "running" },
+        { label: "extra" },
+      ],
+    },
+    filtering: { known: true, runs: 3, changed: 1, savedChars: 1000 },
+    pruning: {
+      known: true, calls: 5, drops: 2, removedChars: 500, totalDrops: 7, totalRemovedChars: 2000,
+      lastReason: "subagent-protected", lastAt: 900_000, allowNewDrops: true,
+    },
+    compaction: {
+      known: true, running: false, autoEvents: 2, manualEvents: 1, failedEvents: 1, lastAt: 280_000, lastReason: "auto",
+      beforeTokens: 80_000, afterTokens: 20_000, reducedTokens: 60_000, totalReducedTokens: 60_000, reducedRatio: 0.75,
+      afterRatio: 0.1, verification: "effective",
+    },
+    memory: {
+      enabled: true, active: true, error: null, summaries: 3, searches: 2, searchResults: 5, recalls: 4, recallHits: 3,
+      recallMisses: 1, recallChars: 1200, vaultRefs: 2, vaultChars: 900, sessionVaultRefs: 1, sessionVaultChars: 400,
+      sessionShellSavedChars: 0, sessionFilterSavedChars: 0, sessionPruneSavedChars: 0, sessionPruneDrops: 0,
+      sessionCompactions: 1, sessionCompactionReducedTokens: 100, sessionLastCompactionAt: 100, sessionFirstAt: 400_000,
+      dbBytes: 2048,
+      tame: {
+        enabled: true, mode: "active", health: "healthy", active: 2, candidates: 10, accepted: 6, rejected: 2, linked: 1,
+        conflicts: 1, logicalBytes: 4100, gapUnknown: false, budgetBlocked: true, promptHookRegistered: true,
+        streamConnected: true,
+      },
+    },
+    ...overrides,
+  })
+}
+
+// ---- Plugin update button and reload badge -------------------------------------------------------
+
+const PLUGIN_UPDATE = { current: "0.15.0", latest: "0.16.0", updateAvailable: true, installKind: "npm" }
+function withUpdate(overrides: Record<string, unknown> = {}) {
+  return snapshot({ pluginUpdate: { ...PLUGIN_UPDATE, ...overrides } })
+}
+const updateCalls = (h: any) => h.calls.filter((c: any) => c.args[1] === "update")
+const pressUpdate = async (h: any) => {
+  find(h.render(), "update").props.onPress()
+  await settle()
+}
+const confirmed = async () => {
+  const h = await hydrated(withUpdate())
+  await pressUpdate(h)
+  await h.confirm(true)
+  return h
+}
+
+test("normalizeSnapshot validates and bounds the plugin update block", () => {
+  const f = load("format.js")
+  const block = (pluginUpdate: unknown) => plain(f.normalizeSnapshot({ pluginUpdate })).pluginUpdate
+  assert.deepEqual(block({ ...PLUGIN_UPDATE, checkedAt: "2026-12-30T00:00:00Z" }), {
+    current: "0.15.0",
+    latest: "0.16.0",
+    updateAvailable: true,
+    installKind: "npm",
+    pinnedSpec: null,
+    restartRequired: false,
+    checkedAt: "2026-12-30T00:00:00Z",
+  })
+  assert.equal(block({ ...PLUGIN_UPDATE, installKind: "source" }).updateAvailable, false)
+  assert.equal(block({ ...PLUGIN_UPDATE, latest: undefined }).updateAvailable, false)
+  assert.equal(block({ ...PLUGIN_UPDATE, restartRequired: true }).updateAvailable, false)
+  assert.equal(block({ ...PLUGIN_UPDATE, updateAvailable: "yes" }).updateAvailable, false)
+  const long = block({ ...PLUGIN_UPDATE, latest: "9".repeat(500), pinnedSpec: "p".repeat(500) })
+  assert.ok(long.latest.length <= 32 && long.pinnedSpec.length <= 80)
+  for (const invalid of [undefined, null, [], "x", {}, { ...PLUGIN_UPDATE, current: "" }, { ...PLUGIN_UPDATE, installKind: "zip" }]) {
+    assert.equal(block(invalid), null, JSON.stringify(invalid))
+  }
+})
+
+test("sanitizeToastText strips escapes and control characters and caps the length", () => {
+  const f = load("format.js")
+  const esc = String.fromCharCode(27)
+  const bel = String.fromCharCode(7)
+  const dirty = `${esc}[31mKurulum${esc}[0m\r\n\tbaşarısız ${esc}]0;title${bel}${String.fromCharCode(0, 0x9b, 0x202e)}oldu `
+  assert.equal(f.sanitizeToastText(dirty), "Kurulum başarısız oldu")
+  assert.equal(f.sanitizeToastText("x".repeat(1000)).length, 240)
+  for (const value of [undefined, null, 5, {}]) assert.equal(f.sanitizeToastText(value), "")
+})
+
+test("the panel header offers the update beside the title and wraps instead of clipping", async () => {
+  const h = await hydrated(withUpdate())
+  const narrow = find(h.render(360), "update")
+  assert.equal(narrow.type, "button")
+  assert.equal(narrow.props.text, "v0.16.0")
+  const wide = find(h.render(420), "update")
+  assert.equal(wide.props.text, "Update v0.16.0")
+  assert.deepEqual(
+    [wide.props.icon, wide.props.size, wide.props.variant, wide.props.shrink, wide.props.loading, wide.props.disabled],
+    ["download", "small", "primary", false, false, false],
+  )
+  assert.equal(wide.props.help, "Update Trim from v0.15.0 to v0.16.0")
+  assert.equal(wide.props.label, wide.props.help)
+  for (const width of [340, 360, 420, 900]) {
+    const header = find(h.render(width), "header")
+    assert.equal(header.props.wrap, true)
+    assert.deepEqual(header.children.map((c: any) => c.props.key), ["header-lead", "header-actions"])
+    assert.ok(find(find(header, "header-lead"), "update"))
+    assert.ok(find(find(header, "header-actions"), "health"))
+  }
+  const long = await hydrated(withUpdate({ latest: "0.16.0-beta.20261230" }))
+  assert.ok(find(long.render(360), "update").props.text.length <= 14)
+})
+
+test("the header shows a reload badge after an install and nothing when there is no update", async () => {
+  const pending = await hydrated(withUpdate({ restartRequired: true }))
+  const badge = find(pending.render(), "update-reload")
+  assert.equal(badge.type, "badge")
+  assert.deepEqual(
+    [badge.props.text, badge.props.help, badge.props.variant, badge.props.icon],
+    [EN["update.reloadBadge"], EN["update.reloadHelp"], "success", "refresh"],
+  )
+  assert.equal(find(pending.render(), "update"), null)
+  for (const data of [snapshot(), withUpdate({ updateAvailable: false }), withUpdate({ installKind: "source" })]) {
+    const tree = (await hydrated(data)).render()
+    assert.equal(find(tree, "update"), null)
+    assert.equal(find(tree, "update-reload"), null)
+  }
+})
+
+test("only the manual Refresh button forces a registry re-check", async () => {
+  const h = await hydrated()
+  assert.deepEqual(plain(h.calls[0].args[2]), { sessionID: "s1" })
+  find(h.render(), "refresh").props.onPress()
+  assert.deepEqual(plain(h.calls[1].args[2]), { sessionID: "s1", refresh: true })
+  await h.reply(1, ok(snapshot()))
+  h.signals.event.fire(event("session.step.ended"))
+  await h.tick()
+  assert.deepEqual(plain(h.calls[2].args[2]), { sessionID: "s1" })
+})
+
+test("a pinned install explains the pin and never calls update", async () => {
+  const h = await hydrated(withUpdate({ pinnedSpec: "opencode-trim@0.15.0" }))
+  await pressUpdate(h)
+  assert.equal(h.confirms.length, 0)
+  assert.equal(updateCalls(h).length, 0)
+  assert.equal(h.toasts.length, 1)
+  assert.deepEqual(h.toasts[0].slice(0, 2), ["Info", EN["update.pinnedTitle"]])
+  assert.match(h.toasts[0][2], /opencode-trim@0\.15\.0.*0\.16\.0/)
+})
+
+test("cancelling, a failing dialog or a missing dialog service never installs", async () => {
+  const h = await hydrated(withUpdate())
+  await pressUpdate(h)
+  await pressUpdate(h)
+  assert.equal(h.confirms.length, 1, "one dialog at a time")
+  assert.deepEqual(plain(h.confirms[0].spec), {
+    title: EN["update.confirmTitle"],
+    body: EN["update.confirmBody"].replace("{{current}}", "0.15.0").replace("{{latest}}", "0.16.0"),
+    confirmLabel: EN["update.confirm"],
+    cancelLabel: EN["update.cancel"],
+  })
+  await h.confirm(false)
+  await pressUpdate(h)
+  h.confirms[1].reject(new Error("closed"))
+  await settle()
+  assert.equal(updateCalls(h).length, 0)
+  assert.equal(find(h.render(), "update").props.loading, false)
+
+  const bare = host({ dialog: false })
+  bare.signals.routed.fire(bare.session)
+  await bare.tick()
+  await bare.reply(0, ok(withUpdate()))
+  await pressUpdate(bare)
+  assert.equal(updateCalls(bare).length, 0)
+  assert.deepEqual(bare.toasts, [["Error", EN["update.failedTitle"], EN["update.noDialog"]]])
+})
+
+test("a route or directory change while the dialog is open aborts the install", async () => {
+  const h = await hydrated(withUpdate())
+  await pressUpdate(h)
+  h.route({ ...h.session, directory: "/moved" })
+  await h.confirm(true)
+  assert.equal(updateCalls(h).length, 0)
+})
+
+test("a confirmed update installs once, shows progress and ends on the reload badge", async () => {
+  const h = await confirmed()
+  assert.equal(updateCalls(h).length, 1)
+  assert.deepEqual(plain(h.calls[1].args), [
+    "opencode-trim-stats",
+    "update",
+    { sessionID: "s1", confirm: true },
+    { server: "local", directory: "/work", timeout: 180 },
+  ])
+  const button = find(h.render(), "update")
+  assert.deepEqual([button.props.loading, button.props.disabled], [true, true])
+  await pressUpdate(h)
+  assert.equal(h.confirms.length, 1)
+  assert.equal(updateCalls(h).length, 1)
+
+  find(h.render(), "refresh").props.onPress()
+  await h.reply(1, ok({ ok: true, status: "updated", restartRequired: true, message: "done" }))
+  assert.ok(find(h.render(), "update-reload"))
+  assert.equal(find(h.render(), "update"), null)
+  assert.deepEqual(h.toasts, [["Success", EN["update.successTitle"], EN["update.reloadHelp"]]])
+  await h.reply(2, ok(withUpdate()))
+  assert.ok(find(h.render(), "update-reload"), "a snapshot requested before the install cannot bring the button back")
+})
+
+test("update outcomes are reported with sanitized text and the button recovers", async () => {
+  const message = `${String.fromCharCode(27)}[31mnpm failed\nretry`
+  for (const [response, toast] of [
+    [ok({ ok: false, status: "failed", message }), ["Error", EN["update.failedTitle"], "npm failed retry"]],
+    [ok({ ok: false, status: "in_progress", message }), ["Info", EN["panel.title"], "npm failed retry"]],
+    [{ ok: false, status: 500, text: "" }, ["Error", EN["update.failedTitle"], EN["update.failedFallback"]]],
+    [null, ["Error", EN["update.failedTitle"], EN["update.failedFallback"]]],
+  ] as const) {
+    const h = await confirmed()
+    if (response) await h.reply(1, response)
+    else {
+      h.calls[1].reject(new Error("timeout"))
+      await settle()
+    }
+    assert.deepEqual(h.toasts, [toast])
+    const button = find(h.render(), "update")
+    assert.deepEqual([button.props.loading, button.props.disabled], [false, false])
+  }
+
+  const current = await confirmed()
+  await current.reply(1, { ok: true, status: 200, text: "", json: { output: { ok: true, status: "up_to_date", message: "" } } })
+  assert.equal(find(current.render(), "update"), null)
+  assert.equal(find(current.render(), "update-reload"), null)
+  assert.deepEqual(current.toasts, [["Info", EN["update.upToDate"]]])
+})
+
+test("an update answered after a route change or disposal stays quiet", async () => {
+  const moved = await confirmed()
+  moved.route({ ...moved.session, directory: "/moved" })
+  await moved.reply(1, ok({ ok: true, status: "updated", message: "" }))
+  assert.equal(moved.toasts.length, 0)
+
+  const disposed = await confirmed()
+  disposed.signals.disposing.fire("reload")
+  const redraws = disposed.fired()
+  await disposed.reply(1, ok({ ok: true, status: "updated", message: "" }))
+  assert.equal(disposed.toasts.length, 0)
+  assert.equal(disposed.fired(), redraws)
 })

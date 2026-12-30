@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.15.1 — 2026-12-30
+
+- **Native Desktop GUI redesign and richer telemetry (`gui-experimental/`):**
+  - Replaced the `AddTitlebarItem` toggle with a `session.header` slot (`id: "trim-header"`) beside the native context indicator (icon-only when narrow; `Trim` / `Trim · -<saved>` when wide).
+  - Added a one-click jump to the built-in Context panel (`Layout.OpenPanel("context:main")`).
+  - Unified the vertical flow across narrow and wide widths, with equal-height (`align: "stretch"`) 2-column sub-grids at `width >= 680`, radial gauges (`ui.progressCircle`), tabular animated metrics (`ui.metric`), distinct semantic colors for `System` (`status-danger`), `Chat` (`status-info`), and `Tools` (`status-success`), and neutral off-state engine badges.
+  - Added savings by stage (`Shell`, `Filter`, `Prune`), a compaction before/after reduction bar, live `ShellObserver` activity, memory/vault recall hit rate with the TAME funnel, and a visual `Details` section (`Top tool consumers`, `Context & overhead`) that is open by default.
+- **npm update check and user-confirmed updater (`src/plugin-update.ts`, `src/stats-rpc.ts`, `src/plugin.ts`, `gui-experimental/`):**
+  - Added a lazy `https://registry.npmjs.org/opencode-trim/latest` version check, active only when `tui.enabled: true` on npm installs: `6h` success TTL, `5m` failure TTL, `30s` refresh debounce, `256 KiB` response cap, `4s` timeout, strict host/redirect checks, and a prerelease guard. It sends no session data and uses no background polling timers.
+  - `opencode-trim-stats` now accepts `snapshot({ sessionID, refresh?: boolean })` (returning `pluginUpdate`) and adds `update({ sessionID, confirm: true })`.
+  - The Desktop panel header shows an `Update vX.Y.Z` button with a `Dialog.ConfirmAsync` confirmation, a pinned-spec notice, and a `Reload` badge after completion (capabilities remain `["server-rpc"]`).
+  - `opencode plugin update` runs only on a CLI whose `--version` probe (`shell: false`) reports major `>= 2`, searched across the host `execPath`, Desktop-managed CLI channels, and a sanitized `PATH`. This guards against OpenCode `1.x` shadowing, workspace binary/symlink/`node_modules/.bin`/shim hijacking, password leakage during probes, raw CLI output echoing, and concurrent multi-location updates (`Symbol.for` process-wide lock).
+- **Verification:** `934 / 934` tests passing across `67` suites (`npm run check`, including `gui-experimental/tsconfig.json`; `210` files syntax-checked, `17` mesh SHA-256 files at `rev 1.0.0`, `0` circular imports across `95` `src/` TypeScript files), `npm run bench` (`allChanged: true`, `worstMedianMs: 0.197 ms`), `npm run pack:dry` (`332` files, `bundled: []`), plus live Ubuntu OpenCode `v2.7.0` Desktop and `opencode serve` checks (`session.header` toggle, coexistence `10/10` frames, `snapshot(refresh: true)` and `update(confirm: false/true)` RPC boundary).
+
 ## 0.15.0 — 2026-12-30
 
 - **Native OpenCode Desktop GUI (`./gui-experimental`, `contract = "1.23"`):** Added a zero-build native Desktop session panel (`Trim`), session command (`Toggle Trim panel`), and top-right titlebar toggle icon (`AddTitlebarItem`, shown only in routed sessions) requesting only the `server-rpc` capability, with `en`/`tr` locales, width-adaptive layout (compact/narrow/wide), live `opencode-trim-stats` (`snapshot`/`flush`) RPC sync, native `session.usage` + `Models.Get` fallback when `tui.enabled` is `false`, and automatic recovery on `plugin.updated`/reconnect.

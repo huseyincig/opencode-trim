@@ -110,6 +110,8 @@ function normalizeContext(c) {
   const d = c.diagnostics
   return {
     known: c.known === true,
+    source: text(c.source),
+    media: bool(c.media),
     ...pick(c, ["estimatedTokens", "usableTokens", "limitTokens", "ratio", "charsPerToken", "lastSystemChars"], num),
     breakdown: isObj(c.breakdown) ? pick(c.breakdown, ["systemChars", "chatChars", "toolChars"], size) : null,
     diagnostics: isObj(d)
@@ -129,9 +131,10 @@ function normalizeContext(c) {
 function normalizeTame(t) {
   if (!isObj(t) || t.enabled !== true) return null
   return {
+    enabled: true,
     mode: t.mode === "active" || t.mode === "observe" ? t.mode : "off",
     health: t.health === "healthy" || t.health === "degraded" ? t.health : "off",
-    ...pick(t, ["active", "candidates", "accepted", "conflicts"], num),
+    ...pick(t, ["active", "candidates", "accepted", "rejected", "linked", "conflicts", "logicalBytes"], num),
     ...pick(t, ["gapUnknown", "budgetBlocked", "promptHookRegistered", "streamConnected"], bool),
   }
 }
@@ -145,7 +148,16 @@ function normalizeMemory(m) {
       m,
       [
         "summaries",
+        "searches",
+        "searchResults",
+        "recalls",
+        "recallHits",
+        "recallMisses",
+        "recallChars",
         "vaultRefs",
+        "vaultChars",
+        "sessionVaultRefs",
+        "sessionPruneDrops",
         "dbBytes",
         "sessionCompactions",
         "sessionCompactionReducedTokens",
@@ -163,36 +175,112 @@ function normalizeMemory(m) {
   }
 }
 
+/** @param {Record<string, any>} f */
+const feature = (f) => ({ known: f.known === true, ...pick(f, ["runs", "changed", "savedChars"], num) })
+
+/** @param {Record<string, any>} s */
+function normalizeShell(s) {
+  return {
+    ...feature(s),
+    ...pick(s, ["active", "stale", "duplicateRunning", "failed"], num),
+    activeItems: (Array.isArray(s.activeItems) ? s.activeItems : []).slice(0, 3).map((item) => {
+      const it = obj(item)
+      return {
+        label: text(it.label, 28) ?? "shell",
+        elapsedMs: size(it.elapsedMs),
+        state: it.state === "stale" ? "stale" : "running",
+        duplicate: it.duplicate === true,
+      }
+    }),
+  }
+}
+
+/** @param {Record<string, any>} p */
+function normalizePruning(p) {
+  return {
+    known: p.known === true,
+    ...pick(p, ["calls", "drops", "removedChars", "totalRemovedChars", "totalDrops", "lastAt"], num),
+    lastReason: text(p.lastReason, 20),
+    allowNewDrops: bool(p.allowNewDrops),
+  }
+}
+
+/** @param {Record<string, any>} c */
+function normalizeCompaction(c) {
+  return {
+    known: c.known === true,
+    running: c.running === true,
+    ...pick(
+      c,
+      [
+        "autoEvents",
+        "manualEvents",
+        "failedEvents",
+        "lastAt",
+        "beforeTokens",
+        "afterTokens",
+        "reducedTokens",
+        "totalReducedTokens",
+        "reducedRatio",
+        "afterRatio",
+      ],
+      num,
+    ),
+    lastReason: text(c.lastReason, 10),
+    verification: text(c.verification),
+  }
+}
+
+/** @param {unknown} u */
+function normalizePluginUpdate(u) {
+  if (!isObj(u)) return null
+  const current = text(u.current, 32)
+  const installKind = u.installKind === "npm" || u.installKind === "source" ? u.installKind : null
+  if (!current || !installKind) return null
+  const latest = text(u.latest, 32)
+  const restartRequired = u.restartRequired === true
+  return {
+    current,
+    latest,
+    updateAvailable: u.updateAvailable === true && installKind === "npm" && !!latest && !restartRequired,
+    installKind,
+    pinnedSpec: text(u.pinnedSpec, 80),
+    restartRequired,
+    checkedAt: text(u.checkedAt, 32),
+  }
+}
+
+// Server messages may carry terminal output; toasts show them as one plain line. Non-ASCII text is kept.
+/** @param {unknown} value */
+function sanitizeToastText(value) {
+  if (typeof value !== "string") return ""
+  const clean = value
+    .replace(/\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[@-_])/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+  return clean.length > 240 ? clean.slice(0, 239) + "…" : clean
+}
+
 /** @param {unknown} raw */
 function normalizeSnapshot(raw) {
   if (!isObj(raw)) return null
   const engine = obj(raw.engine)
-  const feature = (/** @type {Record<string, any>} */ f) => ({ known: f.known === true, ...pick(f, ["runs", "savedChars"], num) })
   return {
     ...pick(raw, ["now", "since", "revision"], num),
     sessionID: typeof raw.sessionID === "string" ? raw.sessionID : null,
     engine: {
-      ...pick(engine, ["enabled", "pruning", "autoCompact"], bool),
+      ...pick(engine, ["enabled", "shell", "toolFiltering", "pruning", "compactionInputPruning", "autoCompact"], bool),
       thresholds: pick(obj(engine.thresholds), ["start", "force", "critical"], num),
     },
     context: normalizeContext(obj(raw.context)),
-    shell: feature(obj(raw.shell)),
+    shell: normalizeShell(obj(raw.shell)),
     filtering: feature(obj(raw.filtering)),
-    pruning: {
-      known: obj(raw.pruning).known === true,
-      ...pick(obj(raw.pruning), ["removedChars", "totalRemovedChars", "totalDrops"], num),
-    },
+    pruning: normalizePruning(obj(raw.pruning)),
     cache: { policy: text(obj(raw.cache).policy, 12), hitRate: num(obj(raw.cache).hitRate) },
-    compaction: {
-      known: obj(raw.compaction).known === true,
-      running: obj(raw.compaction).running === true,
-      ...pick(
-        obj(raw.compaction),
-        ["autoEvents", "manualEvents", "failedEvents", "lastAt", "reducedTokens", "totalReducedTokens"],
-        num,
-      ),
-    },
+    compaction: normalizeCompaction(obj(raw.compaction)),
     memory: normalizeMemory(obj(raw.memory)),
+    pluginUpdate: normalizePluginUpdate(raw.pluginUpdate),
   }
 }
 
@@ -228,16 +316,28 @@ const largest = (...values) => {
 
 // Live counters reset on restart and the database outlives them, so each source takes the larger value.
 /** @param {any} snapshot */
+function stages(snapshot) {
+  const memory = snapshot?.memory
+  return {
+    shell: largest(snapshot?.shell.savedChars, memory?.sessionShellSavedChars),
+    filter: largest(snapshot?.filtering.savedChars, memory?.sessionFilterSavedChars),
+    prune: largest(snapshot?.pruning.totalRemovedChars ?? snapshot?.pruning.removedChars, memory?.sessionPruneSavedChars),
+  }
+}
+
+/** @param {number | null | undefined} part @param {number | null | undefined} total whole percentage, or null */
+const share = (part, total) =>
+  typeof part === "number" && typeof total === "number" && total > 0
+    ? Math.min(100, Math.max(0, Math.round((part / total) * 100)))
+    : null
+
+/** @param {number | null | undefined} value */
+const bytes = (value) => (typeof value === "number" ? `${compact(value)}B` : NONE)
+
+/** @param {any} snapshot */
 function savings(snapshot) {
   const memory = snapshot?.memory
-  const parts = [
-    largest(snapshot?.shell.savedChars, memory?.sessionShellSavedChars),
-    largest(snapshot?.filtering.savedChars, memory?.sessionFilterSavedChars),
-    largest(
-      snapshot?.pruning.totalRemovedChars ?? snapshot?.pruning.removedChars,
-      memory?.sessionPruneSavedChars,
-    ),
-  ].filter((v) => v !== null)
+  const parts = Object.values(stages(snapshot)).filter((v) => v !== null)
   const sum = parts.length ? parts.reduce((a, b) => (a ?? 0) + (b ?? 0), 0) : null
   const chars = largest(sum, memory?.sessionSavedChars, memory?.sessionVaultChars)
   const raw = snapshot?.context.charsPerToken ?? null
@@ -258,6 +358,11 @@ module.exports = {
   shares,
   isStale,
   normalizeSnapshot,
+  sanitizeToastText,
   contextUsage,
+  largest,
+  stages,
+  share,
+  bytes,
   savings,
 }

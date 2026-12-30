@@ -10,13 +10,20 @@ test('RPC definition: id, snapshot method, changed event', () => {
   assert.equal(TRIM_STATS_RPC_ID, 'opencode-trim-stats');
   assert.equal(SNAPSHOT_VERSION, 1);
   assert.deepEqual(TRIM_STATS_RPC.methods.snapshot.input, {
-    type: 'object', properties: { sessionID: { type: 'string', minLength: 1, maxLength: 512 } }, required: ['sessionID'], additionalProperties: false,
+    type: 'object', properties: { sessionID: { type: 'string', minLength: 1, maxLength: 512 }, refresh: { type: 'boolean' } }, required: ['sessionID'], additionalProperties: false,
   });
   assert.equal(TRIM_STATS_RPC.methods.snapshot.output.type, 'object');
+  assert.deepEqual(TRIM_STATS_RPC.methods.update.input, {
+    type: 'object',
+    properties: { sessionID: { type: 'string', minLength: 1, maxLength: 512 }, confirm: { type: 'boolean' } },
+    required: ['sessionID', 'confirm'],
+    additionalProperties: false,
+  });
+  assert.equal(TRIM_STATS_RPC.methods.update.output.additionalProperties, false);
   assert.deepEqual(TRIM_STATS_RPC.events.changed.schema, {
     type: 'object', properties: { sessionID: { type: 'string' }, revision: { type: 'number' } }, required: ['sessionID', 'revision'], additionalProperties: false,
   });
-  assert.deepEqual(Object.keys(TRIM_STATS_RPC.methods), ['snapshot', 'flush']);
+  assert.deepEqual(Object.keys(TRIM_STATS_RPC.methods), ['snapshot', 'update', 'flush']);
   assert.deepEqual(Object.keys(TRIM_STATS_RPC.events), ['changed']);
 });
 

@@ -1,6 +1,8 @@
 import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve as resolvePath } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseOptions } from './config.ts';
+import { createPluginUpdateManager } from './plugin-update.ts';
 import { pruneContext, type ReduceDirective } from './prune.ts';
 import { setupMemory, memoryDbBytes } from './memory.ts';
 import { createTrimStats } from './stats.ts';
@@ -103,8 +105,8 @@ function normalizeReduceDirective(input: any): { directive: ReduceDirective; mod
   return { directive, mode };
 }
 /**
- * This plugin never calls a model, writes a database, spawns a process,
- * creates a tool, adds a prompt, or edits the user's OpenCode configuration.
+ * The engine never calls a model, adds a prompt, or edits the user's OpenCode configuration.
+ * The only process it starts is the OpenCode CLI, for a plugin update the user confirmed.
  */
 export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
   const opts=parseOptions(ctx?.options??{});
@@ -236,6 +238,37 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }catch{return undefined;}
   };
   const localDir=canonDir(ctx?.location?.directory);
+  // Update checks exist only alongside the TUI stats RPC; disposal aborts their requests and processes.
+  const updateAbort=stats?new AbortController():null;
+  let updateSessionID='';
+  const announceUpdate=()=>{
+    if(disposed||!updateSessionID)return;
+    try{
+      const revision=stats.snapshot(updateSessionID).revision;
+      void Promise.resolve(rpcReg?.events?.emit?.('changed',{sessionID:updateSessionID,revision})).catch(()=>{});
+    }catch{/* observer only */}
+  };
+  const updateManager=updateAbort?createPluginUpdateManager({
+    packageRoot:fileURLToPath(new URL('..',import.meta.url)),
+    workspaceDir:localDir??ctx?.location?.directory??process.cwd(),
+    signal:updateAbort.signal,
+    listPlugins:typeof ctx?.plugin?.list==='function'?()=>ctx.plugin.list():undefined,
+    onUpdateAvailable:announceUpdate,
+  }):null;
+  const statsSnapshot=async(input: any): Promise<any>=>{
+    const sid=typeof input?.sessionID==='string'&&input.sessionID.length<=512?input.sessionID:'';
+    if(sid)updateSessionID=sid;
+    const pluginUpdate=await updateManager?.getStatus({refresh:input?.refresh===true}).catch(()=>undefined);
+    const snapshot=stats.snapshot(input?.sessionID);
+    return pluginUpdate?{...snapshot,pluginUpdate}:snapshot;
+  };
+  const updatePlugin=async(input: any): Promise<any>=>{
+    const sid=input?.sessionID;
+    if(!updateManager||typeof sid!=='string'||!sid||sid.length>512||typeof input?.confirm!=='boolean')
+      return {ok:false,status:'failed',message:'A valid sessionID and confirm flag are required.'};
+    updateSessionID=sid;
+    return updateManager.applyUpdate({confirm:input.confirm===true});
+  };
   // Events from another or conflicting location must not touch this location's context, tools, vault, cache, or stats.
   const foreignEvent=(e: any): boolean => {
     if(!localDir)return false;
@@ -474,6 +507,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
   let subscriptionAbort: AbortController | null = null;
   const dispose=async()=>{
     try{subscriptionAbort?.abort();}catch{/* ignore */}
+    try{updateAbort?.abort();}catch{/* ignore */}
     try{shellObserver.clear();}catch{/* ignore */}
     try{stats?.dispose();}catch{/* ignore */}
     if(rpcReg){const reg=rpcReg;rpcReg=null;await Promise.resolve().then(()=>reg.dispose()).catch(()=>{});}
@@ -614,7 +648,8 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     try{
       if(typeof ctx?.rpc?.register==='function'){
         rpcReg=await ctx.rpc.register(TRIM_STATS_RPC,{
-          snapshot:async(input: any)=>stats.snapshot(input?.sessionID),
+          snapshot:statsSnapshot,
+          update:updatePlugin,
           flush:async(input: any)=>{
             const rawSid=typeof input?.sessionID==='string'?input.sessionID:'';
             const sid=rawSid&&rawSid.length<=512?rawSid:'';
@@ -813,6 +848,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     if(disposed)return;
     disposed=true;
     try{subscriptionAbort?.abort();}catch{/* ignore */}
+    try{updateAbort?.abort();}catch{/* ignore */}
     if(memoryStop)await Promise.resolve().then(memoryStop).catch(()=>{});
     await dispose();
     await disposeRegistrationsReverse();
