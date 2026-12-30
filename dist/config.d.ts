@@ -119,7 +119,7 @@ export declare const DEFAULTS: Readonly<{
         allowCrossProjectSearch: false;
     }>;
     tui: Readonly<{
-        enabled: false;
+        enabled: true;
     }>;
 }>;
 export declare function parseOptions(options?: Record<string, any>): TrimOptions;

@@ -138,8 +138,8 @@ function SegmentedBar(props: {
 export default Plugin.define({
   id: "opencode-trim.tui",
   setup(context: any) {
-    // Auto-discovered TUI plugins receive no options, so the server's tui.enabled is the single
-    // opt-in: stay hidden until the server stats RPC answers. Explicit false is a hard opt-out.
+    // Auto-discovered TUI plugins receive no options, so the server's tui.enabled (default true) is
+    // the single switch: stay hidden until the server stats RPC answers. Explicit false is a hard opt-out.
     if (context.options?.tui?.enabled === false) return
 
     let stored: any
@@ -292,7 +292,7 @@ export default Plugin.define({
     }
 
     function TrimSidebar(props: { sessionID?: string }) {
-      // Hidden until the first successful stats RPC snapshot (the server's tui.enabled is the opt-in).
+      // Hidden until the first successful stats RPC snapshot (server tui.enabled: false opts out).
       // Kept across session switches so the sidebar never unmounts/flickers when changing sessions.
       const [visible, setVisible] = createSignal(false)
       const [snapshot, setSnapshot] = createSignal<any>(null)

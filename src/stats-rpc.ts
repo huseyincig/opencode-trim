@@ -55,6 +55,35 @@ export const TRIM_STATS_RPC = {
         additionalProperties: false,
       },
     },
+    configure: {
+      input: {
+        type: 'object',
+        properties: {
+          sessionID: { type: 'string', minLength: 1, maxLength: 512 },
+          reset: { type: 'boolean' },
+          shell: { type: 'boolean' },
+          toolFiltering: { type: 'boolean' },
+          pruning: { type: 'boolean' },
+          autoCompact: { type: 'boolean' },
+          pruneSubagents: { type: 'string', enum: ['never', 'emergency', 'always'] },
+          contextWindowCap: { type: 'integer', minimum: 0, maximum: 10000000 },
+          contextWindowRatioCap: { type: ['number', 'null'], minimum: 0.05, maximum: 1 },
+        },
+        required: ['sessionID'],
+        additionalProperties: false,
+      },
+      output: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          persisted: { type: 'boolean' },
+          hasOverrides: { type: 'boolean' },
+          settings: { type: 'object' },
+        },
+        required: ['ok', 'persisted', 'hasOverrides', 'settings'],
+        additionalProperties: false,
+      },
+    },
   },
   events: {
     changed: {

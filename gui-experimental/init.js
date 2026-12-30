@@ -22,6 +22,9 @@ const EVENT_THROTTLE_SECONDS = 1
  * @property {number} noticeGeneration Snapshot requests up to this one predate the notice.
  * @property {{ drops: number | null, revision: number | null } | null} flushBaseline
  * @property {boolean} retryRequested
+ * @property {boolean} configuring
+ * @property {"tokens" | "percent" | null} capModeOverride the tab picked locally, ahead of the server's settings
+ * @property {number | null} capModeSettle Snapshot requests after this one reflect the confirmed cap.
  */
 
 /** @param {number | null | undefined} now @param {number | null | undefined} before */
@@ -46,6 +49,13 @@ const isUnregistered = (response) =>
 
 /** @param {ServerResponse<any>} response */
 const output = (response) => response.json?.output ?? response.json
+
+/** @param {Session | null} session @param {string} sid */
+const isSubagent = (session, sid) =>
+  Boolean(
+    (typeof session?.parentId === "string" && session.parentId.trim()) ||
+      (typeof sid === "string" && sid.startsWith("ses_aut_")),
+  )
 
 module.exports = plugin.defineWindow((ctx) => {
   const Sessions = ctx.GetService("Sessions")
@@ -75,6 +85,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let disposed = false
   let revision = 0
   let detailsOpen = true
+  let settingsOpen = true
   // An update replaces the installed package for every session, so both guards span the whole plugin.
   let updateRequested = false
   let updating = false
@@ -108,6 +119,9 @@ module.exports = plugin.defineWindow((ctx) => {
         noticeGeneration: 0,
         flushBaseline: null,
         retryRequested: false,
+        configuring: false,
+        capModeOverride: null,
+        capModeSettle: null,
       }
       entries.set(key, entry)
       const oldest = entries.keys().next().value
@@ -150,7 +164,7 @@ module.exports = plugin.defineWindow((ctx) => {
     })
   }
 
-  /** @param {Session} session @param {"snapshot" | "flush" | "update"} method */
+  /** @param {Session} session @param {"snapshot" | "flush" | "update" | "configure"} method */
   const call = (session, method, args = {}, timeout = 15) =>
     Server.RpcAsync(RPC, method, { sessionID: session.id, ...args }, { server: session.serverId, directory: session.directory, timeout })
 
@@ -185,6 +199,11 @@ module.exports = plugin.defineWindow((ctx) => {
       entry.receivedAt = Date.now()
       entry.status = "ready"
       settleNotice(entry, generation)
+      // Dropping the tab override any earlier would flash the previous settings' tab.
+      if (entry.capModeSettle !== null && generation > entry.capModeSettle) {
+        entry.capModeOverride = null
+        entry.capModeSettle = null
+      }
       armFreshness()
     } else if (response && isUnregistered(response)) {
       entry.snapshot = null
@@ -359,6 +378,47 @@ module.exports = plugin.defineWindow((ctx) => {
     redraw()
   }
 
+  /** @param {string} sid @param {Record<string, unknown>} patch */
+  async function configure(sid, patch) {
+    const session = Sessions.Routed()
+    if (disposed || session?.id !== sid) return
+    const entry = entryFor(session)
+    if (entry.configuring) return
+    entry.configuring = true
+    redraw()
+    try {
+      /** @type {ServerResponse<any> | null} */
+      let response = null
+      try {
+        response = await call(session, "configure", patch)
+      } catch {
+        response = null
+      }
+      if (disposed) return
+      const applied = !!response?.ok && output(response)?.ok === true
+      if (applied && (patch.reset || "contextWindowCap" in patch || "contextWindowRatioCap" in patch)) {
+        entry.capModeSettle = entry.generation
+      }
+      if (!isRouted(session)) return
+      if (!applied) return void Toast.Error(T("settings.failed"))
+      void fetchSnapshot(session)
+      if (patch.reset) Toast.Success(T("settings.resetDone"))
+    } finally {
+      entry.configuring = false
+      if (!disposed) redraw()
+    }
+  }
+
+  /** @param {string} sid @param {"tokens" | "percent"} mode */
+  function pickCapMode(sid, mode) {
+    const session = Sessions.Routed()
+    if (disposed || session?.id !== sid) return
+    const entry = entryFor(session)
+    entry.capModeOverride = mode
+    entry.capModeSettle = null
+    redraw()
+  }
+
   /** @param {Session | null} session */
   function nativeUsage(session) {
     const usage = session?.usage
@@ -379,8 +439,11 @@ module.exports = plugin.defineWindow((ctx) => {
     const behind = entry?.status === "error" || (!!entry?.dirty && !entry.inFlight)
     const stale = !!snapshot && (behind || format.isStale({ now: entry?.receivedAt }, Date.now(), session?.busy))
     const layout = views.layoutFor(props.width)
+    const isSubsession = isSubagent(session, sid)
+    const pruneDisabled = format.pruneDisabled(snapshot, isSubsession)
     const version = [
       sid,
+      isSubsession,
       layout.compact,
       layout.hero,
       layout.grid,
@@ -392,11 +455,14 @@ module.exports = plugin.defineWindow((ctx) => {
       native.limit,
       stale,
       updating,
+      settingsOpen,
+      entry?.configuring,
+      entry?.capModeOverride,
       I18n.Locale().id,
     ].join("|")
 
     return view.Memo("trim", version, () => {
-      const usage = format.contextUsage(snapshot, native)
+      const usage = format.contextUsage(snapshot, native, { subagent: isSubsession })
       const status = entry?.status ?? "idle"
       return views.panel({
         T,
@@ -410,7 +476,14 @@ module.exports = plugin.defineWindow((ctx) => {
         stale,
         detailsOpen,
         updating,
-        flushDisabled: !sid || status === "unavailable" || !!entry?.flushing || snapshot?.engine.pruning === false,
+        isSubsession,
+        pruneDisabled,
+        settingsOpen,
+        configuring: !!entry?.configuring,
+        capMode: entry?.capModeOverride ?? null,
+        fullLimit: native.limit ?? snapshot?.context.limitTokens ?? null,
+        flushDisabled:
+          !sid || status === "unavailable" || !!entry?.flushing || snapshot?.engine.pruning === false || pruneDisabled,
         onUpdate: view.Handler(() => void updatePlugin(sid)),
         onRefresh: view.Handler(() => refresh(sid)),
         onFlush: view.Handler(() => void flush(sid)),
@@ -421,6 +494,16 @@ module.exports = plugin.defineWindow((ctx) => {
           detailsOpen = event.open ?? !detailsOpen
           redraw()
         }),
+        onToggleSettings: view.Handler((event) => {
+          settingsOpen = event.open ?? !settingsOpen
+          redraw()
+        }),
+        onSwitch: (/** @type {string} */ field) =>
+          view.Handler((event) => void configure(sid, { [field]: !!event.checked })),
+        onPolicy: view.Handler((event) => void configure(sid, { pruneSubagents: event.value })),
+        onCapMode: view.Handler((event) => pickCapMode(sid, event.value === "percent" ? "percent" : "tokens")),
+        onCap: (/** @type {Record<string, unknown>} */ patch) => view.Handler(() => void configure(sid, patch)),
+        onReset: view.Handler(() => void configure(sid, { reset: true })),
       })
     })
   }

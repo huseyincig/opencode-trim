@@ -95,6 +95,68 @@ export declare const TRIM_STATS_RPC: {
                 additionalProperties: boolean;
             };
         };
+        configure: {
+            input: {
+                type: string;
+                properties: {
+                    sessionID: {
+                        type: string;
+                        minLength: number;
+                        maxLength: number;
+                    };
+                    reset: {
+                        type: string;
+                    };
+                    shell: {
+                        type: string;
+                    };
+                    toolFiltering: {
+                        type: string;
+                    };
+                    pruning: {
+                        type: string;
+                    };
+                    autoCompact: {
+                        type: string;
+                    };
+                    pruneSubagents: {
+                        type: string;
+                        enum: string[];
+                    };
+                    contextWindowCap: {
+                        type: string;
+                        minimum: number;
+                        maximum: number;
+                    };
+                    contextWindowRatioCap: {
+                        type: string[];
+                        minimum: number;
+                        maximum: number;
+                    };
+                };
+                required: string[];
+                additionalProperties: boolean;
+            };
+            output: {
+                type: string;
+                properties: {
+                    ok: {
+                        type: string;
+                    };
+                    persisted: {
+                        type: string;
+                    };
+                    hasOverrides: {
+                        type: string;
+                    };
+                    settings: {
+                        type: string;
+                    };
+                };
+                required: string[];
+                additionalProperties: boolean;
+            };
+        };
     };
     events: {
         changed: {

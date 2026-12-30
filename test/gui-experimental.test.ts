@@ -276,7 +276,7 @@ test("hydrates from the snapshot RPC and adapts to compact, narrow and wide pane
   for (const width of [340, 420, 519, 520, 560, 679, 680, 900]) {
     const tree = h.render(width)
     const text = texts(tree)
-    for (const part of ["Trim", "v0.15.1", "Healthy", "50k / 160k", "31%", "full limit 200k", "Stable", "Summaries"]) {
+    for (const part of ["Trim", "v0.15.2", "Healthy", "50k / 160k", "31%", "full limit 200k", "Stable", "Summaries"]) {
       assert.ok(text.includes(part), `${width}: ${part}`)
     }
     assert.doesNotMatch(text, /[a-z]+\.[a-z]+[A-Z]|\{\{|undefined|NaN|\[object/, String(width))
@@ -284,7 +284,7 @@ test("hydrates from the snapshot RPC and adapts to compact, narrow and wide pane
     assert.equal(find(tree, "columns"), null, "one vertical flow at every width")
     assert.deepEqual(
       find(tree, "scroll").children.map((c: any) => c.props.key),
-      ["context", "kpis", "activity", "memory", "details"],
+      ["context", "kpis", "activity", "memory", "details", "settings"],
     )
     assert.equal(find(tree, "hero").type, width >= 520 ? "row" : "col")
     assert.equal(find(tree, "activity").props.cols, width >= 680 ? 2 : undefined)
@@ -652,6 +652,439 @@ test("a locale switch re-registers the command and leaves the panel alone", asyn
   assert.equal(h.commands[0].title, TR["command.toggle"])
 })
 
+// ---- Sub-sessions ------------------------------------------------------------------------------
+
+const SUB_SESSIONS = [
+  ["parent", { parentId: "root" }],
+  ["automation", { id: "ses_aut_1" }],
+] as const
+
+async function subSession(identity: Record<string, string>, engine: Record<string, unknown> = {}) {
+  const h = host({ usage: NATIVE })
+  Object.assign(h.session, identity)
+  h.signals.routed.fire(h.session)
+  await h.tick()
+  await h.reply(0, ok(snapshot({ sessionID: h.session.id, engine: { ...snapshot().engine, ...engine } })))
+  return h
+}
+
+const engineStates = (tree: any) =>
+  Object.fromEntries(find(tree, "engine").children.map((c: any) => [c.props.key, c.props.variant]))
+
+test("normalizeSnapshot accepts only known sub-session pruning modes", () => {
+  const f = load("format.js")
+  const mode = (pruneSubagents: unknown) => f.normalizeSnapshot({ engine: { pruneSubagents } }).engine.pruneSubagents
+  for (const known of ["never", "emergency", "always"]) assert.equal(mode(known), known)
+  for (const unknown of [undefined, null, "", "sometimes", true, 1]) assert.equal(mode(unknown), null, String(unknown))
+})
+
+test("context usage in a sub-session measures against the full uncapped limit", () => {
+  const f = load("format.js")
+  const snap = (pruneSubagents?: string) =>
+    f.normalizeSnapshot({
+      engine: { pruneSubagents },
+      context: { known: true, estimatedTokens: 250_000, limitTokens: 1_000_000, usableTokens: 160_000 },
+    })
+  const native = { tokens: 250_000, limit: 1_000_000 }
+  const full = { used: 250_000, estimated: false, limit: 1_000_000, full: 1_000_000, capped: false, ratio: 0.25, over: 0 }
+  for (const mode of [undefined, "never", "emergency"]) {
+    assert.deepEqual(plain(f.contextUsage(snap(mode), native, { subagent: true })), full, String(mode))
+  }
+  for (const root of [f.contextUsage(snap(), native), f.contextUsage(snap(), native, { subagent: false })]) {
+    assert.deepEqual([root.limit, root.capped, root.over], [160_000, true, 90_000])
+  }
+  assert.equal(f.contextUsage(snap("always"), native, { subagent: true }).limit, 160_000)
+  const off = f.normalizeSnapshot({
+    engine: { pruneSubagents: "always", pruning: false },
+    context: { known: true, limitTokens: 1_000_000, usableTokens: 160_000 },
+  })
+  assert.equal(f.contextUsage(off, native, { subagent: true }).limit, 1_000_000)
+  assert.equal(f.contextUsage(off, native).limit, 160_000)
+  assert.equal(f.contextUsage(snap(), undefined, { subagent: true }).limit, 1_000_000)
+  assert.equal(f.contextUsage(snap(), { tokens: 1_200_000, limit: 1_000_000 }, { subagent: true }).over, 200_000)
+  const unknown = f.contextUsage(null, undefined, { subagent: true })
+  assert.deepEqual([unknown.limit, unknown.full, unknown.ratio, unknown.over], [null, null, null, 0])
+})
+
+const SUB_SESSION_MODES = [
+  {
+    mode: undefined,
+    badge: { en: "Sub-session · guarded", tr: "Alt oturum · korumalı" },
+    notice: {
+      en: "Pruning runs only in emergencies (≥94%); auto-compaction is off.",
+      tr: "Alt oturumlarda budama yalnızca acil durumda (≥%94) çalışır; otomatik sıkıştırma kapalıdır.",
+    },
+  },
+  {
+    mode: "emergency" as const,
+    badge: { en: "Sub-session · guarded", tr: "Alt oturum · korumalı" },
+    notice: {
+      en: "Pruning runs only in emergencies (≥94%); auto-compaction is off.",
+      tr: "Alt oturumlarda budama yalnızca acil durumda (≥%94) çalışır; otomatik sıkıştırma kapalıdır.",
+    },
+  },
+  {
+    mode: "never",
+    badge: { en: "Disabled in sub-sessions", tr: "Alt oturumlarda çalışmaz" },
+    notice: {
+      en: "Context pruning and auto-compaction do not run in sub-sessions.",
+      tr: "Alt oturumlarda bağlam budama ve otomatik sıkıştırma çalışmaz.",
+    },
+  },
+] as const
+
+test("a sub-session words its pruning mode honestly and shows the full model limit", async () => {
+  const dts = readFileSync(join(root, "node_modules/@opencode/plugin/gui-experimental/opencode.d.ts"), "utf8")
+  const start = dts.indexOf("type BuiltinIconName =")
+  const builtins = new Set([...dts.slice(start, dts.indexOf(";", start)).matchAll(/"([^"]+)"/g)].map((m) => m[1]))
+  const cases = SUB_SESSIONS.flatMap(([name, identity]) => SUB_SESSION_MODES.map((m) => ({ name, identity, ...m })))
+  for (const { name, identity, mode, badge: wording, notice } of cases) {
+    for (const locale of ["en", "tr"] as const) {
+      const table = JSON.parse(read(`locales/${locale}.json`))
+      const h = await subSession(identity, { pruneSubagents: mode })
+      if (locale === "tr") h.setLocale("tr")
+      for (const width of [360, 900]) {
+        const tree = h.render(width)
+        const text = texts(tree)
+        const badge = find(tree, "subagent")
+        assert.equal(badge.props.text, wording[locale], `${name} ${mode}`)
+        assert.equal(badge.props.variant, "neutral")
+        assert.equal(badge.props.icon, "info")
+        assert.ok(builtins.has(badge.props.icon))
+        assert.equal(find(tree, "health"), null)
+        const card = texts(find(tree, "context"))
+        assert.ok(card.includes("40k / 200k"), name)
+        assert.ok(card.includes(notice[locale]), `${name} ${mode}`)
+        assert.doesNotMatch(text, /160k/)
+        for (const key of ["context.autoCompactOn", "context.autoCompactOff", "context.thresholds"]) {
+          assert.ok(!card.includes(table[key]), key)
+        }
+        assert.equal(find(tree, "thresholds"), null)
+        for (const key of ["context-ring", "composition", "cache"]) assert.ok(find(tree, key), key)
+        assert.equal(find(tree, "flush").props.disabled, true)
+        assert.equal(find(tree, "flush").props.help, table["flush.subagent"])
+        const states = engineStates(tree)
+        assert.equal(states.prune, "neutral")
+        assert.equal(states.autoCompact, "neutral")
+        assert.equal(states.vault, "success")
+        assert.equal(states.tame, "success")
+      }
+    }
+  }
+})
+
+test("a sub-session that always prunes keeps the capped view but never claims auto-compaction", async () => {
+  for (const [name, identity] of SUB_SESSIONS) {
+    const h = await subSession(identity, { pruneSubagents: "always" })
+    const tree = h.render()
+    assert.equal(find(tree, "subagent"), null, name)
+    assert.equal(find(tree, "health").props.text, EN["health.healthy"])
+    const card = texts(find(tree, "context"))
+    assert.ok(card.includes("40k / 160k"), name)
+    assert.ok(card.includes(EN["context.autoCompactOff"]), name)
+    assert.ok(!card.includes(EN["context.autoCompactOn"]), name)
+    assert.ok(find(tree, "thresholds"))
+    assert.equal(find(tree, "flush").props.disabled, false)
+    assert.equal(engineStates(tree).prune, "success")
+    assert.equal(engineStates(tree).autoCompact, "neutral")
+  }
+})
+
+test("a sub-session with pruning switched off says disabled in every mode", async () => {
+  for (const pruneSubagents of ["always", "emergency", "never", undefined]) {
+    for (const locale of ["en", "tr"] as const) {
+      const table = JSON.parse(read(`locales/${locale}.json`))
+      const h = await subSession({ parentId: "root" }, { pruneSubagents, pruning: false })
+      if (locale === "tr") h.setLocale("tr")
+      const tree = h.render()
+      assert.equal(find(tree, "subagent").props.text, table["badge.subagent"], String(pruneSubagents))
+      assert.equal(find(tree, "health"), null)
+      const card = texts(find(tree, "context"))
+      assert.ok(card.includes(table["context.subagentNotice"]), String(pruneSubagents))
+      assert.ok(card.includes("40k / 200k"), String(pruneSubagents))
+      assert.equal(find(tree, "thresholds"), null)
+      assert.equal(find(tree, "flush").props.disabled, true)
+      assert.equal(find(tree, "flush").props.help, table["flush.disabled"])
+      assert.equal(engineStates(tree).prune, "neutral")
+      assert.equal(engineStates(tree).autoCompact, "neutral")
+    }
+  }
+})
+
+test("the emergency notice names the configured critical threshold", async () => {
+  for (const [critical, pct] of [[0.85, 85], [0.945, 95], [undefined, 94]] as const) {
+    const h = await subSession({ parentId: "root" }, { thresholds: { start: 0.65, force: 0.8, critical } })
+    assert.ok(texts(find(h.render(), "context")).includes(`(≥${pct}%)`), String(critical))
+    h.setLocale("tr")
+    assert.ok(texts(find(h.render(), "context")).includes(`(≥%${pct})`), String(critical))
+  }
+})
+
+test("root sessions keep the capped view", async () => {
+  const cases = [
+    await subSession({}),
+    await subSession({ parentId: "  " }),
+  ]
+  for (const h of cases) {
+    const tree = h.render()
+    assert.equal(find(tree, "subagent"), null)
+    assert.equal(find(tree, "health").props.text, EN["health.healthy"])
+    assert.ok(texts(tree).includes("40k / 160k"))
+    assert.ok(texts(tree).includes(EN["context.autoCompactOn"]))
+    assert.ok(find(tree, "thresholds"))
+    assert.equal(find(tree, "flush").props.disabled, false)
+    assert.equal(find(tree, "flush").props.help, EN["action.flushTooltip"])
+    assert.equal(engineStates(tree).prune, "success")
+    assert.equal(engineStates(tree).autoCompact, "success")
+  }
+})
+
+test("the panel is rebuilt when the session turns out to be a sub-session", async () => {
+  const h = await subSession({})
+  assert.equal(find(h.render(), "subagent"), null)
+  Object.assign(h.session, { parentId: "root" })
+  assert.ok(find(h.render(), "subagent"))
+})
+
+// ---- Settings card ------------------------------------------------------------------------------
+
+const settingsEngine = (overrides: Record<string, unknown> = {}) => ({
+  ...snapshot().engine,
+  shell: true,
+  toolFiltering: false,
+  pruneSubagents: "emergency",
+  contextWindowCap: 250_000,
+  contextWindowRatioCap: null,
+  hasOverrides: false,
+  ...overrides,
+})
+const settings = (engine: Record<string, unknown> = {}) => hydrated(snapshot({ engine: settingsEngine(engine) }))
+const node = (h: any, key: string, width?: number) => find(h.render(width), key)
+const configureCalls = (h: any) => h.calls.filter((c: any) => c.args[1] === "configure")
+const configured = (extra: Record<string, unknown> = {}) =>
+  ok({ ok: true, persisted: true, hasOverrides: true, settings: {}, ...extra })
+const patches = (h: any) => configureCalls(h).map((c: any) => plain(c.args[2]))
+const presets = (h: any) => node(h, "cap-presets").children
+const activePresets = (h: any) => presets(h).filter((c: any) => c.props.variant === "primary").map((c: any) => c.props.text)
+
+test("normalizeSnapshot bounds the context cap settings", () => {
+  const f = load("format.js")
+  const engine = (raw: Record<string, unknown>) => f.normalizeSnapshot({ engine: raw }).engine
+  for (const cap of [0, 250_000]) assert.equal(engine({ contextWindowCap: cap }).contextWindowCap, cap)
+  for (const cap of [undefined, null, -1, 1.5, NaN, Infinity, "250k"]) {
+    assert.equal(engine({ contextWindowCap: cap }).contextWindowCap, null, String(cap))
+  }
+  for (const ratio of [0.05, 0.5, 1]) assert.equal(engine({ contextWindowRatioCap: ratio }).contextWindowRatioCap, ratio)
+  for (const ratio of [undefined, null, 0, 0.04, 1.01, "0.5"]) {
+    assert.equal(engine({ contextWindowRatioCap: ratio }).contextWindowRatioCap, null, String(ratio))
+  }
+  assert.equal(engine({ hasOverrides: true }).hasOverrides, true)
+  assert.equal(engine({ hasOverrides: "yes" }).hasOverrides, null)
+})
+
+test("the settings card sits at the bottom, open by default and collapsible", async () => {
+  const h = await settings()
+  const scroll = node(h, "scroll")
+  assert.equal(scroll.children.at(-1).props.key, "settings")
+  let card = node(h, "settings")
+  assert.equal(card.type, "collapsible")
+  assert.equal(card.props.title, EN["settings.title"])
+  assert.equal(card.props.open, true)
+  assert.ok(texts(card).includes(EN["settings.hint"]))
+  card.props.onToggle({ open: false })
+  card = node(h, "settings")
+  assert.equal(card.props.open, false)
+  assert.equal(card.children.length, 0)
+})
+
+test("the toggle grid shows four switches in two columns", async () => {
+  const h = await settings()
+  for (const width of [340, 900]) {
+    const grid = node(h, "settings-toggles", width)
+    assert.equal(grid.props.cols, 2)
+    assert.equal(grid.children.length, 4)
+  }
+  const fields = ["shell", "toolFiltering", "pruning", "autoCompact"]
+  assert.deepEqual(
+    fields.map((f) => [node(h, `toggle-${f}`).type, node(h, `toggle-${f}`).props.checked, node(h, `toggle-${f}`).props.label]),
+    [
+      ["switch", true, EN["settings.shell"]],
+      ["switch", false, EN["settings.toolFiltering"]],
+      ["switch", true, EN["settings.pruning"]],
+      ["switch", true, EN["settings.autoCompact"]],
+    ],
+  )
+})
+
+test("a switch configures once, locks the controls and refreshes the panel without a toast", async () => {
+  for (const field of ["shell", "toolFiltering", "pruning", "autoCompact"]) {
+    const h = await settings()
+    node(h, `toggle-${field}`).props.onChange({ checked: false })
+    node(h, `toggle-${field}`).props.onChange({ checked: true })
+    assert.equal(configureCalls(h).length, 1, "one change at a time")
+    assert.deepEqual(plain(h.calls[1].args), [
+      "opencode-trim-stats",
+      "configure",
+      { sessionID: "s1", [field]: false },
+      { server: "local", directory: "/work", timeout: 15 },
+    ])
+    assert.equal(node(h, `toggle-${field}`).props.disabled, true)
+    await h.reply(1, configured())
+    assert.equal(h.calls[2].args[1], "snapshot")
+    assert.equal(node(h, `toggle-${field}`).props.disabled, false)
+    await h.reply(2, ok(snapshot({ engine: settingsEngine({ [field]: false }) })))
+    assert.equal(node(h, `toggle-${field}`).props.checked, false)
+    assert.deepEqual(h.toasts, [])
+  }
+})
+
+test("the sub-session policy is a labelled segmented control", async () => {
+  const h = await settings({ pruneSubagents: "never" })
+  const control = node(h, "subagent-policy")
+  assert.equal(control.type, "segmented")
+  assert.equal(control.props.value, "never")
+  assert.equal(control.props.showLabels, true)
+  assert.deepEqual(plain(control.props.items), [
+    { id: "emergency", label: EN["settings.subagents.emergency"] },
+    { id: "never", label: EN["settings.subagents.never"] },
+    { id: "always", label: EN["settings.subagents.always"] },
+  ])
+  control.props.onChange({ value: "always" })
+  assert.deepEqual(patches(h), [{ sessionID: "s1", pruneSubagents: "always" }])
+  const unknown = await settings({ pruneSubagents: undefined })
+  assert.equal(node(unknown, "subagent-policy").props.value, "emergency")
+})
+
+test("fixed context presets highlight the active cap and clear the ratio", async () => {
+  const h = await settings()
+  assert.equal(node(h, "cap-mode").props.value, "tokens")
+  assert.equal(node(h, "cap-mode").props.showLabels, true)
+  assert.equal(node(h, "cap-presets", 340).props.cols, 2)
+  assert.equal(node(h, "cap-presets", 420).props.cols, 3)
+  assert.deepEqual(presets(h).map((c: any) => c.props.text), ["128k", "200k", "250k", "400k", "512k", EN["settings.cap.full"]])
+  assert.deepEqual(activePresets(h), ["250k"])
+  assert.equal(node(h, "cap-preview"), null)
+  presets(h)[5].props.onPress()
+  assert.deepEqual(patches(h), [{ sessionID: "s1", contextWindowCap: 0, contextWindowRatioCap: null }])
+  assert.ok(presets(h).every((c: any) => c.props.disabled))
+  assert.deepEqual(activePresets(await settings({ contextWindowCap: 0 })), [EN["settings.cap.full"]])
+})
+
+test("the Model % tab reveals its presets before a ratio is picked and previews the limit", async () => {
+  const h = host({ limit: 1_000_000 })
+  h.signals.routed.fire(h.session)
+  await h.tick()
+  await h.reply(0, ok(snapshot({ engine: settingsEngine() })))
+  node(h, "cap-mode").props.onChange({ value: "percent" })
+  assert.equal(node(h, "cap-mode").props.value, "percent")
+  assert.deepEqual(presets(h).map((c: any) => c.props.text), ["25%", "50%", "75%", "90%", "100%"])
+  assert.deepEqual(activePresets(h), [])
+  assert.equal(node(h, "cap-preview"), null)
+  assert.equal(configureCalls(h).length, 0, "switching tabs changes nothing on the server")
+
+  presets(h)[1].props.onPress()
+  assert.deepEqual(patches(h), [{ sessionID: "s1", contextWindowRatioCap: 0.5 }])
+  await h.reply(1, configured())
+  assert.equal(node(h, "cap-mode").props.value, "percent", "no flash back while the refresh is pending")
+  await h.reply(2, ok(snapshot({ engine: settingsEngine({ contextWindowRatioCap: 0.5 }) })))
+  assert.equal(node(h, "cap-mode").props.value, "percent")
+  assert.deepEqual(activePresets(h), ["50%"])
+  assert.equal(node(h, "cap-preview").content, "50% × 1M = 500k")
+
+  node(h, "cap-mode").props.onChange({ value: "tokens" })
+  assert.equal(presets(h).length, 6)
+  assert.deepEqual(activePresets(h), [], "a ratio overrides the fixed cap")
+  assert.equal(node(h, "cap-preview"), null)
+})
+
+test("the smallest ratio the server accepts opens the Model % tab", async () => {
+  const lowest = await settings({ contextWindowRatioCap: 0.05 })
+  assert.equal(node(lowest, "cap-mode").props.value, "percent")
+  assert.equal(node(lowest, "cap-preview").content, "5% × 200k = 10k")
+  const ignored = await settings({ contextWindowRatioCap: 0.04 })
+  assert.equal(node(ignored, "cap-mode").props.value, "tokens")
+  assert.equal(node(ignored, "cap-preview"), null)
+})
+
+test("the tab override is dropped once a fixed cap change is confirmed", async () => {
+  const h = await settings({ contextWindowRatioCap: 0.5 })
+  assert.equal(node(h, "cap-mode").props.value, "percent")
+  node(h, "cap-mode").props.onChange({ value: "tokens" })
+  presets(h)[0].props.onPress()
+  await h.reply(1, configured())
+  await h.reply(2, ok(snapshot({ engine: settingsEngine({ contextWindowCap: 128_000 }) })))
+  assert.deepEqual(activePresets(h), ["128k"])
+  await refreshWith(h, snapshot({ engine: settingsEngine({ contextWindowRatioCap: 0.75 }) }))
+  assert.equal(node(h, "cap-mode").props.value, "percent", "follows the server again")
+})
+
+test("Reset appears only with overrides, restores the defaults and says so", async () => {
+  const plainCard = await settings()
+  assert.equal(node(plainCard, "settings-reset"), null)
+  assert.ok(!texts(node(plainCard, "settings")).includes(EN["settings.custom"]))
+
+  const h = await settings({ hasOverrides: true })
+  assert.ok(texts(node(h, "settings")).includes(EN["settings.custom"]))
+  const reset = node(h, "settings-reset")
+  assert.deepEqual([reset.type, reset.props.text, reset.props.icon, reset.props.variant], ["button", EN["settings.reset"], "reset", "ghost"])
+  node(h, "cap-mode").props.onChange({ value: "percent" })
+  reset.props.onPress()
+  assert.deepEqual(patches(h), [{ sessionID: "s1", reset: true }])
+  await h.reply(1, configured({ hasOverrides: false }))
+  await h.reply(2, ok(snapshot({ engine: settingsEngine() })))
+  assert.equal(node(h, "cap-mode").props.value, "tokens")
+  assert.equal(node(h, "settings-reset"), null)
+  assert.deepEqual(h.toasts, [["Success", EN["settings.resetDone"]]])
+})
+
+test("a failed configure reports an error and unlocks the controls", async () => {
+  const failures = [{ ok: false, status: 500, text: "" }, ok({ ok: false }), null]
+  for (const response of failures) {
+    const h = await settings()
+    node(h, "toggle-shell").props.onChange({ checked: false })
+    if (response) await h.reply(1, response)
+    else {
+      h.calls[1].reject(new Error("timeout"))
+      await settle()
+    }
+    assert.deepEqual(h.toasts, [["Error", EN["settings.failed"]]])
+    assert.equal(h.calls.length, 2, "nothing to refresh")
+    assert.equal(node(h, "toggle-shell").props.disabled, false)
+    assert.equal(node(h, "toggle-shell").props.checked, true)
+  }
+})
+
+test("a configure answered after a route change or disposal stays quiet", async () => {
+  const moved = await settings()
+  node(moved, "toggle-shell").props.onChange({ checked: false })
+  moved.route({ ...moved.session, directory: "/moved" })
+  await moved.reply(1, { ok: false, status: 500, text: "" })
+  assert.equal(moved.toasts.length, 0)
+
+  const disposed = await settings({ hasOverrides: true })
+  const toggle = node(disposed, "toggle-shell")
+  node(disposed, "settings-reset").props.onPress()
+  disposed.signals.disposing.fire("reload")
+  const redraws = disposed.fired()
+  await disposed.reply(1, configured())
+  toggle.props.onChange({ checked: false })
+  assert.equal(disposed.calls.length, 2)
+  assert.equal(disposed.toasts.length, 0)
+  assert.equal(disposed.fired(), redraws)
+})
+
+test("the settings card is translated in both tabs and locales", async () => {
+  for (const locale of ["en", "tr"] as const) {
+    const h = await settings({ hasOverrides: true, contextWindowRatioCap: 0.5 })
+    if (locale === "tr") h.setLocale("tr")
+    const percentTab = texts(node(h, "settings", 340))
+    node(h, "cap-mode").props.onChange({ value: "tokens" })
+    for (const text of [percentTab, texts(node(h, "settings", 340))]) {
+      assert.doesNotMatch(text, /settings\.(?!json)[a-z]|\{\{|undefined|NaN|\[object/, locale)
+    }
+  }
+})
+
 // ---- Mock Rune host ----------------------------------------------------------------------------
 
 const EN: Record<string, string> = JSON.parse(read("locales/en.json"))
@@ -685,7 +1118,8 @@ function walk(node: any, visit: (node: any) => void): void {
 function texts(tree: any): string {
   const out: string[] = []
   walk(tree, (node) => {
-    for (const value of [node.content, node.props.text, node.props.title, node.props.label]) {
+    const items = (node.props.items ?? []).map((item: any) => item.label)
+    for (const value of [node.content, node.props.text, node.props.title, node.props.label, ...items]) {
       if (typeof value === "string" || typeof value === "number") out.push(String(value))
     }
   })
@@ -1122,7 +1556,7 @@ test("every rendered icon is a built-in host icon and no label leaks a key in ei
         })
         assert.doesNotMatch(
           texts(tree),
-          /\b(action|badge|cache|compaction|context|details|engine|kpi|memory|pipeline|reason|shell|tame|update|verification)\.[a-z]|\{\{|undefined|NaN|\[object/,
+          /\b(action|badge|cache|compaction|context|details|engine|kpi|memory|pipeline|reason|shell|subsession|tame|update|verification)\.[a-z]|\{\{|undefined|NaN|\[object/,
           locale,
         )
       }

@@ -37,13 +37,15 @@ function newState(at) {
         memory: { searches: 0, searchResults: 0, recalls: 0, recallHits: 0, recallMisses: 0, recallChars: 0 },
     };
 }
-export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout: setT = globalThis.setTimeout, clearTimeout: clearT = globalThis.clearTimeout, maxSessions = 256, emitIntervalMs = 250, } = {}) {
+export function createTrimStats({ options = {}, hasOverrides = false, now = Date.now, emit, setTimeout: setT = globalThis.setTimeout, clearTimeout: clearT = globalThis.clearTimeout, maxSessions = 256, emitIntervalMs = 250, } = {}) {
     const cap = Number.isSafeInteger(maxSessions) ? Math.min(4096, Math.max(1, maxSessions)) : 256;
     const interval = Number.isFinite(emitIntervalMs) ? Math.max(0, emitIntervalMs) : 250;
     const sessions = new Map(); // LRU: insertion order = recency
     const pending = new Set();
     let timer = null;
     let disposed = false;
+    let currentOpts = options;
+    let currentHasOverrides = hasOverrides === true;
     let memoryProvider = null;
     let shellObserverProvider = null;
     let persistence = null;
@@ -303,11 +305,15 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
             enabled: o.enabled !== false, shell: !!o.shell, toolFiltering: !!o.toolFiltering, pruning: !!o.pruning,
             compactionInputPruning: !!o.compactionInputPruning,
             autoCompact: o.autoCompact !== false,
+            pruneSubagents: o.pruneSubagents,
+            contextWindowCap: numOf(o.contextWindowCap),
+            contextWindowRatioCap: typeof o.contextWindowRatioCap === 'number' ? o.contextWindowRatioCap : null,
+            hasOverrides: currentHasOverrides,
             thresholds: { start: numOf(o.pressureStartRatio), force: numOf(o.pressureForceRatio), critical: numOf(o.pressureCriticalRatio) },
         };
     }
     function snapshot(sessionID) {
-        const o = options ?? {};
+        const o = currentOpts ?? {};
         const id = sidOf(sessionID);
         const s = id ? touch(id, false) : null; // reads never create state or refresh LRU order beyond touch
         const at = clock();
@@ -382,7 +388,7 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
         if (k.beforeTokens !== null && k.afterTokens !== null && k.beforeTokens > k.afterTokens) {
             k.totalReducedTokens += k.beforeTokens - k.afterTokens;
         }
-        const forceBand = numOf(options?.pressureForceRatio) ?? 0.85;
+        const forceBand = numOf(currentOpts?.pressureForceRatio) ?? 0.85;
         if (k.beforeTokens !== null && k.afterTokens !== null && k.afterTokens >= k.beforeTokens) {
             k.verification = 'grew';
         }
@@ -562,6 +568,14 @@ export function createTrimStats({ options = {}, now = Date.now, emit, setTimeout
                     s.memory.recallMisses += 1;
                 s.memory.recallChars += intOf(chars) ?? 0;
             });
+        },
+        setOptions(nextOptions, nextHasOverrides = false) {
+            if (disposed || !nextOptions || typeof nextOptions !== 'object')
+                return;
+            currentOpts = nextOptions;
+            currentHasOverrides = nextHasOverrides === true;
+            for (const [id, s] of sessions)
+                changed(id, s);
         },
         setMemoryProvider(fn) { memoryProvider = typeof fn === 'function' ? fn : null; },
         setShellObserverProvider(fn) { shellObserverProvider = typeof fn === 'function' ? fn : null; },

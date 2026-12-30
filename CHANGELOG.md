@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.15.2 — 2026-12-30
+
+- **`tui.enabled` now defaults to `true` (`src/config.ts`):** A fresh install with no options registers the `opencode-trim-stats` RPC, so the Desktop sidebar and TUI work without extra configuration. `tui: { enabled: false }` is the opt-out (no RPC, event subscription, runtime settings persistence, or update check). On npm installs, the lazy `https://registry.npmjs.org/opencode-trim/latest` check is now active by default when sidebar statistics are requested; there is still no background polling and no session data is sent.
+- **Desktop `Settings` and runtime persistence (`src/runtime-settings.ts`, `src/stats-rpc.ts`, `src/stats.ts`, `src/plugin.ts`, `gui-experimental/`):**
+  - Added a collapsible bottom `Settings` section (`en`/`tr`): 2-column switches (`Shell`, `Filter`, `Prune`, `Auto-Compact`), sub-session policy control (`Emergency` / `Never` / `Always`), context limit mode (`Fixed`: `128k`–`512k`/`Full`, or `Model %`: `25%`–`100%` with a calculated token preview), `Custom` badge, and `Reset`.
+  - Overrides persist in the plugin-owned `$XDG_DATA_HOME/opencode-trim/settings.json` (`0700` directory, `0600` atomic temp+rename, symlinks rejected); `opencode.json` is never modified. `Reset` deletes the file and restores `opencode.json` defaults.
+  - Added the `configure` method to `opencode-trim-stats` (`contextWindowRatioCap`: `0.05..1` or `null`). It re-reads disk before patching and propagates updates live across in-process instances sharing the same settings file.
+  - `memory.enabled` and `memory.tame` remain startup-only.
+  - Fixed a mid-run `shell` toggle edge case in `ShellObserver` (active runs still complete) and an async `registerForkHook()` disposal race.
+- **Sub-session behavior (`src/plugin.ts`, `src/stats.ts`, `gui-experimental/`):**
+  - For sub-sessions (`parentId` / `ses_aut_*`) with `pruneSubagents` other than `"always"`, the engine and Desktop panel now measure against the model's full uncapped context window, so `emergency` triggers at `>= pressureCriticalRatio` (default `94%`) of that window rather than of a lower main-session cap.
+  - The panel shows `Sub-session · guarded` with the critical threshold (`emergency`, pruning on) or `Disabled in sub-sessions` (`never` or `pruning: false`). `Auto-Compact` shows off in all sub-sessions; `Flush` is disabled in the UI and the `flush` RPC unless `pruneSubagents` is `"always"`.
+- **Test isolation (`test/setup-env.ts`, `package.json`):** `npm test` preloads a setup file that points `OPENCODE_TRIM_SETTINGS_PATH` at an isolated temp path.
+- **Verification (Node `26.15.1`):** `983 / 983` tests passing across `68` test files, including `109` Desktop GUI tests (`npm run check`, including `gui-experimental/tsconfig.json`; `212` files syntax-checked, `17` mesh SHA-256 files at `rev 1.0.0`, `0` circular imports across `96` `src/` TypeScript files), `npm run bench` (`allChanged: true`, `worstMedianMs: 0.199 ms`), `npm run pack:dry` (`335` files, `bundled: []`), plus a live isolated Ubuntu `26.04` OpenCode `v2.7.0` service check (Node `26.13.1`) of the zero-options install and `configure` RPC.
+
 ## 0.15.1 — 2026-12-30
 
 - **Native Desktop GUI redesign and richer telemetry (`gui-experimental/`):**

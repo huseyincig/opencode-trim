@@ -16,6 +16,10 @@ const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null)
 const bool = (v) => (typeof v === "boolean" ? v : null)
 /** @param {unknown} v */
 const size = (v) => Math.max(0, num(v) ?? 0)
+/** @param {unknown} v 0 means the full model limit */
+const cap = (v) => (Number.isInteger(v) && /** @type {number} */ (v) >= 0 ? /** @type {number} */ (v) : null)
+/** @param {unknown} v */
+const ratioCap = (v) => (typeof v === "number" && v >= 0.05 && v <= 1 ? v : null)
 
 /** @param {unknown} value */
 function text(value, max = 16) {
@@ -272,6 +276,13 @@ function normalizeSnapshot(raw) {
     engine: {
       ...pick(engine, ["enabled", "shell", "toolFiltering", "pruning", "compactionInputPruning", "autoCompact"], bool),
       thresholds: pick(obj(engine.thresholds), ["start", "force", "critical"], num),
+      pruneSubagents:
+        engine.pruneSubagents === "never" || engine.pruneSubagents === "emergency" || engine.pruneSubagents === "always"
+          ? engine.pruneSubagents
+          : null,
+      contextWindowCap: cap(engine.contextWindowCap),
+      contextWindowRatioCap: ratioCap(engine.contextWindowRatioCap),
+      hasOverrides: bool(engine.hasOverrides),
     },
     context: normalizeContext(obj(raw.context)),
     shell: normalizeShell(obj(raw.shell)),
@@ -284,17 +295,33 @@ function normalizeSnapshot(raw) {
   }
 }
 
+// Only "always" prunes a sub-session like a root session, and only while pruning is on.
+/** @param {any} snapshot @param {boolean} isSubsession */
+const pruneDisabled = (snapshot, isSubsession) =>
+  isSubsession && (snapshot?.engine.pruneSubagents !== "always" || snapshot.engine.pruning === false)
+
 // `native` is the host's own usage ({ tokens, limit }); it wins over the plugin's estimate and works without RPC.
-/** @param {any} snapshot @param {{ tokens?: number | null, limit?: number | null }} [native] */
-function contextUsage(snapshot, native) {
+// The usable cap is Trim's pruning budget, so it does not apply to a sub-session Trim leaves alone.
+/**
+ * @param {any} snapshot
+ * @param {{ tokens?: number | null, limit?: number | null }} [native]
+ * @param {{ subagent?: boolean }} [options]
+ */
+function contextUsage(snapshot, native, options = {}) {
   const context = snapshot?.context
   const measured = num(native?.tokens)
   const used = measured ?? (context?.known ? context.estimatedTokens : null)
   const reported = context?.limitTokens ?? null
   const hostLimit = num(native?.limit)
-  const full = (measured !== null ? (hostLimit ?? reported) : (reported ?? hostLimit)) || null
+  const uncapped = pruneDisabled(snapshot, options.subagent === true)
   const usable = context?.usableTokens ?? null
-  const capped = usable !== null && usable > 0 && full !== null && usable < full
+  const full =
+    (uncapped
+      ? (hostLimit ?? reported ?? usable)
+      : measured !== null
+        ? (hostLimit ?? reported)
+        : (reported ?? hostLimit)) || null
+  const capped = !uncapped && usable !== null && usable > 0 && full !== null && usable < full
   const limit = capped ? usable : full
   const measurable = used !== null && limit !== null && limit > 0
   return {
@@ -359,6 +386,7 @@ module.exports = {
   isStale,
   normalizeSnapshot,
   sanitizeToastText,
+  pruneDisabled,
   contextUsage,
   largest,
   stages,

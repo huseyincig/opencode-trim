@@ -1,11 +1,22 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setupTrim } from '../src/plugin.ts';
+import { parseOptions } from '../src/config.ts';
 import { TRIM_STATS_RPC } from '../src/stats-rpc.ts';
 import { PRUNED } from '../src/prune.ts';
+import { ContextCache } from '../src/cache.ts';
 
 const BASE = { minOutputChars: 200, maxOutputLines: 25, maxOutputChars: 2500, minSavingsRatio: 0.05, protectRecentMessages: 4, pruneAfterToolChars: 10000 };
 const EVENT_TYPES = ['session.compaction.started', 'session.compaction.ended', 'session.compaction.failed', 'session.step.ended', 'session.execution.interrupted', 'session.deleted', 'session.moved', 'session.revert.committed', 'model.updated', 'provider.updated'];
+
+// Never read or write the developer's real settings.json.
+const SETTINGS_DIR = mkdtempSync(join(tmpdir(), 'trim-plugin-stats-'));
+const SETTINGS = join(SETTINGS_DIR, 'settings.json');
+process.env.OPENCODE_TRIM_SETTINGS_PATH = SETTINGS;
+after(() => rmSync(SETTINGS_DIR, { recursive: true, force: true }));
 
 function harness(options = {}, { rpc = true, event = true, rpcRegister, events } = {}) {
   const log = { hooks: [], disposed: [], rpcRegistered: [], emitted: [], subscribed: [] };
@@ -51,25 +62,36 @@ function toolMessages(n = 20) {
 }
 const ctxEvent = (messages, sessionID = 's1') => ({ sessionID, model: { providerID: 'test', id: 'model', limit: { context: 100000, output: 4000 } }, messages, tools: {}, system: [], options: {} });
 
-test('tui disabled (default and explicit): no RPC, subscription or stats hooks; hook set unchanged', async () => {
-  for (const options of [BASE, { ...BASE, tui: { enabled: false } }]) {
+test('default options: tui is enabled and opencode-trim-stats RPC registers out of the box', async () => {
+  assert.equal(parseOptions().tui.enabled, true);
+  assert.equal(parseOptions({}).tui.enabled, true);
+  for (const options of [{}, BASE, { ...BASE, tui: {} }]) {
     const h = harness(options);
-    h.ctx.rpc.register = () => assert.fail('rpc.register called');
-    h.ctx.event.subscribe = () => assert.fail('subscribed');
     const stop = await setupTrim(h.ctx);
-    assert.deepEqual(h.log.hooks, ['tool:execute.after', 'session:context', 'session:fork']);
-    await stop(); await stop();
-    assert.deepEqual(h.log.disposed, ['session:fork', 'session:context', 'tool:execute.after']);
+    assert.equal(h.log.rpcRegistered.length, 1);
+    assert.equal(h.log.rpcRegistered[0], TRIM_STATS_RPC);
+    assert.equal(h.log.rpcRegistered[0].id, 'opencode-trim-stats');
+    await stop();
   }
-  const noPrune = harness({ ...BASE, pruning: false });
-  const stop = await setupTrim(noPrune.ctx);
+});
+
+test('tui disabled (explicit): no RPC, subscription or stats hooks; hook set unchanged', async () => {
+  const h = harness({ ...BASE, tui: { enabled: false } });
+  h.ctx.rpc.register = () => assert.fail('rpc.register called');
+  h.ctx.event.subscribe = () => assert.fail('subscribed');
+  const stop = await setupTrim(h.ctx);
+  assert.deepEqual(h.log.hooks, ['tool:execute.after', 'session:context', 'session:fork']);
+  await stop(); await stop();
+  assert.deepEqual(h.log.disposed, ['session:fork', 'session:context', 'tool:execute.after']);
+  const noPrune = harness({ ...BASE, pruning: false, tui: { enabled: false } });
+  const stopNoPrune = await setupTrim(noPrune.ctx);
   assert.deepEqual(noPrune.log.hooks, ['tool:execute.after'], 'no stats-only context hook without tui');
-  await stop();
+  await stopNoPrune();
 });
 
 test('tui disabled vs enabled: identical tool and context results', async () => {
   const run = async (tui) => {
-    const h = harness({ ...BASE, ...(tui ? { tui: { enabled: true } } : {}) });
+    const h = harness({ ...BASE, tui: { enabled: tui } });
     const stop = await setupTrim(h.ctx);
     const e = shellEvent(bigShell());
     await h.toolCb(e);
@@ -337,6 +359,289 @@ test('snapshot carries pluginUpdate and update is wired, validated and cancelled
   }
   await stop();
   assert.match((await h.handlers.update({ sessionID: 's1', confirm: true })).message, /cancelled/);
+});
+
+test('snapshot.engine.pruneSubagents reflects the default and configured mode', async () => {
+  for (const [configured, expected] of [[undefined, 'emergency'], ['emergency', 'emergency'], ['never', 'never'], ['always', 'always']]) {
+    const h = harness({ ...BASE, tui: { enabled: true }, ...(configured ? { pruneSubagents: configured } : {}) });
+    const stop = await setupTrim(h.ctx);
+    assert.equal((await h.snapshot('s1')).engine.pruneSubagents, expected);
+    await stop();
+  }
+});
+
+test('flush RPC refuses child sessions unless pruneSubagents is always', async (t) => {
+  const requestFlush = t.mock.method(ContextCache.prototype, 'requestFlush');
+  for (const mode of ['emergency', 'never', 'always']) {
+    const h = harness({ ...BASE, tui: { enabled: true }, pruneSubagents: mode });
+    h.ctx.session.get = async ({ sessionID }) => {
+      if (sessionID === 'unknown') throw new Error('lookup failed');
+      return sessionID === 'child' ? { id: sessionID, parentID: 'root' } : { id: sessionID };
+    };
+    const stop = await setupTrim(h.ctx);
+    for (const sessionID of ['child', 'ses_aut_1', 'unknown']) {
+      requestFlush.mock.resetCalls();
+      const queued = mode === 'always';
+      assert.deepEqual(await h.handlers.flush({ sessionID }), { queued, sessionID }, `${mode} ${sessionID}`);
+      assert.equal(requestFlush.mock.callCount(), queued ? 1 : 0, `${mode} ${sessionID}`);
+    }
+    assert.deepEqual(await h.handlers.flush({ sessionID: 'root' }), { queued: true, sessionID: 'root' }, mode);
+    await stop();
+  }
+});
+
+async function live(t, options = {}) {
+  rmSync(SETTINGS, { force: true });
+  const h = harness({ ...BASE, tui: { enabled: true }, ...options });
+  const stop = await setupTrim(h.ctx);
+  t.after(async () => { await stop(); rmSync(SETTINGS, { force: true }); });
+  const configure = (patch) => h.handlers.configure({ sessionID: 's1', ...patch });
+  return { h, stop, configure };
+}
+const compresses = async (h, sessionID) => {
+  const e = shellEvent(bigShell(), sessionID);
+  await h.toolCb(e);
+  return /lines omitted/.test(e.result.content);
+};
+const filters = async (h, sessionID) => {
+  const content = 'src/a.js:1:match line\n'.repeat(400);
+  const e = { status: 'completed', sessionID, tool: 'grep', input: {}, result: { content } };
+  await h.toolCb(e);
+  return e.result.content !== content;
+};
+const prunes = async (h, sessionID) => {
+  const messages = toolMessages();
+  await h.contextCb(ctxEvent(messages, sessionID));
+  return messages[1].content[0].result.value === PRUNED;
+};
+
+test('configure toggles shell and toolFiltering in both directions on the next call', async (t) => {
+  const { h, configure } = await live(t, { shell: false, toolFiltering: false });
+  assert.equal(await compresses(h, 'a'), false);
+  assert.equal(await filters(h, 'a'), false);
+  const on = await configure({ shell: true, toolFiltering: true });
+  assert.equal(on.ok, true);
+  assert.equal(on.persisted, true);
+  assert.equal(on.hasOverrides, true);
+  assert.equal(on.settings.shell, true);
+  assert.equal(await compresses(h, 'b'), true);
+  assert.equal(await filters(h, 'b'), true);
+  const s = await h.snapshot('b');
+  assert.equal(s.engine.shell, true);
+  assert.equal(s.engine.hasOverrides, true);
+  await configure({ shell: false, toolFiltering: false });
+  assert.equal(await compresses(h, 'c'), false);
+  assert.equal(await filters(h, 'c'), false);
+});
+
+test('configure toggles pruning in both directions, registering the fork hook once', async (t) => {
+  const { h, configure } = await live(t, { pruning: false });
+  assert.equal(await prunes(h, 'a'), false);
+  await configure({ pruning: true });
+  assert.equal(await prunes(h, 'b'), true);
+  assert.equal((await h.snapshot('b')).engine.pruning, true);
+  await configure({ pruning: false });
+  assert.equal(await prunes(h, 'c'), false);
+  await configure({ pruning: true });
+  assert.equal(h.log.hooks.filter((x) => x === 'session:fork').length, 1);
+  assert.equal(h.log.hooks.filter((x) => x === 'session:context').length, 1);
+});
+
+test('configure toggles autoCompact and pruneSubagents live', async (t) => {
+  const { h, configure } = await live(t, { autoCompact: false });
+  const compacted = [];
+  h.ctx.session.compact = async ({ sessionID }) => { compacted.push(sessionID); };
+  h.ctx.session.get = async ({ sessionID }) => (sessionID.startsWith('child') ? { id: sessionID, parentID: 'root' } : { id: sessionID });
+  const huge = () => Array.from({ length: 8 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'word '.repeat(20_000) }));
+  await h.contextCb(ctxEvent(huge(), 'a'));
+  await tick();
+  assert.deepEqual(compacted, []);
+  await configure({ autoCompact: true });
+  await h.contextCb(ctxEvent(huge(), 'b'));
+  await tick();
+  assert.deepEqual(compacted, ['b']);
+  await configure({ autoCompact: false });
+  await h.contextCb(ctxEvent(huge(), 'c'));
+  await tick();
+  assert.deepEqual(compacted, ['b']);
+
+  assert.equal(await prunes(h, 'child-1'), false);
+  await configure({ pruneSubagents: 'always' });
+  assert.equal(await prunes(h, 'child-2'), true);
+  assert.deepEqual(await h.handlers.flush({ sessionID: 'child-2' }), { queued: true, sessionID: 'child-2' });
+  await configure({ pruneSubagents: 'never' });
+  assert.deepEqual(await h.handlers.flush({ sessionID: 'child-2' }), { queued: false, sessionID: 'child-2' });
+});
+
+test('configure switches between fixed cap, percentage cap and uncapped; persists and resets', async (t) => {
+  const { h, stop, configure } = await live(t, { pruneAt: '80%' });
+  const usable = async (target, sessionID) => {
+    await target.contextCb(ctxEvent([{ role: 'user', content: 'hi' }], sessionID));
+    return (await target.snapshot(sessionID)).context.usableTokens;
+  };
+  const caps = async (target) => {
+    const { contextWindowCap, contextWindowRatioCap, hasOverrides } = (await target.snapshot('s1')).engine;
+    return [contextWindowCap, contextWindowRatioCap, hasOverrides];
+  };
+  assert.deepEqual(await caps(h), [250000, 0.8, false]);
+  assert.equal(existsSync(SETTINGS), false, 'boot never creates the file');
+
+  let out = await configure({ contextWindowCap: 50000 });
+  assert.deepEqual([out.settings.contextWindowCap, out.settings.contextWindowRatioCap], [50000, null]);
+  assert.equal(await usable(h, 'fixed'), 50000);
+  out = await configure({ contextWindowRatioCap: 0.4 });
+  assert.deepEqual([out.settings.contextWindowCap, out.settings.contextWindowRatioCap], [50000, 0.4]);
+  assert.equal(await usable(h, 'ratio'), 40000);
+  await configure({ contextWindowCap: 0 });
+  assert.equal(await usable(h, 'uncapped'), 100000 - 8192);
+  assert.deepEqual(JSON.parse(readFileSync(SETTINGS, 'utf8')), { contextWindowCap: 0, contextWindowRatioCap: null });
+  await stop();
+
+  const again = harness({ ...BASE, tui: { enabled: true }, pruneAt: '80%' });
+  const stopAgain = await setupTrim(again.ctx);
+  t.after(stopAgain);
+  assert.deepEqual(await caps(again), [0, null, true]);
+  assert.equal(await usable(again, 'restart'), 100000 - 8192);
+  const reset = await again.handlers.configure({ sessionID: 's1', reset: true });
+  assert.deepEqual(reset, {
+    ok: true, persisted: true, hasOverrides: false,
+    settings: { shell: true, toolFiltering: true, pruning: true, autoCompact: true, pruneSubagents: 'emergency', contextWindowCap: 250000, contextWindowRatioCap: 0.8 },
+  });
+  assert.equal(existsSync(SETTINGS), false);
+  assert.deepEqual(await caps(again), [250000, 0.8, false]);
+});
+
+test('configure emits changed and rejects invalid input without applying or persisting', async (t) => {
+  const { h, stop, configure } = await live(t);
+  await configure({ shell: false });
+  await tick();
+  assert.ok(h.log.emitted.some(([name, p]) => name === 'changed' && p.sessionID === 's1'));
+  const saved = readFileSync(SETTINGS, 'utf8');
+  for (const bad of [undefined, null, {}, { sessionID: '' }, { sessionID: 'x'.repeat(513) }, { sessionID: 's1', nope: true }, { sessionID: 's1', shell: 'on' }, { sessionID: 's1', reset: 'yes' }, { sessionID: 's1', contextWindowCap: 5 }]) {
+    const out = await h.handlers.configure(bad);
+    assert.deepEqual([out.ok, out.persisted, out.hasOverrides, out.settings.shell], [false, false, true, false], JSON.stringify(bad));
+  }
+  assert.equal(readFileSync(SETTINGS, 'utf8'), saved);
+  await stop();
+  assert.equal((await configure({ shell: true })).ok, false);
+  assert.equal(readFileSync(SETTINGS, 'utf8'), saved);
+});
+
+test('configure keeps the previous settings when persistence fails', async (t) => {
+  const h = harness({ ...BASE, tui: { enabled: true } });
+  h.ctx.settingsPath = SETTINGS_DIR; // a directory can never be replaced by the settings file
+  const stop = await setupTrim(h.ctx);
+  t.after(stop);
+  const out = await h.handlers.configure({ sessionID: 's1', shell: false });
+  assert.deepEqual([out.ok, out.persisted, out.hasOverrides, out.settings.shell], [false, false, false, true]);
+  assert.equal(await compresses(h, 'a'), true);
+});
+
+test('persisted overrides are ignored when tui is disabled', async (t) => {
+  writeFileSync(SETTINGS, JSON.stringify({ shell: false, toolFiltering: false, pruning: false }));
+  t.after(() => rmSync(SETTINGS, { force: true }));
+  const h = harness({ ...BASE, tui: { enabled: false } });
+  const stop = await setupTrim(h.ctx);
+  t.after(stop);
+  assert.equal(await compresses(h, 'a'), true);
+  assert.equal(await prunes(h, 'a'), true);
+});
+
+test('instances sharing one settings file merge changes and apply them live', async (t) => {
+  const { h: a, configure: configureA } = await live(t);
+  const b = harness({ ...BASE, tui: { enabled: true } });
+  const stopB = await setupTrim(b.ctx);
+  t.after(stopB);
+  const onDisk = () => JSON.parse(readFileSync(SETTINGS, 'utf8'));
+  const engines = async () => Promise.all([a, b].map(async (h) => {
+    const { shell, toolFiltering, pruning, hasOverrides } = (await h.snapshot('s1')).engine;
+    return { shell, toolFiltering, pruning, hasOverrides };
+  }));
+
+  await configureA({ shell: false });
+  await b.handlers.configure({ sessionID: 's1', pruning: false });
+  assert.deepEqual(onDisk(), { shell: false, pruning: false });
+  const both = { shell: false, toolFiltering: true, pruning: false, hasOverrides: true };
+  assert.deepEqual(await engines(), [both, both]);
+  for (const h of [a, b]) {
+    assert.equal(await compresses(h, 'off'), false);
+    assert.equal(await prunes(h, 'off'), false);
+  }
+
+  await configureA({ reset: true });
+  await b.handlers.configure({ sessionID: 's1', toolFiltering: false });
+  assert.deepEqual(onDisk(), { toolFiltering: false });
+  const after = { shell: true, toolFiltering: false, pruning: true, hasOverrides: true };
+  assert.deepEqual(await engines(), [after, after]);
+  for (const h of [a, b]) {
+    assert.equal(await compresses(h, 'on'), true);
+    assert.equal(await prunes(h, 'on'), true);
+  }
+});
+
+test('an instance that gets pruning turned on by a sibling registers its own fork hook', async (t) => {
+  const { configure } = await live(t);
+  const b = harness({ ...BASE, tui: { enabled: true }, pruning: false });
+  const stopB = await setupTrim(b.ctx);
+  t.after(stopB);
+  assert.equal(b.log.hooks.includes('session:fork'), false);
+  await configure({ pruning: true });
+  await tick();
+  assert.equal(b.log.hooks.filter((x) => x === 'session:fork').length, 1);
+});
+
+test('a shell command finishing while compression is off leaves no phantom running entry', async (t) => {
+  rmSync(SETTINGS, { force: true });
+  const h = harness({ ...BASE, tui: { enabled: true }, shell: true, shellObserver: true });
+  const toolHooks: Record<string, any> = {};
+  const register = h.ctx.tool.hook;
+  h.ctx.tool.hook = async (name, fn) => { toolHooks[name] = fn; return register(name, fn); };
+  const stop = await setupTrim(h.ctx);
+  t.after(async () => { await stop(); rmSync(SETTINGS, { force: true }); });
+  const call = { ...shellEvent('ok'), id: 'call-1' };
+  toolHooks['execute.before'](call);
+  assert.equal((await h.snapshot('s1')).shell.active, 1);
+  await h.handlers.configure({ sessionID: 's1', shell: false, toolFiltering: false });
+  toolHooks['execute.after'](call);
+  await h.handlers.configure({ sessionID: 's1', shell: true });
+  assert.equal((await h.snapshot('s1')).shell.active ?? 0, 0);
+});
+
+test('a fork hook that resolves after disposal is disposed and inert', async (t) => {
+  const { h, stop, configure } = await live(t, { pruning: false });
+  const register = h.ctx.session.hook;
+  let forkCallback: any;
+  let release: (value: unknown) => void = () => {};
+  let lateDisposals = 0;
+  h.ctx.session.hook = (name, fn) => {
+    if (name !== 'fork') return register(name, fn);
+    forkCallback = fn;
+    return new Promise((resolve) => { release = resolve; });
+  };
+  const pending = configure({ pruning: true });
+  await tick();
+  await stop();
+  release({ dispose: async () => { lateDisposals += 1; } });
+  await pending;
+  assert.equal(lateDisposals, 1);
+  let read = false;
+  forkCallback({ get sessionID() { read = true; return 's1'; } });
+  assert.equal(read, false, 'a disposed instance ignores fork events');
+});
+
+test('child sessions are measured against the uncapped model window unless pruneSubagents is always', async (t) => {
+  rmSync(SETTINGS, { force: true });
+  for (const [pruning, pruneSubagents, usable] of [[true, 'emergency', 991808], [true, 'never', 991808], [false, 'emergency', 991808], [true, 'always', 250000]]) {
+    const h = harness({ ...BASE, tui: { enabled: true }, pruning, pruneSubagents, maxTokens: '250k' });
+    h.ctx.session.get = async ({ sessionID }) => ({ id: sessionID, parentID: 'root' });
+    const stop = await setupTrim(h.ctx);
+    t.after(stop);
+    const event = ctxEvent([{ role: 'user', content: 'hi' }], 'child');
+    event.model.limit = { context: 1_000_000, output: 4000 };
+    await h.contextCb(event);
+    const { context } = await h.snapshot('child');
+    assert.deepEqual([context.limitTokens, context.usableTokens], [1_000_000, usable], `${pruning} ${pruneSubagents}`);
+  }
 });
 
 test('RPC snapshot handler tolerates bad input', async () => {

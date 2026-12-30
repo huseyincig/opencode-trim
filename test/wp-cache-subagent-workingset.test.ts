@@ -170,7 +170,8 @@ test('subagent/worker isolation: pruneSubagents defaults to emergency, skips nor
 
     // 2. Context pruning in session.context
     const msgs: any[] = [];
-    for (let i = 0; i < 6; i++) {
+    // Enough history to reach past the 48k-token recent tail that a 1M window protects.
+    for (let i = 0; i < 20; i++) {
       msgs.push(...readPair(i, `src/w${i}.ts`, `// worker file ${i}\n` + 'z'.repeat(12_000)));
     }
     msgs.push(...tailMsgs(4));
@@ -183,18 +184,17 @@ test('subagent/worker isolation: pruneSubagents defaults to emergency, skips nor
     return { compressedLen, rawLen: noisy.length, prunedCount };
   };
 
-  // Worker at 70% (175k / 250k): emergency mode skips pruning, keeps shell compression active
-  const rNormal = await runWorkerScenario('emergency', 175_000);
+  // Worker at 96% of the main-session cap (240k / 250k) is only 24% of its real 1M window
+  const rNormal = await runWorkerScenario('emergency', 240_000);
   assert.ok(rNormal.compressedLen < rNormal.rawLen, 'shell compression must remain active for worker sessions');
-  assert.equal(rNormal.prunedCount, 0, 'emergency mode must NOT prune worker context below critical ratio (94%)');
+  assert.equal(rNormal.prunedCount, 0, 'the main-session cap must not trigger the worker safety valve');
 
-  // Worker at 96% (240k / 250k): emergency mode activates safety valve
-  const rCritical = await runWorkerScenario('emergency', 240_000);
+  // Worker at >= 94% of the real usable window: emergency mode activates the safety valve
+  const rCritical = await runWorkerScenario('emergency', 950_000);
   assert.ok(rCritical.prunedCount > 0, 'emergency mode must activate safety valve when worker hits >= 94% critical ratio');
 
-  // Worker at 96% with pruneSubagents: 'never': never prunes worker context
-  const rNever = await runWorkerScenario('never', 240_000);
-  assert.equal(rNever.prunedCount, 0, 'never mode must never prune worker context even at 96%');
+  const rNever = await runWorkerScenario('never', 950_000);
+  assert.equal(rNever.prunedCount, 0, 'never mode must never prune worker context');
 });
 
 test('working-set hotspot priority: under real pressure, single-use grep/files prune before repeatedly-read small core files', () => {

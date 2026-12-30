@@ -1,7 +1,19 @@
 import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseOptions } from './config.ts';
+import { parseOptions, type TrimOptions } from './config.ts';
+import {
+  applyRuntimeSettingsPatch,
+  clearRuntimeSettings,
+  loadRuntimeSettings,
+  mergeRuntimeOptions,
+  notifyRuntimeSettings,
+  parseRuntimeSettingsPatch,
+  resolveSettingsPath,
+  saveRuntimeSettings,
+  subscribeRuntimeSettings,
+  type RuntimeSettingsOverrides,
+} from './runtime-settings.ts';
 import { createPluginUpdateManager } from './plugin-update.ts';
 import { pruneContext, type ReduceDirective } from './prune.ts';
 import { setupMemory, memoryDbBytes } from './memory.ts';
@@ -109,16 +121,21 @@ function normalizeReduceDirective(input: any): { directive: ReduceDirective; mod
  * The only process it starts is the OpenCode CLI, for a plugin update the user confirmed.
  */
 export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
-  const opts=parseOptions(ctx?.options??{});
-  if(!opts.enabled)return async()=>{};
+  const baseOpts=parseOptions(ctx?.options??{});
+  if(!baseOpts.enabled)return async()=>{};
   if(typeof ctx?.session?.hook!=='function'||typeof ctx?.tool?.hook!=='function')
     throw new Error('opencode-trim requires OpenCode V2 session/tool hook APIs');
+  // Persisted overrides belong to the TUI settings surface; `opts` is replaced whenever it changes them.
+  const settingsPath=resolveSettingsPath(ctx?.settingsPath);
+  let activeOverrides: RuntimeSettingsOverrides=baseOpts.tui.enabled?loadRuntimeSettings(settingsPath):{};
+  let opts=mergeRuntimeOptions(baseOpts,activeOverrides);
+  const hasOverrides=()=>Object.keys(activeOverrides).length>0;
   // Optional TUI stats: created only when tui.enabled. Everything below that touches `stats` is observer-only.
   let rpcReg: any = null;
   const createStats=(): any=>{
     if(!opts.tui.enabled)return null;
     try{
-      return createTrimStats({options:opts,emit:(sessionID: string, revision: number)=>rpcReg?.events?.emit?.('changed',{sessionID,revision})});
+      return createTrimStats({options:opts,hasOverrides:hasOverrides(),emit:(sessionID: string, revision: number)=>rpcReg?.events?.emit?.('changed',{sessionID,revision})});
     }catch{return null;}
   };
   let stats: any = createStats();
@@ -142,7 +159,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
   const workingState=new SessionWorkingState();
   const shellObserver=createShellObserver();
   const wireShellObserver=()=>{
-    if(stats&&opts.shell&&opts.shellObserver)stats.setShellObserverProvider((sid?: string)=>shellObserver.snapshot(sid));
+    if(stats&&opts.shellObserver)stats.setShellObserverProvider((sid?: string)=>shellObserver.snapshot(sid));
   };
   wireShellObserver();
   const sessionPressure=new Map<string, number>();
@@ -334,11 +351,16 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }
     setSessionPressure(sid,pressure.ratio);
   };
-  const resolveSubagentPolicy=async(event: any, kind: string, sid: string|undefined, pressure: any): Promise<{skip: boolean; replayOnly: boolean}>=>{
-    if(!sid||kind!=='context'||opts.pruneSubagents==='always')return {skip:false,replayOnly:false};
-    const child=await isChildSession(sid,event,true);
-    if(disposed)return {skip:true,replayOnly:false};
-    if(!child)return {skip:false,replayOnly:false};
+  const isGuardedChild=async(sid: string|undefined, event: any): Promise<boolean>=>
+    !!sid&&opts.pruneSubagents!=='always'&&await isChildSession(sid,event,true);
+  // Window caps budget the main session only; guarded child sessions are measured against the real model window.
+  const windowOptions=(child: boolean): TrimOptions=>{
+    if(!child)return opts;
+    const {contextWindowRatioCap:_,...rest}=opts;
+    return {...rest,contextWindowCap:0};
+  };
+  const resolveSubagentPolicy=(event: any, kind: string, sid: string|undefined, child: boolean, pressure: any): {skip: boolean; replayOnly: boolean}=>{
+    if(!sid||!child)return {skip:false,replayOnly:false};
     const ratio=typeof pressure.ratio==='number'&&Number.isFinite(pressure.ratio)?pressure.ratio:0;
     const allowEmergency=opts.pruneSubagents==='emergency'&&ratio>=opts.pressureCriticalRatio;
     if(allowEmergency)return {skip:false,replayOnly:false};
@@ -349,19 +371,19 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     });
     return {skip:true,replayOnly:false};
   };
-  const applyPruneTurn=(event: any, kind: string, sid: string|undefined, subagentReplayOnly: boolean, nat: any, nativeInfo: any, pressure: any)=>{
-    const gate=cache.begin(event,opts,pressure,kind);
+  const applyPruneTurn=(event: any, kind: string, sid: string|undefined, turnOpts: TrimOptions, subagentReplayOnly: boolean, nat: any, nativeInfo: any, pressure: any)=>{
+    const gate=cache.begin(event,turnOpts,pressure,kind);
     const pendingDirectives=sid&&kind==='context'?reduceQueue.get(sid):undefined;
     const forceApplyNow=!subagentReplayOnly&&!!pendingDirectives?.some((d)=>d.applyNow===true);
     const effectiveGate=subagentReplayOnly?{...gate,allowNewDrops:false}:(forceApplyNow?{...gate,allowNewDrops:true}:gate);
-    const result=pruneContext(event,opts,{pressure,...effectiveGate,directory:localDir,...(sid?{workingState:workingState.snapshot(sid)}:{}),...(pendingDirectives?.length?{reduceDirectives:pendingDirectives}:{}),...(activeVault?{vault:activeVault}:{})});
+    const result=pruneContext(event,turnOpts,{pressure,...effectiveGate,directory:localDir,...(sid?{workingState:workingState.snapshot(sid)}:{}),...(pendingDirectives?.length?{reduceDirectives:pendingDirectives}:{}),...(activeVault?{vault:activeVault}:{})});
     if(sid&&result.consumedDirectives)reduceQueue.delete(sid);
     if(sid&&result.pruned>0)dedupeRing.reset(sid);
     gate.finish(result.plannedIds,{deferred:result.warmCacheDeferred===true,removedChars:result.removedChars,removedResultChars:result.removedResultChars});
     const postNativeInfo=nat&&nat.seeded&&typeof result.replayedChars==='number'&&result.replayedChars>0
       ? {...nativeInfo,baselineChars:result.replayedChars}
       : nativeInfo;
-    const postPressure=(kind==='context'&&result.pruned>0)?estimateRequest(event,modelLimits,opts,postNativeInfo):pressure;
+    const postPressure=(kind==='context'&&result.pruned>0)?estimateRequest(event,modelLimits,turnOpts,postNativeInfo):pressure;
     const postAppliedChars=kind==='context'?sumPrunedMsgChars(event?.messages):0;
     let hasNewDrops=false;
     if(sid&&kind==='context'){
@@ -435,19 +457,21 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       const curModelKey=modelKeyOf(event?.model);
       await seedNativeState(sid,curModelKey);
       if(disposed)return;
+      const child=kind==='context'&&await isGuardedChild(sid,event);
+      if(disposed)return;
+      const turnOpts=windowOptions(child);
       const rawNat=sid?nativeBySession.get(sid):undefined;
       const nat=rawNat&&(!rawNat.modelKey||!curModelKey||rawNat.modelKey===curModelKey)?rawNat:undefined;
       const sessionCpt=sid?sessionCharsPerToken.get(sid):undefined;
       const nativeInfo=nat
         ? {tokens:new Map([[nat.id,nat.tokens]]),baselineChars:nat.baselineChars,...(nat.overheadTokens!==undefined?{baselineOverheadTokens:nat.overheadTokens}:{}),...(sessionCpt!==undefined?{charsPerToken:sessionCpt}:{})}
         : (sessionCpt!==undefined?{charsPerToken:sessionCpt}:undefined);
-      const pressure=estimateRequest(event,modelLimits,opts,nativeInfo);
+      const pressure=estimateRequest(event,modelLimits,turnOpts,nativeInfo);
       recordPressureIdentity(sid,kind,curModelKey,pressure);
-      const policy=await resolveSubagentPolicy(event,kind,sid,pressure);
-      if(policy.skip||disposed)return;
-      const subagentReplayOnly=policy.replayOnly;
-      const {gate,result,postPressure,hasNewDrops}=applyPruneTurn(event,kind,sid,subagentReplayOnly,nat,nativeInfo,pressure);
-      await maybeAutoCompact(event,kind,sid,postPressure);
+      const policy=resolveSubagentPolicy(event,kind,sid,child,pressure);
+      if(policy.skip)return;
+      const {gate,result,postPressure,hasNewDrops}=applyPruneTurn(event,kind,sid,turnOpts,policy.replayOnly,nat,nativeInfo,pressure);
+      if(!child)await maybeAutoCompact(event,kind,sid,postPressure);
       recordPruneStats(event,kind,result,gate,postPressure,hasNewDrops);
     }catch{/* No optimization is safer than breaking a model request. */}
   };
@@ -457,8 +481,10 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
       await ensureModelLimit(ctx,modelLimits,event?.model,modelLookups);
       if(disposed)return;
       const sid=sessionOf(event);
+      const child=await isGuardedChild(sid,event);
+      if(disposed)return;
       const sessionCpt=sid?sessionCharsPerToken.get(sid):undefined;
-      const p=estimateRequest(event,modelLimits,opts,sessionCpt!==undefined?{charsPerToken:sessionCpt}:undefined);
+      const p=estimateRequest(event,modelLimits,windowOptions(child),sessionCpt!==undefined?{charsPerToken:sessionCpt}:undefined);
       updateSessionCpt(sid,p,true);
       contextStats(event,p);
     }catch{/* stats are best effort */}
@@ -505,7 +531,9 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }),
   });
   let subscriptionAbort: AbortController | null = null;
+  let unsubscribeSettings: (()=>void) | null = null;
   const dispose=async()=>{
+    unsubscribeSettings?.();
     try{subscriptionAbort?.abort();}catch{/* ignore */}
     try{updateAbort?.abort();}catch{/* ignore */}
     try{shellObserver.clear();}catch{/* ignore */}
@@ -518,12 +546,31 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }
     registrations.length=0;
   };
+  // V2.3.0+ fork hook: keep forked sessions clean so they never inherit stale cooldowns or token baselines.
+  // Registered once, the first time pruning is on.
+  let forkHook: Promise<void>|null=null;
+  const installForkHook=async(): Promise<void>=>{
+    try{
+      const forkReg=await ctx.session.hook('fork',(event: any)=>{
+        try{
+          if(disposed||foreignEvent(event))return;
+          const childSid=sessionOf(event)??(typeof event?.data?.sessionID==='string'?event.data.sessionID:undefined);
+          if(childSid)resetSessionState(childSid);
+        }catch{/* never break fork */}
+      });
+      // Disposal may have finished while the host was still registering.
+      if(disposed)Promise.resolve(forkReg?.dispose?.()).catch(()=>{});
+      else if(forkReg&&typeof forkReg.dispose==='function')registrations.push(forkReg);
+    }catch{/* host without fork hook support */}
+  };
+  const registerForkHook=(): Promise<void>=>forkHook??=installForkHook();
   const registerRuntimeHooks=async(): Promise<void>=>{
     try{
-    if(opts.shell&&opts.shellObserver){
+    // With stats active, settings can change at runtime: register the hooks and let each call read `opts`.
+    if(opts.shellObserver&&(opts.shell||stats)){
       registrations.push(valid(await ctx.tool.hook('execute.before',(event: any)=>{
         try{
-          if(disposed||foreignEvent(event)||!SHELL_TOOLS.has(event?.tool))return;
+          if(disposed||!opts.shell||foreignEvent(event)||!SHELL_TOOLS.has(event?.tool))return;
           const sessionID=toolSessionOf(event);
           const cmd=typeof event?.input?.command==='string'?event.input.command:'';
           shellObserver.observeStart({
@@ -537,12 +584,13 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
         }catch{/* Read-only observer: never block or mutate execution. */}
       })));
     }
-    if(opts.shell||opts.toolFiltering){
+    if(stats||opts.shell||opts.toolFiltering){
       registrations.push(valid(await ctx.tool.hook('execute.after',(event: any)=>{
         try{
           if(disposed||foreignEvent(event))return;
           const sessionID=toolSessionOf(event);
-          if(opts.shell&&opts.shellObserver&&SHELL_TOOLS.has(event?.tool)){
+          // Ahead of the feature gate: a run started before shell was turned off must still end.
+          if(opts.shellObserver&&SHELL_TOOLS.has(event?.tool)){
             const errMsg=event?.status==='error'?(event?.error?.message??String(event?.error??'')):undefined;
             shellObserver.observeEnd({
               location:localDir,
@@ -554,6 +602,7 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
               errorMessage:errMsg,
             });
           }
+          if(!(opts.shell||opts.toolFiltering))return;
           const effOpts=sessionID?effectiveToolOptions(opts,sessionPressure.get(sessionID)):opts;
           const rt={directory:localDir,dedupeRing,workingState,sessionID,vault:activeVault};
           if(!stats)processToolEvent(event,effOpts,undefined,rt);
@@ -563,24 +612,14 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
         }catch{/* Preserve host result. */}
       })));
     }
-    if(opts.pruning){
-      registrations.push(valid(await ctx.session.hook('context',(event: any)=>runPruning(event,'context'))));
+    if(stats||opts.pruning){
+      registrations.push(valid(await ctx.session.hook('context',(event: any)=>opts.pruning?runPruning(event,'context'):statsOnlyContext(event))));
       if(opts.compactionInputPruning){
         // This ONLY prunes a native compaction request's old tool results.
         // It neither asks for a summary nor sets event.result.
         registrations.push(valid(await ctx.session.hook('compaction',(event: any)=>runPruning(event,'compaction'))));
       }
-      // V2.3.0+ fork hook: keep forked sessions clean so they never inherit stale cooldowns or token baselines.
-      try{
-        const forkReg=await ctx.session.hook('fork',(event: any)=>{
-          try{
-            if(foreignEvent(event))return;
-            const childSid=sessionOf(event)??(typeof event?.data?.sessionID==='string'?event.data.sessionID:undefined);
-            if(childSid)resetSessionState(childSid);
-          }catch{/* never break fork */}
-        });
-        if(forkReg&&typeof forkReg.dispose==='function')registrations.push(forkReg);
-      }catch{/* host without fork hook support */}
+      if(opts.pruning)await registerForkHook();
       if(opts.reduceTool&&typeof ctx?.tool?.transform==='function'){
         registrations.push(valid(await ctx.tool.transform((editor: any)=>{
           editor.add({
@@ -620,6 +659,10 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
               const sid=reduceSessionIdOf(context);
               if(!sid)throw new Error('trim_reduce requires an active sessionID');
               const {directive,mode}=normalizeReduceDirective(input);
+              if(!opts.pruning){
+                const text='[opencode-trim: pruning is turned off; nothing was queued.]';
+                return {content:text,output:{queued:false,mode,pendingDirectives:0,text}};
+              }
               const list=reduceQueue.get(sid)??[];
               if(list.length>=8)list.shift();
               list.push(directive);
@@ -632,8 +675,6 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
           });
         })));
       }
-    }else if(stats){
-      registrations.push(valid(await ctx.session.hook('context',statsOnlyContext)));
     }
     }catch(error){
       await dispose();
@@ -642,6 +683,47 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
     }
   };
   await registerRuntimeHooks();
+  const applyOverrides=(next: RuntimeSettingsOverrides): void=>{
+    if(disposed)return;
+    const wasPruning=opts.pruning;
+    activeOverrides=next;
+    opts=mergeRuntimeOptions(baseOpts,next);
+    // Token baselines measured under the other pruning mode no longer describe the request.
+    if(opts.pruning!==wasPruning){nativeBySession.clear();nativeSeeded.clear();lastOverheadBySession.clear();pendingAppliedChars.clear();}
+    stats?.setOptions(opts,hasOverrides());
+    if(opts.pruning)void registerForkHook();
+  };
+  if(baseOpts.tui.enabled){
+    unsubscribeSettings=subscribeRuntimeSettings(settingsPath,applyOverrides);
+    // Another instance may have written while this one was still booting.
+    const latest=loadRuntimeSettings(settingsPath);
+    if(JSON.stringify(latest)!==JSON.stringify(activeOverrides))applyOverrides(latest);
+  }
+  const currentSettingsView=(o: TrimOptions)=>({
+    shell:o.shell,toolFiltering:o.toolFiltering,pruning:o.pruning,autoCompact:o.autoCompact,pruneSubagents:o.pruneSubagents,
+    contextWindowCap:o.contextWindowCap,contextWindowRatioCap:o.contextWindowRatioCap??null,
+  });
+  const configureResult=(ok: boolean)=>({ok,persisted:ok,hasOverrides:hasOverrides(),settings:currentSettingsView(opts)});
+  const configure=async(input: any): Promise<any>=>{
+    const sid=input?.sessionID;
+    if(disposed||typeof sid!=='string'||!sid||sid.length>512)return configureResult(false);
+    try{
+      const {sessionID:_,reset,...rawPatch}=input;
+      if(reset!==undefined&&typeof reset!=='boolean')return configureResult(false);
+      const patch=parseRuntimeSettingsPatch(rawPatch);
+      // Re-read so changes saved by sibling instances are not overwritten from a stale copy.
+      const next=reset?{}:applyRuntimeSettingsPatch(loadRuntimeSettings(settingsPath),patch);
+      // Persist first: a failed write leaves the running settings unchanged.
+      if(reset)clearRuntimeSettings(settingsPath);
+      else saveRuntimeSettings(settingsPath,next);
+      notifyRuntimeSettings(settingsPath,next);
+    }catch{return configureResult(false);}
+    if(opts.pruning)await registerForkHook();
+    try{
+      void Promise.resolve(rpcReg?.events?.emit?.('changed',{sessionID:sid,revision:stats.snapshot(sid).revision})).catch(()=>{});
+    }catch{/* observer only */}
+    return configureResult(true);
+  };
   const installStatsRpc=async()=>{
     if(!stats)return;
     // No host `compaction.auto` exists: count observed compaction events by their reason instead.
@@ -650,9 +732,11 @@ export async function setupTrim(ctx: any): Promise<() => Promise<void>> {
         rpcReg=await ctx.rpc.register(TRIM_STATS_RPC,{
           snapshot:statsSnapshot,
           update:updatePlugin,
+          configure,
           flush:async(input: any)=>{
             const rawSid=typeof input?.sessionID==='string'?input.sessionID:'';
             const sid=rawSid&&rawSid.length<=512?rawSid:'';
+            if(sid&&opts.pruneSubagents!=='always'&&await isChildSession(sid,{sessionID:sid},true))return {queued:false,sessionID:sid};
             const queued=!!(sid&&opts.pruning&&cache.requestFlush(sid));
             return {queued,sessionID:sid};
           },

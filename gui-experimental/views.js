@@ -5,7 +5,7 @@
 const ui = require("@opencode/ui")
 const format = require("./format.js")
 
-const VERSION = "0.15.1"
+const VERSION = "0.15.2"
 
 /** @typedef {(key: string, args?: Record<string, any>) => string} Translate */
 /** @typedef {import("@opencode/ui").BadgeProps["variant"]} BadgeVariant */
@@ -71,6 +71,12 @@ const STAGES = Object.freeze(
   ]),
 )
 
+const TOGGLES = /** @type {const} */ (["shell", "toolFiltering", "pruning", "autoCompact"])
+const SUBAGENT_MODES = /** @type {const} */ (["emergency", "never", "always"])
+const CAP_MODES = /** @type {const} */ (["tokens", "percent"])
+const TOKEN_CAPS = Object.freeze([128_000, 200_000, 250_000, 400_000, 512_000, 0])
+const RATIO_CAPS = Object.freeze([0.25, 0.5, 0.75, 0.9, 1])
+
 const FUNNEL = Object.freeze(
   /** @type {const} */ ([
     ["accepted", "status-success", "success"],
@@ -108,6 +114,10 @@ function grid(key, layout, nodes) {
     : ui.col({ ...FULL, key, gap: 10 }, present)
 }
 
+/** A disabled sub-session is either guarded (emergency pruning only) or not pruned at all.
+ * @param {any} model */
+const pruneOff = (model) => model.snapshot?.engine.pruneSubagents === "never" || model.snapshot?.engine.pruning === false
+
 /** @param {any} model */
 function updateControl(model) {
   const { T, layout } = model
@@ -142,7 +152,15 @@ function header(model) {
   const flushDisabled = model.flushDisabled
   const action = (/** @type {string} */ key, /** @type {string} */ icon, /** @type {boolean} */ disabled, /** @type {() => void} */ onPress) => {
     const label = T(`action.${key}`)
-    const help = T(key === "flush" && model.snapshot?.engine.pruning === false ? "flush.disabled" : `action.${key}Tooltip`)
+    const reason =
+      key !== "flush"
+        ? null
+        : model.snapshot?.engine.pruning === false
+          ? "flush.disabled"
+          : model.pruneDisabled
+            ? "flush.subagent"
+            : null
+    const help = T(reason ?? `action.${key}Tooltip`)
     return layout.compact
       ? ui.iconButton({ key, icon, label, help, disabled, onPress })
       : ui.button({ key, icon, text: label, help, disabled, onPress, size: "small", variant: "ghost" })
@@ -155,7 +173,9 @@ function header(model) {
       updateControl(model),
     ]),
     ui.row({ key: "header-actions", gap: 6, wrap: true, align: "center" }, [
-      ui.badge({ key: "health", text: T(health.labelKey), variant: health.variant, icon: health.icon }),
+      model.pruneDisabled
+        ? ui.badge({ key: "subagent", text: T(pruneOff(model) ? "badge.subagent" : "badge.subagentGuarded"), variant: "neutral", icon: "info" })
+        : ui.badge({ key: "health", text: T(health.labelKey), variant: health.variant, icon: health.icon }),
       model.stale ? ui.badge({ key: "stale", text: T("badge.stale"), variant: "warning", icon: "clock" }) : null,
       action("refresh", "refresh", !model.sid, model.onRefresh),
       action("flush", "reset", flushDisabled, model.onFlush),
@@ -287,7 +307,9 @@ function promptCache(model) {
 /** @param {any} model */
 function heroCard(model) {
   const { T, usage, snapshot, health, layout } = model
-  const auto = snapshot?.engine.autoCompact
+  // The server never auto-compacts a sub-session, whatever the setting says.
+  const auto = model.isSubsession && snapshot ? false : snapshot?.engine.autoCompact
+  const critical = snapshot?.engine.thresholds.critical ?? 0.94
   const details = ui.col({ ...(layout.hero ? FLEX : FULL), key: "hero-details", gap: 8 }, [
     usage.ratio === null
       ? null
@@ -298,8 +320,12 @@ function heroCard(model) {
           health.variant === "subtle" ? "neutral" : health.variant,
         ),
     ...composition(model),
-    thresholdPills(model),
-    auto === true || auto === false ? ui.text(T(auto ? "context.autoCompactOn" : "context.autoCompactOff"), HINT) : null,
+    ...(model.pruneDisabled
+      ? [ui.text(pruneOff(model) ? T("context.subagentNotice") : T("subsession.emergencyNotice", { pct: Math.round(critical * 100) }), HINT)]
+      : [
+          thresholdPills(model),
+          auto === true || auto === false ? ui.text(T(auto ? "context.autoCompactOn" : "context.autoCompactOff"), HINT) : null,
+        ]),
     promptCache(model),
   ])
   const parts = [gauge(model), details]
@@ -387,8 +413,8 @@ function engineStrip(model) {
   const states = /** @type {[string, boolean | null][]} */ ([
     ["shell", engine.shell],
     ["filter", engine.toolFiltering],
-    ["prune", engine.pruning],
-    ["autoCompact", engine.autoCompact],
+    ["prune", model.pruneDisabled ? false : engine.pruning],
+    ["autoCompact", model.isSubsession ? false : engine.autoCompact],
     ["vault", vault],
     ["tame", tame],
   ])
@@ -655,6 +681,107 @@ const details = (model) =>
   )
 
 /** @param {any} model */
+function capSettings(model) {
+  const { T, snapshot, layout } = model
+  const { contextWindowCap: cap, contextWindowRatioCap: ratio } = snapshot.engine
+  const mode = model.capMode ?? (ratio === null ? "tokens" : "percent")
+  const preset = (/** @type {number} */ value, /** @type {string} */ text, /** @type {boolean} */ active, /** @type {Record<string, any>} */ patch) =>
+    ui.button({
+      key: `cap-${value}`,
+      text,
+      size: "small",
+      variant: active ? "primary" : "neutral",
+      disabled: model.configuring,
+      onPress: model.onCap(patch),
+    })
+  const presets =
+    mode === "percent"
+      ? RATIO_CAPS.map((value) => preset(value, format.percent(value), ratio === value, { contextWindowRatioCap: value }))
+      : TOKEN_CAPS.map((value) =>
+          preset(value, value ? format.compact(value) : T("settings.cap.full"), ratio === null && cap === value, {
+            contextWindowCap: value,
+            contextWindowRatioCap: null,
+          }),
+        )
+  const full = model.fullLimit
+  return ui.col({ ...FULL, key: "settings-cap", gap: 6 }, [
+    ui.row(WRAP, [
+      ui.box(FLEX, [ui.text(T("settings.cap.title"), LABEL)]),
+      ui.segmented({
+        key: "cap-mode",
+        value: mode,
+        items: CAP_MODES.map((id) => ({ id, label: T(`settings.cap.${id}`) })),
+        showLabels: true,
+        label: T("settings.cap.title"),
+        onChange: model.onCapMode,
+      }),
+    ]),
+    ui.box({ ...FULL, key: "cap-presets", cols: layout.compact ? 2 : 3, gap: 6 }, presets),
+    mode === "percent" && ratio !== null && full > 0
+      ? ui.text(`${format.percent(ratio)} × ${format.compact(full)} = ${format.compact(Math.floor(full * ratio))}`, { ...VALUE, key: "cap-preview" })
+      : null,
+  ])
+}
+
+/** @param {any} model */
+function settingsContent(model) {
+  const { T, snapshot } = model
+  const { engine } = snapshot
+  return ui.col({ ...CARD, key: "settings-body" }, [
+    engine.hasOverrides
+      ? ui.row({ ...LINE, key: "settings-overrides" }, [
+          ui.box(FLEX, [ui.row({ gap: 0 }, [ui.badge({ text: T("settings.custom"), variant: "accent" })])]),
+          ui.button({
+            key: "settings-reset",
+            text: T("settings.reset"),
+            icon: "reset",
+            size: "small",
+            variant: "ghost",
+            disabled: model.configuring,
+            onPress: model.onReset,
+          }),
+        ])
+      : null,
+    ui.box(
+      { ...FULL, key: "settings-toggles", cols: 2, gap: 6 },
+      TOGGLES.map((field) =>
+        ui.row({ ...TILE, key: `tile-${field}`, gap: 6, align: "center" }, [
+          ui.box(FLEX, [ui.text(T(`settings.${field}`), LABEL)]),
+          ui.switch({
+            key: `toggle-${field}`,
+            checked: engine[field] === true,
+            disabled: model.configuring,
+            label: T(`settings.${field}`),
+            shrink: false,
+            onChange: model.onSwitch(field),
+          }),
+        ]),
+      ),
+    ),
+    ui.col({ ...FULL, key: "settings-subagents", gap: 6 }, [
+      ui.text(T("settings.subagents.title"), LABEL),
+      ui.segmented({
+        key: "subagent-policy",
+        value: engine.pruneSubagents ?? "emergency",
+        items: SUBAGENT_MODES.map((id) => ({ id, label: T(`settings.subagents.${id}`) })),
+        showLabels: true,
+        label: T("settings.subagents.title"),
+        onChange: model.onPolicy,
+      }),
+    ]),
+    capSettings(model),
+    ui.text(T("settings.hint"), HINT),
+  ])
+}
+
+/** @param {any} model */
+const settingsCard = (model) =>
+  ui.collapsible(
+    { ...FULL, key: "settings", title: model.T("settings.title"), open: model.settingsOpen, onToggle: model.onToggleSettings },
+    model.settingsOpen ? [settingsContent(model)] : [],
+  )
+
+/** @param {any} model */
 function body(model) {
   const { snapshot, layout } = model
   if (!model.sid) return [ui.box({ ...FULL, key: "empty", pad: 24, center: true }, [ui.text(model.T("state.noSession"), HINT)])]
@@ -667,6 +794,7 @@ function body(model) {
     shellCard(model),
     memoryCard(model),
     details(model),
+    settingsCard(model),
   ]
 }
 

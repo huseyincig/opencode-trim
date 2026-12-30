@@ -45,7 +45,7 @@ export const DEFAULTS = Object.freeze({
     cacheMinSavingsChars: 6000,
     filterRules: Object.freeze([]),
     memory: Object.freeze({ enabled: false, agentAllowlist: Object.freeze([]), agentDenylist: Object.freeze([]), retentionDays: 60, allowCrossProjectSearch: false }),
-    tui: Object.freeze({ enabled: false }),
+    tui: Object.freeze({ enabled: true }),
 });
 const TUI_KEYS = ['enabled'];
 function validateTui(input) {

@@ -1,6 +1,6 @@
 id = "opencode-trim"
 name = "OpenCode Trim"
-version = "0.15.1"
+version = "0.15.2"
 contract = "1.23"
 description = "Deterministic context pruning, tool-output compression, prompt-cache economics, and optional compaction/selective memory telemetry."
 entry = "init.js"

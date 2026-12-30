@@ -144,7 +144,7 @@ test('WP09: config-off isolation (shell: false / enabled: false) and adversarial
   // 1. shell: false must NOT register execute.before
   const registered: string[] = [];
   const ctx = {
-    options: { shell: false, toolFiltering: false, pruning: false },
+    options: { shell: false, toolFiltering: false, pruning: false, tui: { enabled: false } },
     location: { directory: '/proj/off' },
     tool: { hook: async (name: string) => { registered.push(`tool:${name}`); return { dispose: async () => {} }; } },
     session: { hook: async (name: string) => { registered.push(`session:${name}`); return { dispose: async () => {} }; } },

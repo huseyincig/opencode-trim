@@ -1,6 +1,6 @@
 {
   "name": "opencode-trim",
-  "version": "0.15.1",
+  "version": "0.15.2",
   "description": "Strict TypeScript OpenCode V2 plugin for deterministic tool-output compression, cache-aware context pruning, recoverable pruning vault, FTS5 compaction memory, and optional selective memory (TAME)",
   "type": "module",
   "main": "./dist/index.js",
@@ -79,7 +79,7 @@
     "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc",
     "postbuild": "node scripts/emit-tui.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p gui-experimental/tsconfig.json",
-    "test": "node --test test/*.test.ts",
+    "test": "node --import ./test/setup-env.ts --test test/*.test.ts",
     "check": "npm run typecheck && npm run build && node scripts/check.ts && npm test",
     "bench": "node bench/bench.ts",
     "pack:dry": "npm pack --dry-run --json --ignore-scripts",
